@@ -103,6 +103,26 @@ func (in *AgentStateSpec) DeepCopyInto(out *AgentStateSpec) {
 		out.StorageClassName = new(string)
 		*out.StorageClassName = *in.StorageClassName
 	}
+	if in.Takeover != nil {
+		out.Takeover = in.Takeover.DeepCopy()
+	}
+}
+
+func (in *AgentStateTakeover) DeepCopyInto(out *AgentStateTakeover) {
+	*out = *in
+	if in.Volumes != nil {
+		out.Volumes = make([]AgentStateVolume, len(in.Volumes))
+		copy(out.Volumes, in.Volumes)
+	}
+}
+
+func (in *AgentStateTakeover) DeepCopy() *AgentStateTakeover {
+	if in == nil {
+		return nil
+	}
+	out := new(AgentStateTakeover)
+	in.DeepCopyInto(out)
+	return out
 }
 
 func (in *AgentStateSpec) DeepCopy() *AgentStateSpec {

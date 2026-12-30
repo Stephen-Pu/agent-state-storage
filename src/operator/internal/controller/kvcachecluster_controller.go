@@ -50,12 +50,17 @@ type KVCacheClusterReconciler struct {
 	// etcd Service; unit tests swap a fake. Nil falls back to the
 	// StatefulSet-only status path.
 	Members MemberCounter
+
+	// APIReader reads claims and pods past the cache. Nil falls back to Client.
+	APIReader client.Reader
 }
 
 // +kubebuilder:rbac:groups=kvcache.io,resources=kvcacheclusters,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=kvcache.io,resources=kvcacheclusters/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=apps,resources=statefulsets;daemonsets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=services;configmaps;secrets;serviceaccounts,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=list;update
+// +kubebuilder:rbac:groups="",resources=pods,verbs=list
 
 func (r *KVCacheClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	logger := log.FromContext(ctx)
@@ -92,12 +97,31 @@ func (r *KVCacheClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}
 
 	// 4. StatefulSet (kvstore-node)
-	agentState, err := r.planAgentState(ctx, &cluster)
-	if err != nil {
+	live := &appsv1.StatefulSet{}
+	err = r.Get(ctx, client.ObjectKey{Namespace: cluster.Namespace, Name: childName(cluster.Name, "nodes")}, live)
+	if apierrors.IsNotFound(err) {
+		live = nil
+	} else if err != nil {
 		return ctrl.Result{}, err
 	}
-	sts := DesiredStatefulSet(&cluster, agentState.Status == metav1.ConditionTrue)
-	if err := r.ensureOwned(ctx, &cluster, sts, mergeStatefulSet); err != nil {
+	agentState := []metav1.Condition{planAgentState(&cluster, live)}
+	onVolume := agentState[0].Status == metav1.ConditionTrue
+	held := false
+	if onVolume {
+		owned, err := r.ownAgentStateVolumes(ctx, &cluster, live)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		held = owned.Status != metav1.ConditionTrue
+		agentState = append(agentState, owned)
+	}
+	sts := DesiredStatefulSet(&cluster, onVolume)
+	if held {
+		err = r.shrinkNodes(ctx, &cluster, live)
+	} else {
+		err = r.ensureOwned(ctx, &cluster, sts, mergeStatefulSet)
+	}
+	if err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -133,41 +157,38 @@ func (r *KVCacheClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	// even when nothing else on the cluster changes. The interval is
 	// far below the leaf validity so we wake up many times before the
 	// rotation window opens.
+	if held {
+		return ctrl.Result{RequeueAfter: heldRequeueInterval}, nil
+	}
 	return ctrl.Result{RequeueAfter: mtlsRotationCheckInterval}, nil
 }
 
 // planAgentState decides whether the nodes keep agent session state on a
 // volume, and returns the decision as the AgentStatePersistent condition.
+// `live` is nil when there is no StatefulSet.
 //
 // Kubernetes does not allow a claim template to be added to a StatefulSet, and
 // a pod that mounts a missing one is never created. A StatefulSet from before
 // this volume existed is therefore left without it until someone recreates it.
-func (r *KVCacheClusterReconciler) planAgentState(
-	ctx context.Context, cluster *kvcachev1alpha1.KVCacheCluster) (metav1.Condition, error) {
+func planAgentState(cluster *kvcachev1alpha1.KVCacheCluster, live *appsv1.StatefulSet) metav1.Condition {
 	c := metav1.Condition{Type: "AgentStatePersistent", Status: metav1.ConditionFalse}
 	if !wantsAgentStateVolume(cluster) {
 		c.Reason = "Disabled"
 		c.Message = "agentState.enabled is false: a pod restart erases agent session state"
-		return c, nil
+		return c
 	}
-	name := childName(cluster.Name, "nodes")
-	var live appsv1.StatefulSet
-	err := r.Get(ctx, client.ObjectKey{Name: name, Namespace: cluster.Namespace}, &live)
-	if client.IgnoreNotFound(err) != nil {
-		return c, err
-	}
-	if err == nil && !hasClaimTemplate(&live, agentStateVolume) {
+	if live != nil && !hasClaimTemplate(live, agentStateVolume) {
 		c.Reason = "StatefulSetHasNoVolume"
 		c.Message = fmt.Sprintf("a pod restart erases agent session state: StatefulSet %s was created "+
 			"without a volume for it, and Kubernetes does not allow one to be added. To have it recreated "+
 			"with the volume, which restarts all nodes at once and erases the sessions they hold now, run: "+
-			"kubectl -n %s delete statefulset %s", name, cluster.Namespace, name)
-		return c, nil
+			"kubectl -n %s delete statefulset %s", live.Name, cluster.Namespace, live.Name)
+		return c
 	}
 	c.Status = metav1.ConditionTrue
 	c.Reason = "OnVolume"
 	c.Message = "each node keeps agent session state on its own volume"
-	return c, nil
+	return c
 }
 
 // ensureMtlsSecret creates the per-cluster mTLS Secret on first
@@ -303,15 +324,12 @@ func (r *KVCacheClusterReconciler) updateStatus(
 	cluster *kvcachev1alpha1.KVCacheCluster,
 	sts *appsv1.StatefulSet,
 	mtlsLeafNotAfter time.Time,
-	agentState metav1.Condition,
+	agentState []metav1.Condition,
 ) error {
 	// Re-fetch the StatefulSet so .Status fields reflect what the apps
 	// controller has reported (the `sts` we built is desired-state only).
 	var live appsv1.StatefulSet
-	if err := r.Get(ctx, client.ObjectKeyFromObject(sts), &live); err != nil {
-		if apierrors.IsNotFound(err) {
-			return nil
-		}
+	if err := r.Get(ctx, client.ObjectKeyFromObject(sts), &live); client.IgnoreNotFound(err) != nil {
 		return err
 	}
 
@@ -347,7 +365,12 @@ func (r *KVCacheClusterReconciler) updateStatus(
 	// SetStatusCondition keeps the transition time of an unchanged condition.
 	newStatus.Conditions = append([]metav1.Condition{}, cluster.Status.Conditions...)
 	meta.SetStatusCondition(&newStatus.Conditions, readyCondition)
-	meta.SetStatusCondition(&newStatus.Conditions, agentState)
+	if len(agentState) == 1 {
+		meta.RemoveStatusCondition(&newStatus.Conditions, conditionVolumesOwned)
+	}
+	for _, c := range agentState {
+		meta.SetStatusCondition(&newStatus.Conditions, c)
+	}
 
 	// Surface the mTLS leaf NotAfter so operators can `kubectl get`
 	// the rotation cadence at a glance.

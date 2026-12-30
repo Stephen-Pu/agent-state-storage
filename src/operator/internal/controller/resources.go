@@ -317,7 +317,10 @@ func agentStateClaim(cluster *kvcachev1alpha1.KVCacheCluster) corev1.PersistentV
 		class = s.StorageClassName
 	}
 	return corev1.PersistentVolumeClaim{
-		ObjectMeta: metav1.ObjectMeta{Name: agentStateVolume},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        agentStateVolume,
+			Annotations: map[string]string{clusterUIDAnnotation: string(cluster.UID)},
+		},
 		Spec: corev1.PersistentVolumeClaimSpec{
 			AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
 			StorageClassName: class,

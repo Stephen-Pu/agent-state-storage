@@ -82,14 +82,45 @@ spec:
 - It is not replicated. A session exists only on the node that wrote it, so a
   client must keep using the same pod, for example
   `<cluster>-nodes-0.<cluster>-nodes.<namespace>.svc.cluster.local:7000`.
-- Deleting the `KVCacheCluster` keeps the volumes. A new cluster with the same
-  name and namespace opens the old sessions. To erase them, delete the
-  `agent-state-<cluster>-nodes-*` PersistentVolumeClaims.
+- Deleting the `KVCacheCluster` keeps the volumes. To erase the sessions, delete
+  the `agent-state-<cluster>-nodes-*` PersistentVolumeClaims.
 - The size and class are used when the StatefulSet is created. Later changes to
   them have no effect.
 
 The `AgentStatePersistent` condition in `.status.conditions` tells whether the
 state is on a volume.
+
+### Volumes of an earlier cluster
+
+A StatefulSet uses any claim that has the right name, so a new cluster could
+open the sessions of a deleted one with the same name. To prevent this, every
+claim records the UID of its cluster in the annotation
+`kvcache.io/cluster-uid`. When a node would get a claim that records another
+cluster, or has no record (for example one restored from a snapshot), the
+operator does not start, add or update nodes. The condition
+`AgentStateVolumesOwned` is then `False` and lists the claims with their UIDs.
+Running nodes are left as they are, and lowering `nodeReplicas` still works.
+
+To open such volumes, first make sure that they are the ones you want and that
+nothing writes to them. Then name each one:
+
+```yaml
+spec:
+  agentState:
+    takeover:
+      clusterUID: <metadata.uid of this KVCacheCluster>
+      volumes:
+        - claimUID: <metadata.uid of the PersistentVolumeClaim>
+          fromClusterUID: <the UID it records; leave out if it has none>
+```
+
+The confirmation covers only these claims. It does not cover others of the same
+source, a claim that replaces one of them, or a later cluster made from the same
+manifest. A claim that another pod still mounts is not taken over.
+
+This prevents mistakes, not attacks: whoever can create pods in the namespace
+can mount the volumes anyway. Kubernetes can also still restart a pod that
+already belongs to the StatefulSet. Do not set the annotation by hand.
 
 ### Clusters created by an older operator
 
@@ -105,6 +136,10 @@ The operator creates it again with the volume. All nodes restart at once, and
 the sessions they hold in memory are erased, as with any restart. Do not use
 `--cascade=orphan`: Kubernetes cannot add the volume to the pods that stay, so
 they would keep running without it.
+
+A StatefulSet that has the volume but no record of its cluster is left as it is
+until you recreate it with the same command. Its volumes are kept; confirm them
+as described above.
 
 ## Build & test
 
