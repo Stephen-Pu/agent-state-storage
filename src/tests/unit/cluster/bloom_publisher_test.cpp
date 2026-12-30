@@ -17,6 +17,7 @@
 
 #include <gtest/gtest.h>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <functional>
 #include <string>
@@ -183,6 +184,34 @@ TEST(NodeDirectorySketchTest, AdoptsPeerSketchAndAnswersMaybeHas) {
 
 // Directory started AFTER a sketch is already present must seed it
 // off the initial GetPrefix — not wait for a future Watch event.
+// For ThreadSanitizer: a peer's sketch goes away while a lookup uses it.
+TEST(NodeDirectorySketchTest, LooksUpWhileThePeerLeaves) {
+    InMemoryEtcdClient etcd;
+    BloomPublisher::Options o{};
+    o.node_id = "node-a";
+    BloomPublisher pub(&etcd, o);
+    pub.Add(Key(1));
+    HrwRing       ring;
+    NodeDirectory dir(&etcd, &ring);
+    std::string   err;
+    ASSERT_TRUE(dir.Start(&err)) << err;
+    std::atomic<bool> stop{false};
+    std::atomic<int>  hits{0};
+    std::thread       lookups([&] {
+        while (!stop) hits += dir.PeerMaybeHas("node-a", Key(1));
+    });
+    for (int i = 0; i < 20; ++i) {
+        const int before = hits;
+        ASSERT_TRUE(pub.PublishNow(&err)) << err;
+        EXPECT_TRUE(WaitFor([&] { return hits > before; }));
+        ASSERT_TRUE(etcd.Delete(pub.Key(), &err)) << err;
+        EXPECT_TRUE(WaitFor([&] { return dir.SketchCount() == 0; }));
+    }
+    stop = true;
+    lookups.join();
+    dir.Stop();
+}
+
 TEST(NodeDirectorySketchTest, SeedsExistingSketchOnStart) {
     InMemoryEtcdClient etcd;
 

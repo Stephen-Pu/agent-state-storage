@@ -44,117 +44,165 @@ bool NodeDirectory::Start(std::string* err) {
         return false;
     }
 
-    // Phase K-4 — startup decides ONE primary source of truth.
-    //
-    //   * If the CP leader already published a ClusterView, adopt it
-    //     and run "lean" — view watch only, no prefix watch.
-    //   * Otherwise, seed from the /kvcache/nodes/ prefix and arm the
-    //     prefix watch. The view watch is opened regardless so the
-    //     first leader publish promotes us to lean mode.
-    //
-    // The prefix path is the recovery mode; under steady-state we
-    // expect ~1 RPC/event (the view) instead of one event per node.
-    bool view_seeded = false;
-    if (!opts_.view_key.empty()) {
-        std::string vget_err;
-        if (auto kv = etcd_->Get(opts_.view_key, &vget_err); kv.has_value()) {
-            view_seeded = ApplyClusterViewJson(kv->value);
-        }
+    // Phase K-4 — ONE primary source of truth. If the CP leader has published a
+    // ClusterView, adopt it and watch only the view. Otherwise follow the
+    // /kvcache/nodes/ prefix; the first view that appears takes over.
+    // Phase K-5 — peer bloom sketches are independent of both: they are routing
+    // hints, not membership data.
+    stop_          = false;
+    read_view_     = !opts_.view_key.empty();
+    read_nodes_    = true;
+    read_sketches_ = !opts_.sketch_prefix.empty();
+    CatchUp();
+    if (nodes_watch_ == 0 && !view_active_) {
+        if (err) *err = "node_directory: WatchPrefix failed";
+        Stop();
+        return false;
     }
-
-    if (!view_seeded) {
-        // No view yet — start in prefix-driven mode.
-        std::lock_guard lk(mu_);
-        OpenPrefixWatchLocked();
-        if (watch_handle_ == 0) {
-            if (err) *err = "node_directory: WatchPrefix failed";
-            running_.store(false);
-            return false;
-        }
-    }
-
-    if (!opts_.view_key.empty()) {
-        // Always arm the view watch — even when we just seeded from
-        // it, a future PUT (next epoch) needs to land somewhere.
-        view_watch_handle_ = etcd_->WatchPrefix(opts_.view_key,
-            [this](const WatchEvent& ev) { OnClusterViewWatch(ev); });
-        // View-watch failure is non-fatal: prefix mode keeps working.
-    }
-
-    // Phase K-5 — seed + watch peer bloom sketches. Independent of
-    // both the prefix and view paths; sketches are routing hints,
-    // not membership data. A failure here is benign (router falls
-    // back to pure HRW with no overlap bias).
-    if (!opts_.sketch_prefix.empty()) {
-        std::string sget_err;
-        auto sk_seed = etcd_->GetPrefix(opts_.sketch_prefix, &sget_err);
-        for (const auto& kv : sk_seed) {
-            const std::string node_id =
-                KeyToNodeId(kv.key, opts_.sketch_prefix);
-            if (node_id.empty()) continue;
-            ApplyPeerSketch(node_id, kv.value);
-        }
-        sketch_watch_handle_ = etcd_->WatchPrefix(opts_.sketch_prefix,
-            [this](const WatchEvent& ev) { OnSketchWatch(ev); });
-    }
+    worker_ = std::thread([this] { WorkerLoop(); });
     return true;
 }
 
 void NodeDirectory::Stop() {
     if (!running_.exchange(false)) return;
-    if (watch_handle_ != 0 && etcd_) {
-        etcd_->Unwatch(watch_handle_);
-        watch_handle_ = 0;
+    {
+        std::lock_guard lk(queue_mu_);
+        stop_ = true;
     }
-    if (view_watch_handle_ != 0 && etcd_) {
-        etcd_->Unwatch(view_watch_handle_);
-        view_watch_handle_ = 0;
+    queue_cv_.notify_all();
+    if (worker_.joinable()) worker_.join();
+    for (WatchHandle* h : {&nodes_watch_, &view_watch_, &sketches_watch_}) {
+        if (*h != 0) etcd_->Unwatch(*h);
+        *h = 0;
     }
-    if (sketch_watch_handle_ != 0 && etcd_) {
-        etcd_->Unwatch(sketch_watch_handle_);
-        sketch_watch_handle_ = 0;
+    std::lock_guard lk(queue_mu_);
+    queue_.clear();
+}
+
+WatchHandle NodeDirectory::Subscribe(Source source, const std::string& prefix) {
+    return etcd_->WatchPrefix(prefix, [this, source](const WatchEvent& ev) {
+        // etcd clients may hold their own lock here, and take it in every call.
+        {
+            std::lock_guard lk(queue_mu_);
+            queue_.push_back({source, ev});
+        }
+        queue_cv_.notify_all();
+    });
+}
+
+void NodeDirectory::WorkerLoop() {
+    for (;;) {
+        const bool        complete = CatchUp();
+        std::deque<Event> events;
+        {
+            std::unique_lock lk(queue_mu_);
+            const auto       ready = [&] { return stop_ || !queue_.empty(); };
+            if (complete) {
+                queue_cv_.wait(lk, ready);
+            } else {
+                queue_cv_.wait_for(lk, opts_.retry_period, ready);
+            }
+            if (stop_) return;
+            events.swap(queue_);
+        }
+        for (const Event& e : events) Apply(e);
     }
 }
 
-// Phase K-5 — peer sketch handlers.
-void NodeDirectory::OnSketchWatch(const WatchEvent& ev) {
-    const std::string node_id =
-        KeyToNodeId(ev.kv.key, opts_.sketch_prefix);
+void NodeDirectory::Apply(const Event& e) {
+    switch (e.source) {
+        case Source::kNodes:    OnNode(e.ev); break;
+        case Source::kView:     OnView(e.ev); break;
+        case Source::kSketches: OnSketch(e.ev); break;
+    }
+}
+
+bool NodeDirectory::CatchUp() {
+    if (read_view_) read_view_ = !ReadView();
+    if (view_active_) {
+        read_nodes_ = false;
+        if (nodes_watch_ != 0) etcd_->Unwatch(nodes_watch_);
+        nodes_watch_ = 0;
+    } else if (read_nodes_) {
+        read_nodes_ = !ReadNodes();
+    }
+    if (read_sketches_) read_sketches_ = !ReadSketches();
+    return !read_view_ && !read_nodes_ && !read_sketches_;
+}
+
+bool NodeDirectory::ReadNodes() {
+    if (nodes_watch_ == 0) nodes_watch_ = Subscribe(Source::kNodes, opts_.key_prefix);
+    if (nodes_watch_ == 0) return false;
+    std::string err;
+    const auto  kvs = etcd_->GetPrefix(opts_.key_prefix, &err);
+    if (!err.empty()) return false;  // keep the nodes that are known
+    std::unordered_map<std::string, NodeEndpoint> table;
+    for (const auto& kv : kvs) {
+        const std::string id = KeyToNodeId(kv.key, opts_.key_prefix);
+        std::string       host;
+        uint16_t          port = 0;
+        if (id.empty() || !DecodeNodeValue(kv.value, &host, &port)) continue;
+        table[id] = NodeEndpoint{host, port, DialTarget(host, port)};
+    }
+    ReplaceTable(std::move(table));
+    return true;
+}
+
+bool NodeDirectory::ReadView() {
+    if (view_watch_ == 0) view_watch_ = Subscribe(Source::kView, opts_.view_key);
+    if (view_watch_ == 0) return false;
+    std::string err;
+    const auto  kv = etcd_->Get(opts_.view_key, &err);
+    if (!kv) return err.empty();
+    ApplyView(kv->value);
+    return true;
+}
+
+bool NodeDirectory::ReadSketches() {
+    if (sketches_watch_ == 0) sketches_watch_ = Subscribe(Source::kSketches, opts_.sketch_prefix);
+    if (sketches_watch_ == 0) return false;
+    std::string err;
+    const auto  kvs = etcd_->GetPrefix(opts_.sketch_prefix, &err);
+    if (!err.empty()) return false;
+    for (const auto& kv : kvs) {
+        const std::string id = KeyToNodeId(kv.key, opts_.sketch_prefix);
+        if (!id.empty()) ApplySketch(id, kv.value);
+    }
+    return true;
+}
+
+// Phase K-5 — PUT installs a peer's sketch, DELETE drops it.
+void NodeDirectory::OnSketch(const WatchEvent& ev) {
+    const std::string node_id = KeyToNodeId(ev.kv.key, opts_.sketch_prefix);
     if (node_id.empty()) return;
     if (ev.type == WatchEventType::kDelete) {
         std::lock_guard lk(mu_);
         sketches_.erase(node_id);
         return;
     }
-    ApplyPeerSketch(node_id, ev.kv.value);
+    ApplySketch(node_id, ev.kv.value);
 }
 
-void NodeDirectory::ApplyPeerSketch(const std::string& node_id,
-                                      const std::string& blob) {
+void NodeDirectory::ApplySketch(const std::string& node_id, const std::string& blob) {
     routing::BloomParams params{0, 0};
     std::vector<uint8_t> bytes;
     if (!DecodeBloomSnapshot(blob, &params, &bytes)) return;
     std::lock_guard lk(mu_);
-    auto it = sketches_.find(node_id);
-    if (it == sketches_.end()) {
-        auto fresh = std::make_unique<routing::AggregatedBloom>(params);
-        fresh->Set(params, std::move(bytes));
-        sketches_.emplace(node_id, std::move(fresh));
-    } else {
-        it->second->Set(params, std::move(bytes));
-    }
+    auto&           sketch = sketches_[node_id];
+    if (!sketch) sketch = std::make_shared<routing::AggregatedBloom>(params);
+    sketch->Set(params, std::move(bytes));
 }
 
 bool NodeDirectory::PeerMaybeHas(const std::string& node_id,
                                    std::span<const uint8_t> key) const {
-    // Snapshot the pointer under our mutex; AggregatedBloom's own
-    // mutex handles the read.
-    routing::AggregatedBloom* sketch = nullptr;
+    // AggregatedBloom's own mutex handles the read. Our reference keeps the
+    // sketch alive if the peer's entry is removed meanwhile.
+    std::shared_ptr<routing::AggregatedBloom> sketch;
     {
         std::lock_guard lk(mu_);
         auto it = sketches_.find(node_id);
         if (it == sketches_.end()) return false;
-        sketch = it->second.get();
+        sketch = it->second;
     }
     return sketch->MaybeContains(key);
 }
@@ -166,148 +214,55 @@ std::size_t NodeDirectory::SketchCount() const noexcept {
 
 // Phase K-3 — incoming events on /kvcache/cluster/view. Delete is the
 // signal that the leader's lease expired (or someone explicitly
-// dropped it). Treat that as "view is gone; the prefix watch is the
-// source of truth again" by resetting the epoch tracking — a fresh
-// leader's epoch=1 will be accepted next.
-void NodeDirectory::OnClusterViewWatch(const WatchEvent& ev) {
-    if (ev.type == WatchEventType::kDelete) {
-        bool need_reopen = false;
-        {
-            std::lock_guard lk(mu_);
-            last_view_leader_.clear();
-            last_view_epoch_ = 0;
-            if (view_active_) {
-                view_active_  = false;
-                need_reopen   = true;
-            }
-        }
-        // Phase K-4 — leader's view is gone; promote the prefix
-        // watch back to primary so the table keeps converging.
-        // We're inside the etcd dispatcher's mutex right now;
-        // OpenPrefixWatch calls back INTO etcd (GetPrefix +
-        // WatchPrefix), which would re-acquire the same mutex →
-        // self-deadlock. Detach a thread to break the call chain.
-        if (need_reopen) {
-            std::thread([this] { OpenPrefixWatch(); }).detach();
-        }
+// dropped it). The node prefix is the source of truth again, and the epoch
+// tracking is reset: a fresh leader's epoch=1 will be accepted next. The table
+// keeps the nodes of the view until the prefix has been read.
+void NodeDirectory::OnView(const WatchEvent& ev) {
+    if (ev.kv.key != opts_.view_key) return;
+    if (ev.type != WatchEventType::kDelete) {
+        ApplyView(ev.kv.value);
         return;
     }
-    ApplyClusterViewJson(ev.kv.value);
+    last_view_leader_.clear();
+    last_view_epoch_ = 0;
+    if (view_active_) read_nodes_ = true;
+    view_active_ = false;
 }
 
-bool NodeDirectory::ApplyClusterViewJson(const std::string& json) {
-    if (json.empty()) return false;
-    nlohmann::json doc;
+void NodeDirectory::ApplyView(const std::string& json) {
+    std::string                                   leader_id;
+    uint64_t                                      epoch = 0;
+    std::unordered_map<std::string, NodeEndpoint> table;
     try {
-        doc = nlohmann::json::parse(json);
-    } catch (...) {
-        // Bad JSON shouldn't sink the directory — the prefix-watch
-        // path keeps the table fresh on its own.
-        return false;
-    }
-    const auto leader_id = doc.value("leader_id", std::string{});
-    const uint64_t epoch = doc.value("epoch", uint64_t{0});
-
-    // Phase K-4 — track the prefix-watch handle to close OUTSIDE the
-    // lock to avoid invert-order deadlock with the etcd dispatcher.
-    WatchHandle prefix_handle_to_close = 0;
-    bool accepted = false;
-    {
-        std::lock_guard lk(mu_);
-        if (leader_id == last_view_leader_ && epoch <= last_view_epoch_) {
-            return false;  // stale
-        }
-        last_view_leader_ = leader_id;
-        last_view_epoch_  = epoch;
-        accepted = true;
-
-        // Adopt the view's membership wholesale.
-        table_.clear();
-        const auto& nodes = doc.value("nodes", nlohmann::json::array());
-        for (const auto& n : nodes) {
-            const auto id   = n.value("node_id", std::string{});
-            const auto host = n.value("host",    std::string{});
-            const uint16_t port = static_cast<uint16_t>(
-                n.value("grpc_port", uint32_t{0}));
+        const auto doc = nlohmann::json::parse(json);
+        leader_id      = doc.value("leader_id", std::string{});
+        epoch          = doc.value("epoch", uint64_t{0});
+        for (const auto& n : doc.value("nodes", nlohmann::json::array())) {
+            const auto     id   = n.value("node_id", std::string{});
+            const auto     host = n.value("host", std::string{});
+            const uint16_t port = static_cast<uint16_t>(n.value("grpc_port", uint32_t{0}));
             if (id.empty() || host.empty() || port == 0) continue;
-            table_[id] = NodeEndpoint{host, port, DialTarget(host, port)};
+            table[id] = NodeEndpoint{host, port, DialTarget(host, port)};
         }
-        RebuildRingLocked();
-
-        if (!view_active_) {
-            view_active_ = true;
-            // Hand off the prefix-watch handle for closure below.
-            prefix_handle_to_close = watch_handle_;
-            watch_handle_          = 0;
-        }
+    } catch (const nlohmann::json::exception&) {
+        // A bad view shouldn't sink the directory: what it knows stays.
+        return;
     }
-    if (prefix_handle_to_close != 0 && etcd_) {
-        // Phase K-4 — Unwatch from a detached thread.
-        //
-        // ApplyClusterViewJson is invoked synchronously from the
-        // etcd watcher callback path, and the InMemoryEtcdClient (+
-        // some real backends) holds its dispatcher mutex during
-        // callback delivery. Calling Unwatch directly here would
-        // re-enter that same mutex → self-deadlock. The detached
-        // thread breaks the call chain so Unwatch sees the
-        // dispatcher mutex released and completes cleanly.
-        IEtcdClient* e = etcd_;
-        const WatchHandle h = prefix_handle_to_close;
-        std::thread([e, h] { e->Unwatch(h); }).detach();
-    }
-    return accepted;
+    if (leader_id == last_view_leader_ && epoch <= last_view_epoch_) return;  // stale
+    last_view_leader_ = leader_id;
+    last_view_epoch_  = epoch;
+    view_active_      = true;  // CatchUp() ends the watch of the node prefix
+    ReplaceTable(std::move(table));
 }
 
-// Open the prefix watch under mu_, having re-seeded from the live
-// /kvcache/nodes/ prefix so any deltas we missed while in view-mode
-// are reflected in the table immediately. Safe to call from
-// OnClusterViewWatch's delete handler because OnClusterViewWatch
-// releases its own lock_guard before invoking us — see the comment
-// at the call site.
-void NodeDirectory::OpenPrefixWatchLocked() {
-    if (watch_handle_ != 0 || !etcd_) return;
-    std::string ignore;
-    auto seed = etcd_->GetPrefix(opts_.key_prefix, &ignore);
-    table_.clear();
-    for (const auto& kv : seed) {
-        const std::string id = KeyToNodeId(kv.key, opts_.key_prefix);
-        if (id.empty()) continue;
-        std::string host;
-        uint16_t    port = 0;
-        if (!DecodeNodeValue(kv.value, &host, &port)) continue;
-        table_[id] = NodeEndpoint{host, port, DialTarget(host, port)};
-    }
-    RebuildRingLocked();
-    watch_handle_ = etcd_->WatchPrefix(opts_.key_prefix,
-        [this](const WatchEvent& ev) { OnWatch(ev); });
-}
-
-// Public-shaped helper used by OnClusterViewWatch's delete branch.
-// Takes mu_, does the re-seed + Watch, releases.
-void NodeDirectory::OpenPrefixWatch() {
-    std::lock_guard lk(mu_);
-    OpenPrefixWatchLocked();
-}
-
-void NodeDirectory::OnWatch(const WatchEvent& ev) {
-    const std::string node_id =
-        KeyToNodeId(ev.kv.key, opts_.key_prefix);
+void NodeDirectory::OnNode(const WatchEvent& ev) {
+    // While a view is live it is the sole source of truth. Events of the prefix
+    // may still be queued then.
+    if (view_active_) return;
+    const std::string node_id = KeyToNodeId(ev.kv.key, opts_.key_prefix);
     if (node_id.empty()) return;
 
     std::lock_guard lk(mu_);
-    // Phase K-6 — view-mode wins. When ApplyClusterViewJson flips
-    // view_active_=true it also fires off a detached thread to call
-    // etcd_->Unwatch on the prefix handle (the detach is mandatory
-    // because Unwatch would otherwise self-deadlock on the etcd
-    // dispatcher's mutex). On Linux runners under load that thread
-    // can be scheduled tens-to-hundreds of milliseconds later, and
-    // any /kvcache/nodes/ PUT racing in that window otherwise
-    // mutates the table behind the view's back — corrupting
-    // membership and breaking the K-3 invariant "the CP-published
-    // ClusterView is the SOLE source of truth while it's live."
-    // Drop the event at the entry point; the detached Unwatch will
-    // catch up eventually and the source dries up at that point.
-    if (view_active_) return;
     if (ev.type == WatchEventType::kDelete) {
         table_.erase(node_id);
     } else {
@@ -316,6 +271,12 @@ void NodeDirectory::OnWatch(const WatchEvent& ev) {
         if (!DecodeNodeValue(ev.kv.value, &host, &port)) return;
         table_[node_id] = NodeEndpoint{host, port, DialTarget(host, port)};
     }
+    RebuildRingLocked();
+}
+
+void NodeDirectory::ReplaceTable(std::unordered_map<std::string, NodeEndpoint> table) {
+    std::lock_guard lk(mu_);
+    table_ = std::move(table);
     RebuildRingLocked();
 }
 
