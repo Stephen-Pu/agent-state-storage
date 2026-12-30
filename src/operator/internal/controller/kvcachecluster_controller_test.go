@@ -16,6 +16,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"math/big"
+	"os"
 	"reflect"
 	"strconv"
 	"strings"
@@ -201,6 +202,36 @@ func TestNodesGetTheCacheSizes(t *testing.T) {
 	want["KVCACHE_MAX_ENTRY_BYTES"] = "64Mi"
 	if got := sizes(); !reflect.DeepEqual(got, want) {
 		t.Errorf("got %v, want %v", got, want)
+	}
+}
+
+// Likewise the transport. Without one the node uses its own default.
+func TestNodesGetTheTransport(t *testing.T) {
+	cluster := sampleCluster()
+	for _, want := range []string{"tcp", "loopback", ""} {
+		cluster.Spec.NixlBackend = want
+		got, set := "", false
+		for _, e := range DesiredStatefulSet(cluster, false).Spec.Template.Spec.Containers[0].Env {
+			if e.Name == "KVCACHE_NIXL_BACKEND" {
+				got, set = e.Value, true
+			}
+		}
+		if got != want || set != (want != "") {
+			t.Errorf("nixlBackend %q: got %q, set: %t", want, got, set)
+		}
+	}
+}
+
+// The node exits with a transport that it does not have.
+func TestCRDAllowsOnlyTransportsThatExist(t *testing.T) {
+	for _, dir := range []string{"../../config/crd", "../../../deploy/helm/kvcache/crds"} {
+		body, err := os.ReadFile(dir + "/kvcacheclusters.kvcache.io.yaml")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(body), "enum: [loopback, tcp, ucx]\n") {
+			t.Errorf("%s: other values for nixlBackend", dir)
+		}
 	}
 }
 

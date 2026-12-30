@@ -58,11 +58,20 @@ writes and lookups often choose different nodes, and most lookups then miss.
 With `etcd.byoEtcd=true`, give each release an etcd of its own. The keys do not
 contain the name of a release, so two releases on one etcd would act as one cluster.
 
-### RDMA
+### Memory transport
 
-`node.nixlBackend` is `tcp` by default. `ucx` needs a node image built with
-`-DKVCACHE_ENABLE_UCX=ON`; the image from `Dockerfile.kvstore-node` does not
-have it, and a node started with `ucx` exits.
+Clients send and get cached KV over gRPC (`NodeData.Write`, `NodeData.Read`).
+`node.nixlBackend` adds a second way:
+
+- `loopback`, the default: none.
+- `tcp`: it has no authentication and no encryption. Until now it was the
+  default. A client that sends to the slot directly or uses `Fetch` needs it.
+- `ucx` (RDMA): it needs a node image built with `-DKVCACHE_ENABLE_UCX=ON`. The
+  image from `Dockerfile.kvstore-node` does not have it, and a node started with
+  `ucx` exits.
+
+`helm upgrade --reuse-values` keeps `tcp` from an older chart. Add
+`--set node.nixlBackend=loopback`, or use `--reset-then-reuse-values`.
 
 ## Cached KV
 

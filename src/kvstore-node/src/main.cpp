@@ -2,7 +2,7 @@
 //
 // Phase M-1 scope: bind the NodeData gRPC service (LLD §3) onto the
 // container's grpc port. The agent talks to the binary through this
-// service; metadata flows over gRPC, KV bytes flow over NIXL.
+// service. The KV bytes flow over gRPC too, or over NIXL.
 //
 // What this binary does today:
 //
@@ -173,6 +173,12 @@ int Run(int argc, char** argv) {
                 "kvstore-node: WARNING: %s has no effect: cached KV stays in memory, the "
                 "NVMe tier is not connected yet\n", name);
         }
+    }
+    if (const char* v = std::getenv("KVCACHE_NIXL_BACKEND"); v && std::strcmp(v, "tcp") == 0) {
+        std::fprintf(stderr,
+            "kvstore-node: WARNING: the tcp memory transport (KVCACHE_NIXL_BACKEND) has no "
+            "authentication and no encryption. Clients can do without it: NodeData.Write "
+            "and Read carry cached KV over gRPC\n");
     }
     if (!cold_base_url.empty()) {
         std::fprintf(stderr,

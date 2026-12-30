@@ -250,7 +250,6 @@ metadata:
 spec:
   nodeReplicas: 3
   image: ghcr.io/stephen-pu/kvcache:dev
-  nixlBackend: tcp
   tier:
     pinnedBytes: 8Gi          # entries that are being written
     dramBytes:   96Gi         # finished entries
@@ -262,3 +261,11 @@ YAML
 # 4. Watch the StatefulSet roll up.
 kubectl -n kvcache get sts demo-nodes -w
 ```
+
+`nixlBackend` gives the nodes a second way to the cached KV, next to gRPC:
+`loopback` (none, also the default), `tcp` (no authentication, no encryption) or
+`ucx` (needs a node image that is built with it; others exit). Until now the
+nodes did not get this setting. A cluster that has `tcp` there will use it after
+an upgrade of the operator, and its nodes restart, so remove it if you do not need
+it. `gdr`, `gds` and `nvlink`, which never existed in the node, are not accepted
+any more: remove them before the upgrade.

@@ -232,6 +232,9 @@ func DesiredStatefulSet(cluster *kvcachev1alpha1.KVCacheCluster, agentStateOnVol
 	if v := cluster.Spec.Tier.MaxEntryBytes; v != "" {
 		container.Env = append(container.Env, corev1.EnvVar{Name: "KVCACHE_MAX_ENTRY_BYTES", Value: v})
 	}
+	if v := cluster.Spec.NixlBackend; v != "" {
+		container.Env = append(container.Env, corev1.EnvVar{Name: "KVCACHE_NIXL_BACKEND", Value: v})
+	}
 	mtlsVol, mtlsMount := MtlsVolume(cluster)
 	container.VolumeMounts = append(container.VolumeMounts, mtlsMount)
 	container.Args = append(container.Args,

@@ -177,10 +177,14 @@ class Workloads(unittest.TestCase):
 
 
 class Transport(unittest.TestCase):
-    def test_default_backend_is_in_the_standard_image(self):
-        # Dockerfile.kvstore-node does not build UCX; with "ucx" that node exits.
-        env = {e["name"]: e.get("value") for e in node_pod()["containers"][0]["env"]}
-        self.assertEqual(env["KVCACHE_NIXL_BACKEND"], "tcp")
+    def test_memory_transport_must_be_asked_for(self):
+        # "tcp" has no authentication. "ucx" is not in the image of
+        # Dockerfile.kvstore-node, and that node exits with it.
+        for settings, backend in [((), "loopback"), (("node.nixlBackend=tcp",), "tcp")]:
+            with self.subTest(settings):
+                env = {e["name"]: e.get("value")
+                       for e in node_pod(*settings)["containers"][0]["env"]}
+                self.assertEqual(env["KVCACHE_NIXL_BACKEND"], backend)
 
     def refused(self, *settings):
         r = helm(*settings)
