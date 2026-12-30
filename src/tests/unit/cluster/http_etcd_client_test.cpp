@@ -17,10 +17,15 @@
 //      The integration tests cover a full KV + Lease + Watch life cycle.
 #include "cluster/etcd_client.h"
 
+#include <arpa/inet.h>
 #include <gtest/gtest.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <map>
 #include <string>
 #include <thread>
 #include <vector>
@@ -65,6 +70,101 @@ TEST(HttpEtcdClientTest, BackendNameIsStable) {
     // referencing the class name; this test is a compile-time guard for the
     // expected backend identifier string.
     EXPECT_STREQ("http-etcd", "http-etcd");
+}
+
+// ---- answers of a real etcd -----------------------------------------------
+
+// Serves fixed answers, one connection at a time.
+class CannedEtcd {
+   public:
+    explicit CannedEtcd(std::map<std::string, std::string> answers)
+        : answers_(std::move(answers)), fd_(::socket(AF_INET, SOCK_STREAM, 0)) {
+        sockaddr_in a{};
+        a.sin_family      = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t len = sizeof(a);
+        if (::bind(fd_, reinterpret_cast<sockaddr*>(&a), len) != 0 || ::listen(fd_, 8) != 0 ||
+            ::getsockname(fd_, reinterpret_cast<sockaddr*>(&a), &len) != 0) {
+            return;
+        }
+        port_   = ntohs(a.sin_port);
+        thread_ = std::thread([this] { Serve(); });
+    }
+    ~CannedEtcd() {
+        stop_ = true;
+        // Wakes accept().
+        const int c = ::socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in a{};
+        a.sin_family      = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        a.sin_port        = htons(port_);
+        (void)::connect(c, reinterpret_cast<sockaddr*>(&a), sizeof(a));
+        ::close(c);
+        if (thread_.joinable()) thread_.join();
+        ::close(fd_);
+    }
+    std::string Endpoint() const { return "http://127.0.0.1:" + std::to_string(port_); }
+
+   private:
+    void Serve() {
+        while (!stop_) {
+            const int c = ::accept(fd_, nullptr, nullptr);
+            if (c < 0) return;
+            std::string in;
+            char        buf[4096];
+            ssize_t     n;
+            // The requests are small: headers, then a body that ends with '}'.
+            while ((in.find("\r\n\r\n") == std::string::npos || in.back() != '}') &&
+                   (n = ::read(c, buf, sizeof(buf))) > 0) {
+                in.append(buf, static_cast<std::size_t>(n));
+            }
+            std::string body = "{}";
+            for (const auto& [path, answer] : answers_) {
+                if (in.rfind("POST " + path + " ", 0) == 0) body = answer;
+            }
+            const std::string out = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                                    "Connection: close\r\nContent-Length: " +
+                                    std::to_string(body.size()) + "\r\n\r\n" + body;
+            (void)!::write(c, out.data(), out.size());
+            ::close(c);
+        }
+    }
+
+    std::map<std::string, std::string> answers_;
+    int                                fd_;
+    uint16_t                           port_ = 0;
+    std::atomic<bool>                  stop_{false};
+    std::thread                        thread_;
+};
+
+bool KeepAlive(const std::string& answer, std::string* err) {
+    CannedEtcd              etcd({{"/v3/lease/keepalive", answer}});
+    HttpEtcdClient::Options o;
+    o.endpoint   = etcd.Endpoint();
+    auto client  = HttpEtcdClient::Create(o, err);
+    if (!client) return false;
+    err->clear();
+    return client->LeaseKeepAlive(12345, err);
+}
+
+TEST(HttpEtcdClientTest, KeepAliveOfALiveLease) {
+    std::string err;
+    EXPECT_TRUE(KeepAlive(R"({"result":{"header":{"revision":"1"},"ID":"12345","TTL":"10"}})", &err))
+        << err;
+}
+
+// etcd 3.6.10 leaves a TTL of zero out of its answer.
+TEST(HttpEtcdClientTest, KeepAliveOfALostLeaseFails) {
+    for (const char* answer : {
+             R"({"result":{"header":{"revision":"1"},"ID":"12345"}})",
+             R"({"result":{"header":{"revision":"1"},"ID":"12345","TTL":"0"}})",
+             R"({"error":{"code":14,"message":"etcdserver: no leader"}})",
+             "{}",
+         }) {
+        std::string err;
+        EXPECT_FALSE(KeepAlive(answer, &err)) << answer;
+        EXPECT_FALSE(err.empty()) << answer;
+    }
 }
 
 // ---- opt-in integration tests ---------------------------------------------
@@ -156,6 +256,7 @@ TEST_F(HttpEtcdIntegrationTest, LeaseLifecycle) {
     EXPECT_TRUE(client_->Get(k, &err).has_value());
 
     EXPECT_TRUE(client_->LeaseRevoke(lease, &err)) << err;
+    EXPECT_FALSE(client_->LeaseKeepAlive(lease, &err)) << "a lost lease was renewed";
     // Etcd applies the revoke asynchronously; give it a moment.
     for (int i = 0; i < 20; ++i) {
         if (!client_->Get(k, &err).has_value()) break;

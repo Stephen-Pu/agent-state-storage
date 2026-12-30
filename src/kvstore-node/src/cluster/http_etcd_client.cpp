@@ -375,15 +375,14 @@ bool HttpEtcdClient::LeaseKeepAlive(LeaseId id, std::string* err) {
     json req{{"ID", std::to_string(id)}};
     json resp;
     if (!PostJson(*impl_, "/v3/lease/keepalive", req, &resp, err)) return false;
-    // etcd returns TTL=0 if the lease was already expired or doesn't exist.
-    if (resp.contains("result") && resp["result"].contains("TTL")) {
-        const std::string ttl = resp["result"]["TTL"].get<std::string>();
-        if (ttl == "0") {
-            if (err) *err = "etcd: lease expired or not found";
-            return false;
-        }
+    // The TTL of a lease that expired or never existed is 0, which etcd's JSON
+    // leaves out. So only an answer with a TTL means that the lease is alive.
+    if (resp.contains("result") && resp["result"].value("TTL", "0") != "0") return true;
+    if (err) {
+        *err = resp.contains("result") ? "etcd: lease expired or not found"
+                                       : "etcd: lease not renewed: " + resp.dump();
     }
-    return true;
+    return false;
 }
 
 bool HttpEtcdClient::LeaseRevoke(LeaseId id, std::string* err) {

@@ -104,6 +104,32 @@ TEST(BloomPublisherTest, StartPublishesSnapshot) {
     pub.Stop();
 }
 
+TEST(BloomPublisherTest, PublishesWithTheLeaseTheNodeHasNow) {
+    InMemoryEtcdClient etcd;
+    std::string        err;
+    LeaseId            lease = etcd.LeaseGrant(60, &err);
+    BloomPublisher::Options o{};
+    o.node_id         = "node-a";
+    o.expected_chunks = 1024;
+    o.lease           = [&] { return lease; };
+    BloomPublisher pub(&etcd, o);
+    ASSERT_TRUE(pub.PublishNow(&err)) << err;
+    EXPECT_EQ(etcd.Get(pub.Key(), &err)->lease, lease);
+
+    // The node lost its lease, the sketch went with it, and it registered again.
+    ASSERT_TRUE(etcd.LeaseRevoke(lease, &err)) << err;
+    ASSERT_FALSE(etcd.Get(pub.Key(), &err).has_value());
+    lease = etcd.LeaseGrant(60, &err);
+    ASSERT_TRUE(pub.PublishNow(&err)) << err;
+    EXPECT_EQ(etcd.Get(pub.Key(), &err)->lease, lease);
+
+    // A node that is stopping has no lease. A sketch without one would stay forever.
+    ASSERT_TRUE(etcd.LeaseRevoke(lease, &err)) << err;
+    lease = kNoLease;
+    EXPECT_FALSE(pub.PublishNow(&err));
+    EXPECT_FALSE(etcd.Get(pub.Key(), &err).has_value());
+}
+
 TEST(NodeDirectorySketchTest, AdoptsPeerSketchAndAnswersMaybeHas) {
     InMemoryEtcdClient etcd;
 

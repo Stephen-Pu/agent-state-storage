@@ -87,7 +87,12 @@ bool BloomPublisher::PublishNow(std::string* err) {
     }
     const auto blob = EncodeSnapshot();
     const std::string value(blob.begin(), blob.end());
-    if (!etcd_->Put(key_, value, opts_.lease, nullptr, err)) return false;
+    const LeaseId lease = opts_.lease ? opts_.lease() : kNoLease;
+    if (opts_.lease && lease == kNoLease) {
+        if (err) *err = "bloom_publisher: the node is not registered";
+        return false;
+    }
+    if (!etcd_->Put(key_, value, lease, nullptr, err)) return false;
     publish_count_.fetch_add(1, std::memory_order_relaxed);
     return true;
 }

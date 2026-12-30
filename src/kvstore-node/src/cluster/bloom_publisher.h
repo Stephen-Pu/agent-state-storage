@@ -26,6 +26,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <span>
 #include <string>
@@ -41,10 +42,11 @@ class BloomPublisher {
    public:
     struct Options {
         std::string node_id;
-        // Lease the published key is bound to. Typically reuse the
-        // NodeRegistrar's lease so the sketch dies with the node.
-        // 0 = no lease (test convenience; the key persists).
-        LeaseId   lease = kNoLease;
+        // Returns the lease the published key is bound to, asked for at each
+        // publish: the NodeRegistrar's lease changes when the node registers
+        // again. The sketch dies with the node. Empty = no lease (test
+        // convenience; the key persists).
+        std::function<LeaseId()> lease;
         // Capacity / FPR knobs for the LocalBloom. Defaults size for
         // ~1M chunks at 1% FPR — sketches end up ~1.2 MiB on the
         // wire, which is fine for a 30s publish cadence.
