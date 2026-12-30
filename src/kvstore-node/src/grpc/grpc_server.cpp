@@ -134,7 +134,8 @@ std::shared_ptr<::grpc::ChannelCredentials> PeerCredentials(
 GrpcServer::GrpcServer(const Options& opts, ::grpc::Service* service)
     : GrpcServer(opts, std::vector<::grpc::Service*>{service}) {}
 
-GrpcServer::GrpcServer(const Options& opts, const std::vector<::grpc::Service*>& services) {
+GrpcServer::GrpcServer(const Options& opts, const std::vector<::grpc::Service*>& services)
+    : stop_grace_(opts.stop_grace) {
     auto creds = BuildCredentials(opts, &error_);
     if (!creds) {
         return;  // error_ already set by BuildCredentials
@@ -151,6 +152,16 @@ GrpcServer::GrpcServer(const Options& opts, const std::vector<::grpc::Service*>&
     // M1 — agentstate.v1 allows 4 MiB per value, so a request with several
     // values exceeds gRPC's 4 MiB default.
     builder.SetMaxReceiveMessageSize(64 << 20);
+    const auto ms = [](std::chrono::milliseconds t) { return static_cast<int>(t.count()); };
+    builder.AddChannelArgument(GRPC_ARG_KEEPALIVE_TIME_MS, ms(opts.keepalive_time));
+    // Ask connections without a call too.
+    builder.AddChannelArgument(GRPC_ARG_KEEPALIVE_PERMIT_WITHOUT_CALLS, 1);
+    // How long to wait for the answer. gRPC 1.80 goes by the second one, which
+    // is a minute by default and has no name in the public headers.
+    builder.AddChannelArgument(GRPC_ARG_KEEPALIVE_TIMEOUT_MS, ms(opts.keepalive_timeout));
+    builder.AddChannelArgument("grpc.http2.ping_timeout_ms", ms(opts.keepalive_timeout));
+    // Older versions stop asking after two pings without data in between.
+    builder.AddChannelArgument(GRPC_ARG_HTTP2_MAX_PINGS_WITHOUT_DATA, 0);
     for (auto* service : services) builder.RegisterService(service);
     server_ = builder.BuildAndStart();
     if (!server_) {
@@ -169,7 +180,7 @@ GrpcServer::~GrpcServer() { Stop(); }
 
 void GrpcServer::Stop() {
     if (server_) {
-        server_->Shutdown();
+        server_->Shutdown(std::chrono::system_clock::now() + stop_grace_);
         server_.reset();
     }
 }
