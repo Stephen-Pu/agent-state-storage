@@ -118,6 +118,11 @@ class AsyncClient:
             raise translate(e) from None
 
     async def open_blob(self, name: str) -> AsyncIterator[bytes] | None:
+        """The blob as an iterator of chunks, or None if it does not exist.
+
+        The download can still fail after the first chunks. Use them only once the
+        iterator has ended without an error. Closing it early ends the download.
+        """
         call = self._stub.GetBlob(pb.GetBlobRequest(tenant=self.tenant, name=name))
         try:
             first = await call.read()
@@ -130,12 +135,14 @@ class AsyncClient:
         async def chunks() -> AsyncIterator[bytes]:
             if first is grpc.aio.EOF:
                 return
-            yield first.data
             try:
+                yield first.data
                 while (c := await call.read()) is not grpc.aio.EOF:
                     yield c.data
             except grpc.RpcError as e:
                 raise translate(e) from None
+            finally:
+                call.cancel()
 
         return chunks()
 

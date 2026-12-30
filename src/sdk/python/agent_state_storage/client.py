@@ -129,7 +129,11 @@ class Client:
             raise translate(e) from None
 
     def open_blob(self, name: str) -> Iterator[bytes] | None:
-        """The blob as an iterator of chunks, or None if it does not exist."""
+        """The blob as an iterator of chunks, or None if it does not exist.
+
+        The download can still fail after the first chunks. Use them only once the
+        iterator has ended without an error. Closing it early ends the download.
+        """
         stream = self._stub.GetBlob(pb.GetBlobRequest(tenant=self.tenant, name=name))
         try:
             first = next(stream, None)
