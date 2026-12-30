@@ -383,26 +383,17 @@ int main(int argc, char** argv) {
                 // forwarding is encrypted + mutually-authenticated
                 // instead of falling through to InsecureChannel.
                 if (!tls_ca.empty() && !tls_cert.empty() && !tls_key.empty()) {
-                    auto slurp = [](const std::string& p) {
-                        std::FILE* f = std::fopen(p.c_str(), "rb");
-                        if (!f) return std::string{};
-                        std::string out;
-                        char buf[4096];
-                        while (auto n = std::fread(buf, 1, sizeof(buf), f)) {
-                            out.append(buf, n);
-                        }
-                        std::fclose(f);
-                        return out;
-                    };
-                    const auto ca_pem   = slurp(tls_ca);
-                    const auto cert_pem = slurp(tls_cert);
-                    const auto key_pem  = slurp(tls_key);
-                    if (!ca_pem.empty() && !cert_pem.empty() && !key_pem.empty()) {
-                        svc.EnableMtlsClient(ca_pem, cert_pem, key_pem,
-                                              /*target_override=*/"");
-                        std::fprintf(stderr,
-                            "kvstore-node: peer-stub mTLS enabled\n");
+                    std::string terr;
+                    auto creds = kvcache::node::grpc_server::PeerCredentials(
+                        tls_ca, tls_cert, tls_key, grpc_opts.tls_refresh_sec, &terr);
+                    if (!creds) {
+                        std::fprintf(stderr, "kvstore-node: %s\n", terr.c_str());
+                        kv_ctx_close(ctx);
+                        return 1;
                     }
+                    svc.EnableMtlsClient(std::move(creds), /*target_override=*/"");
+                    std::fprintf(stderr,
+                        "kvstore-node: peer-stub mTLS enabled\n");
                 }
             }
 

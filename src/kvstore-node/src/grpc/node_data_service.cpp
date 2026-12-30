@@ -213,17 +213,13 @@ static security::CertInfo ClientCertInfo(::grpc::ServerContext* ctx) {
     return info;
 }
 
-void NodeDataServiceImpl::EnableMtlsClient(std::string ca_pem,
-                                            std::string cert_pem,
-                                            std::string key_pem,
+void NodeDataServiceImpl::EnableMtlsClient(std::shared_ptr<::grpc::ChannelCredentials> creds,
                                             std::string ssl_target_name_override) {
     // Drop any existing cached stubs — they were built against the
     // old credentials. Subsequent GetPeerStub calls will rebuild them
     // with the SSL channel.
     std::lock_guard<std::mutex> lk(stub_mu_);
-    peer_tls_ca_                   = std::move(ca_pem);
-    peer_tls_cert_                 = std::move(cert_pem);
-    peer_tls_key_                  = std::move(key_pem);
+    peer_creds_                    = std::move(creds);
     peer_tls_ssl_target_override_  = std::move(ssl_target_name_override);
     stubs_.clear();
 }
@@ -285,20 +281,13 @@ NodeDataServiceImpl::GetPeerStub(const std::string& node_id) {
     // Phase N-2 — pick channel credentials. mTLS is the production
     // path (EnableMtlsClient called); the insecure fallback is for
     // tests + dev rigs that never wire any cert material.
-    std::shared_ptr<::grpc::ChannelCredentials> creds;
     std::shared_ptr<::grpc::Channel> channel;
-    if (!peer_tls_ca_.empty() && !peer_tls_cert_.empty() &&
-        !peer_tls_key_.empty()) {
-        ::grpc::SslCredentialsOptions sopts;
-        sopts.pem_root_certs  = peer_tls_ca_;
-        sopts.pem_cert_chain  = peer_tls_cert_;
-        sopts.pem_private_key = peer_tls_key_;
-        creds = ::grpc::SslCredentials(sopts);
+    if (peer_creds_) {
         ::grpc::ChannelArguments cargs;
         if (!peer_tls_ssl_target_override_.empty()) {
             cargs.SetSslTargetNameOverride(peer_tls_ssl_target_override_);
         }
-        channel = ::grpc::CreateCustomChannel(ep->dial_target, creds, cargs);
+        channel = ::grpc::CreateCustomChannel(ep->dial_target, peer_creds_, cargs);
     } else {
         channel = ::grpc::CreateChannel(ep->dial_target,
                                           ::grpc::InsecureChannelCredentials());

@@ -3,9 +3,9 @@
 // NodeRuntime so they don't have to pull the dep transitively.
 //
 // Phase N-1 added mTLS — when the caller hands in a (ca, cert, key)
-// trio the server uses `grpc::SslServerCredentials` with
-// REQUEST_AND_REQUIRE_CLIENT_CERT_AND_VERIFY (i.e. mutual TLS, not
-// just server-auth). With paths empty the server falls back to
+// trio the server uses mutual TLS (it requires and verifies a client
+// certificate, not just server-auth) and picks up renewed files while
+// it runs. With paths empty the server falls back to
 // `grpc::InsecureServerCredentials` — the dev / unit-test default.
 #pragma once
 
@@ -17,6 +17,12 @@
 #include <grpcpp/grpcpp.h>
 
 namespace kvcache::node::grpc_server {
+
+// Credentials to dial another node with the same mTLS material. New connections
+// use the files as they are then. Null and `err` if they cannot be used.
+std::shared_ptr<::grpc::ChannelCredentials> PeerCredentials(
+    const std::string& ca_path, const std::string& cert_path, const std::string& key_path,
+    unsigned refresh_sec, std::string* err);
 
 class GrpcServer {
    public:
@@ -31,6 +37,11 @@ class GrpcServer {
         std::string tls_ca_pem_path;
         std::string tls_cert_pem_path;
         std::string tls_key_pem_path;
+        // How often to look for renewed files. New connections use them;
+        // open ones go on. While the files cannot be used, for example
+        // because the key does not belong to the certificate, gRPC logs
+        // an error and refuses new connections.
+        unsigned    tls_refresh_sec = 30;
     };
 
     // Construct + bind + start serving. On success Ok() returns true

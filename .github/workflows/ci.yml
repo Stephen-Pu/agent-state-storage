@@ -249,14 +249,15 @@ jobs:
             libcurl4-openssl-dev libssl-dev \
             libgrpc++-dev protobuf-compiler-grpc libprotobuf-dev protobuf-compiler
 
-      - name: Build kvstore-node and the agent-state tests
+      - name: Build kvstore-node, the agent-state and the TLS tests
         run: |
           cmake -S src -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build build -j --target kvstore-node \
-            test_ordered_log_store test_blob_store test_agent_state_service
+            test_ordered_log_store test_blob_store test_agent_state_service \
+            test_grpc_server_tls
 
-      - name: ctest (agent state)
-        run: ctest --test-dir build --output-on-failure --timeout 120 -R 'OrderedLogStore|BlobStore|AgentState'
+      - name: ctest (agent state, TLS)
+        run: ctest --test-dir build --output-on-failure --timeout 120 -R 'OrderedLogStore|BlobStore|AgentState|Tls'
 
       - uses: actions/setup-python@v5
         with: { python-version: "3.11" }
