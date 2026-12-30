@@ -159,7 +159,7 @@ GitHub Actions (`.github/workflows/ci.yml`) runs these jobs on every push and PR
 | `cpp`                | ~3 min | CMake + Ninja + ctest (26 binaries)            |
 | `go-cp`              | ~1 min | `go vet`, `go build`, `go test -short`         |
 | `go-cp-integration`  | ~2 min | embedded-etcd registry tests                   |
-| `go-operator`        | ~1 min | `go vet`, `go build`                           |
+| `go-operator`        | ~1 min | `go vet`, `go build`, `go test`                |
 | `go-kvctl`           | ~30 s  | `go vet`, `go build`                           |
 | `python-adapter`     | ~3 min | Build `libkvcache.so` + pytest E2E             |
 | `python-sdk`         | ~5 min | Ubuntu 24.04: `kvstore-node` with gRPC, agent-state ctest, SDK + integrations pytest |
