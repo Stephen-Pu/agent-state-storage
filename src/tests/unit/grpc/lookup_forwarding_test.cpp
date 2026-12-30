@@ -534,6 +534,40 @@ TEST(LookupForwarding, ReserveSealForwardsViaHandleMap) {
 // own the key, so that service forwards it and remembers who issued the handle.
 class ForwardedHandle : public ::testing::Test {
    protected:
+    // Passes everything on to the service. A Publish that another node has
+    // forwarded waits `before`, and its answer `after`.
+    struct SlowService final : NodeData::Service {
+        ::grpc::Status Reserve(::grpc::ServerContext* c, const kvcache::proto::ReserveRequest* q,
+                               kvcache::proto::ReserveResponse* r) override {
+            return impl->Reserve(c, q, r);
+        }
+        ::grpc::Status Publish(::grpc::ServerContext* c, const kvcache::proto::PublishRequest* q,
+                               kvcache::proto::PublishResponse* r) override {
+            const bool from_node = c->client_metadata().count("x-kvcache-forwarded") > 0;
+            if (from_node) std::this_thread::sleep_for(before);
+            const auto s = impl->Publish(c, q, r);
+            if (from_node) std::this_thread::sleep_for(after);
+            return s;
+        }
+        ::grpc::Status Seal(::grpc::ServerContext* c, const kvcache::proto::SealRequest* q,
+                            kvcache::proto::SealResponse* r) override {
+            ++seals;
+            return impl->Seal(c, q, r);
+        }
+        NodeDataServiceImpl*      impl = nullptr;
+        std::chrono::milliseconds before{0}, after{0};
+        std::atomic<int>          seals{0};
+    };
+
+    struct Node {
+        std::string                          id;
+        std::unique_ptr<NodeDataServiceImpl> service;
+        SlowService                          slow;
+        std::unique_ptr<GrpcServer>          server;
+        std::unique_ptr<NodeRegistrar>       registrar;
+        std::unique_ptr<NodeData::Stub>      stub;
+    };
+
     void SetUp() override {
         kv_ctx_config_t cfg{};
         cfg.abi_version = KVCACHE_ABI_VERSION;
@@ -547,7 +581,8 @@ class ForwardedHandle : public ::testing::Test {
             GrpcServer::Options so;
             so.bind_host = "127.0.0.1";
             so.port      = 0;
-            n->server = std::make_unique<GrpcServer>(so, n->service.get());
+            n->slow.impl = n->service.get();
+            n->server    = std::make_unique<GrpcServer>(so, &n->slow);
             ASSERT_TRUE(n->server->Ok());
             NodeRegistrar::Options ro{};
             ro.node_id        = n->id;
@@ -578,7 +613,7 @@ class ForwardedHandle : public ::testing::Test {
     }
 
     // Reserves a slot through the node that does not own the key.
-    uint64_t Reserve(uint32_t first_token) {
+    uint64_t Reserve(uint32_t first_token, uint32_t ttl_seconds = 0) {
         kvcache::proto::ReserveRequest req;
         auto* loc = req.mutable_locator();
         loc->set_tenant_id(std::string(16, 't'));
@@ -586,6 +621,7 @@ class ForwardedHandle : public ::testing::Test {
         loc->set_prefix_hash(std::to_string(1000000000000000ull + first_token));
         loc->set_version(1);
         req.set_bytes(kBytes);
+        req.set_ttl_seconds(ttl_seconds);
         std::string key = loc->tenant_id() + std::string("\x07\0\0\0\0\0\0\0", 8) +
                           loc->prefix_hash();
         const bool a_owns = ring_.Primary({reinterpret_cast<const uint8_t*>(key.data()),
@@ -598,14 +634,14 @@ class ForwardedHandle : public ::testing::Test {
         return resp.server_handle();
     }
 
-    ::grpc::Status Publish(uint64_t handle, bool forwarded) {
+    ::grpc::Status Publish(uint64_t handle, bool forwarded, Node* via = nullptr) {
         ::grpc::ClientContext c;
         if (forwarded) c.AddMetadata("x-kvcache-forwarded", "1");
         kvcache::proto::PublishRequest req;
         req.set_server_handle(handle);
         req.set_watermark(kBytes);
         kvcache::proto::PublishResponse resp;
-        return front_->stub->Publish(&c, req, &resp);
+        return (via ? via : front_)->stub->Publish(&c, req, &resp);
     }
 
     ::grpc::Status Seal(uint64_t handle, uint32_t first_token) {
@@ -617,21 +653,13 @@ class ForwardedHandle : public ::testing::Test {
         return front_->stub->Seal(&c, req, &resp);
     }
 
-    struct Node {
-        std::string                          id;
-        std::unique_ptr<NodeDataServiceImpl> service;
-        std::unique_ptr<GrpcServer>          server;
-        std::unique_ptr<NodeRegistrar>       registrar;
-        std::unique_ptr<NodeData::Stub>      stub;
-    };
-
     static constexpr uint64_t kBytes = 4096;
     kv_ctx_t*          ctx_ = nullptr;
     InMemoryEtcdClient etcd_;
     HrwRing            ring_;
     NodeDirectory      dir_{&etcd_, &ring_};
-    Node               a_{"node-a", {}, {}, {}, {}};
-    Node               b_{"node-b", {}, {}, {}, {}};
+    Node               a_{"node-a", {}, {}, {}, {}, {}};
+    Node               b_{"node-b", {}, {}, {}, {}, {}};
     Node*              owner_ = nullptr;
     Node*              front_ = nullptr;
 };
@@ -661,6 +689,49 @@ TEST_F(ForwardedHandle, SealLeavesNoEntry) {
     ASSERT_TRUE(Seal(h, 71000).ok());
     EXPECT_EQ(front_->service->TrackedHandles(), 0u);
     EXPECT_EQ(owner_->service->TrackedHandles(), 0u);
+}
+
+// The owner has renewed the reservation, but its answer takes until after the
+// forwarding node would have dropped its entry. The write must go on.
+TEST_F(ForwardedHandle, SlowAnswerDoesNotLoseTheEntry) {
+    const uint64_t h     = Reserve(73000, /*ttl_seconds=*/1);
+    Node* const    front = front_;
+    Node* const    owner = owner_;
+    owner->slow.before   = std::chrono::milliseconds(700);
+    owner->slow.after    = std::chrono::milliseconds(600);
+    ::grpc::Status published;
+    std::thread    publish([&] { published = Publish(h, /*forwarded=*/false, front); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    for (uint32_t t = 74000; t < 74400; t += 100) ASSERT_NE(Reserve(t, 1), 0u);
+    publish.join();
+    front_ = front;
+    ASSERT_TRUE(published.ok()) << published.error_message();
+    EXPECT_TRUE(Seal(h, 73000).ok());
+    // Both nodes share the library in this test, so the seal alone would work.
+    EXPECT_EQ(owner->slow.seals, 1) << "the forwarding node no longer knows the owner";
+}
+
+// A client that has gone ends nothing, so its entries have to go in time.
+TEST_F(ForwardedHandle, AbandonedReservationsLeaveNoEntry) {
+    uint32_t       token = 72000;
+    const uint64_t kept  = Reserve(token, /*ttl_seconds=*/2);
+    Node* const    front = front_;
+    for (int round = 0; round < 3; ++round) {
+        for (int i = 0; i < 3; ++i) {
+            const uint64_t h = Reserve(token += 100, 1);
+            ASSERT_NE(h, 0u);
+            if (i == 0) ASSERT_TRUE(Publish(h, /*forwarded=*/false).ok());
+        }
+        front_ = front;
+        ASSERT_TRUE(Publish(kept, /*forwarded=*/false).ok());
+        std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+        ASSERT_NE(Reserve(token += 100, 1), 0u);
+        // The kept one and the last one, each at both nodes.
+        EXPECT_EQ(a_.service->TrackedHandles() + b_.service->TrackedHandles(), 4u);
+    }
+    front_ = front;
+    EXPECT_TRUE(Publish(kept, /*forwarded=*/false).ok());
+    EXPECT_TRUE(Seal(kept, 72000).ok());
 }
 
 // ---------------------------------------------------------------------------

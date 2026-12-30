@@ -348,6 +348,29 @@ TEST_F(Reservations, ExpiredOnesMakeRoom) {
     EXPECT_TRUE(Publish(standard).ok()) << "0 is the default of 5 minutes";
 }
 
+// The service keeps records of its own for each handle. A client that has gone
+// never ends its handles, so they have to go with the reservation.
+TEST_F(Reservations, AbandonedOnesLeaveNoRecord) {
+    uint64_t kept = 0, h = 0;
+    ASSERT_TRUE(Reserve(2, &kept).ok());
+    for (int round = 0; round < 3; ++round) {
+        for (int i = 0; i < 3; ++i) ASSERT_TRUE(Reserve(1, &h).ok());
+        ASSERT_TRUE(Publish(h).ok());
+        ASSERT_TRUE(Publish(kept).ok());
+        std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+        ASSERT_TRUE(Reserve(1, &h).ok());
+        EXPECT_EQ(svc_->TrackedHandles(), 2u) << "round " << round;
+    }
+    EXPECT_TRUE(Publish(kept).ok());
+}
+
+// Or a client could keep a slot for years without using it.
+TEST_F(Reservations, TtlHasALimit) {
+    uint64_t h = 0;
+    EXPECT_TRUE(Reserve(3600, &h).ok());
+    EXPECT_EQ(Reserve(3601, &h).error_code(), ::grpc::StatusCode::INVALID_ARGUMENT);
+}
+
 TEST_F(Reservations, PublishingKeepsOneAlive) {
     uint64_t used = 0, h = 0;
     ASSERT_TRUE(Reserve(/*ttl_seconds=*/2, &used).ok());

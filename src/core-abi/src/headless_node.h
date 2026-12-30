@@ -340,12 +340,17 @@ class HeadlessNode {
 
     void OnDramEvict(const node::tier::DramKey& key);
 
+    // Take a write handle out of handles_ to end it. Whoever gets it owns the
+    // slot: another Seal or a Release of the same handle finds nothing.
+    // Returns `unknown` if there is no such handle.
+    int TakeIngest(kv_handle_t handle, int unknown, HandleState* st);
+
     // Shared commit body used by both Seal() and SealByChunkPath().
-    // Caller must have already looked up `st` and (for Seal) computed
+    // Caller must have taken `st` with TakeIngest and (for Seal) computed
     // `chunk_path`; this method performs the DRAM stage + ART insert +
     // event publish + slot cleanup.  Must be called WITHOUT mu_ held
-    // (it acquires mu_evict_ and mu_ internally at the right points).
-    int SealCommit(kv_handle_t handle, const HandleState& st,
+    // (it acquires mu_evict_ internally at the right point).
+    int SealCommit(const HandleState& st,
                    const std::vector<node::prefix::ChunkHash>& chunk_path);
 
     // ----- Refcount-deferred eviction sweep (Phase G-2) -----
