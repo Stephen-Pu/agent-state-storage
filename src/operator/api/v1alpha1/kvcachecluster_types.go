@@ -96,8 +96,8 @@ type EtcdSpec struct {
 
 // ControlPlaneSpec configures the in-cluster control-plane StatefulSet.
 type ControlPlaneSpec struct {
-	// Image. Default: same image as the node pods (built from the same
-	// repo at this stage).
+	// Image of the control plane. Without it no control plane is made: the
+	// node image does not contain one. An existing one keeps its image.
 	Image string `json:"image,omitempty"`
 	// Replicas. Default: 3 for HA via etcd leader election.
 	// +kubebuilder:validation:Minimum=1

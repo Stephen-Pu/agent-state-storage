@@ -495,3 +495,22 @@ func TestInMemoryClusterIgnoresOldVolumes(t *testing.T) {
 		t.Errorf("unexpected condition %+v", c)
 	}
 }
+
+func TestInMemoryClusterHasNoVolumeCondition(t *testing.T) {
+	b := clusterB(1)
+	r, cli := newReconciler(t, b)
+	reconcileOnce(t, r, b)
+	expectOwned(t, cli, b)
+
+	if err := cli.Delete(context.Background(), liveNodes(t, cli, b)); err != nil {
+		t.Fatal(err)
+	}
+	off := false
+	change(t, cli, b, func(s *kvcachev1alpha1.KVCacheClusterSpec) {
+		s.AgentState = &kvcachev1alpha1.AgentStateSpec{Enabled: &off}
+	})
+	reconcileOnce(t, r, b)
+	if got := ownership(t, cli, b); got.Type != "" {
+		t.Errorf("a cluster without volumes reports %s/%s", got.Status, got.Reason)
+	}
+}

@@ -175,6 +175,7 @@ func sampleCluster(ns string) *kvcachev1alpha1.KVCacheCluster {
 				PinnedBytes: "1Gi",
 				DramBytes:   "1Gi",
 			},
+			ControlPlane: &kvcachev1alpha1.ControlPlaneSpec{Image: "ghcr.io/stephen-pu/kvcache-cp:e2e"},
 		},
 	}
 }

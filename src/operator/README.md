@@ -22,9 +22,19 @@ Each `KVCacheCluster` drives a four-resource desired-state tree:
 | `StatefulSet` | `<cluster>-nodes` | `kvstore-node` replicas; per-pod PVC for agent session state, and one more when the NVMe tier is configured |
 | `Service` (headless) | `<cluster>-etcd` | etcd client + peer ports — emitted unless `byoEtcd: true` |
 | `StatefulSet` | `<cluster>-etcd` | 3-replica in-cluster etcd peer group; per-pod PVC for `/var/lib/etcd` |
-| `Service` (headless) | `<cluster>-cp` | control-plane gRPC port |
-| `StatefulSet` | `<cluster>-cp` | 3-replica control-plane, leader-elected through etcd |
+| `Service` (headless) | `<cluster>-cp` | control-plane gRPC (7101) and HTTP (7100: `/readyz`, `/metrics`) ports |
+| `StatefulSet` | `<cluster>-cp` | 3-replica control-plane, leader-elected through etcd; only with `spec.controlPlane.image` |
 | `Secret` (kubernetes.io/tls) | `<cluster>-mtls` | self-signed CA + leaf cert; mounted at `/etc/kvcache/tls/` on every pod, except the CA key, which only the operator reads |
+
+The node image does not contain the control plane. Build its image with
+`make docker-image-cp` and set `spec.controlPlane.image`. Without it the
+operator makes no control plane, and the condition `ControlPlaneReady` says so;
+nodes, sessions and certificates do not depend on it. Removing the image from
+the spec does not remove a control plane: it keeps the image it has. A
+StatefulSet `<cluster>-cp` that this cluster does not own, for example one of a
+deleted cluster with the same name, is left as it is (`NotOwned`). `Ready` is
+only about the nodes. The control plane does not use the mounted certificate yet:
+its gRPC port is plaintext and accepts any caller.
 
 A second controller reconciles `KVCacheTenant` CRs: it validates the
 spec (`tenantID` hex, parseable quota quantities, allowed

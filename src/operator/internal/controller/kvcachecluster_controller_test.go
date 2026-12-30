@@ -60,6 +60,7 @@ func sampleCluster() *kvcachev1alpha1.KVCacheCluster {
 				NvmePath:    "/var/lib/kvcache/nvme.bin",
 				NvmeBytes:   "1Ti",
 			},
+			ControlPlane: &kvcachev1alpha1.ControlPlaneSpec{Image: "ghcr.io/stephen-pu/kvcache-cp:dev"},
 		},
 	}
 }
