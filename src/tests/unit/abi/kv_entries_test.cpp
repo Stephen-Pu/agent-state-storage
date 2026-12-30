@@ -149,6 +149,34 @@ TEST_F(KvEntries, RangesOfAPrefixAreDifferentData) {
     EXPECT_EQ(Read(Find(0xA1, 100)), 2);
 }
 
+// An entry is read as a whole. Whoever asks for another part must not get this
+// one instead.
+TEST_F(KvEntries, FetchDoesNotPassOnePartOffAsAnother) {
+    Start(64);
+    auto upper              = Locator(0xA1, 5);
+    upper.range.layer_start = upper.range.layer_count = 16;
+    ASSERT_EQ(Write(upper, 100, 2), KV_OK);
+    const auto h     = Find(0xA1, 100);
+    auto       fetch = [&](std::vector<kv_range_t> ranges) {
+        std::vector<uint8_t> d(kBytes);
+        kv_buffer_desc_t     dst{};
+        dst.addr = d.data();
+        dst.len  = d.size();
+        kv_completion_t done{};
+        const int       rc = node_->Fetch(h, 0, ranges.data(), ranges.size(), dst, &done);
+        EXPECT_EQ(d[0], rc == KV_OK ? 2 : 0);
+        return rc;
+    };
+    auto lower        = upper.range, fewer = upper.range;
+    lower.layer_start = 0;
+    fewer.token_count = 8;
+    EXPECT_EQ(fetch({}), KV_OK);
+    EXPECT_EQ(fetch({upper.range}), KV_OK);
+    EXPECT_EQ(fetch({lower}), KV_E_INVAL);
+    EXPECT_EQ(fetch({fewer}), KV_E_INVAL);
+    EXPECT_EQ(fetch({upper.range, lower}), KV_E_INVAL);
+}
+
 // Memory for a few values, so many are evicted while they are being written.
 TEST_F(KvEntries, NoneIsLeftWithoutData) {
     Start(4);

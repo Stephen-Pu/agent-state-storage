@@ -144,7 +144,9 @@ int kv_publish(kv_ctx_t* ctx,
                uint64_t watermark);
 
 /*
- * kv_fetch — async transfer of one or more ranges into 'dst'.
+ * kv_fetch — async transfer of a value into 'dst', always as a whole.
+ * With n > 0 every range must be the one the value was written with (see the
+ * locator from kv_lookup); any other gives KV_E_INVAL.
  * Returns immediately with a completion handle. Caller must kv_wait().
  * Internal tier resolution and Priority Scheduler placement happens here
  * (LLD §3.5 / §5.1).
