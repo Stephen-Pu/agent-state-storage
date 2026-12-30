@@ -30,7 +30,9 @@ The node image does not contain the control plane. Build its image with
 `make docker-image-cp` and set `spec.controlPlane.image`. Without it the
 operator makes no control plane, and the condition `ControlPlaneReady` says so;
 nodes, sessions and certificates do not depend on it. Removing the image from
-the spec does not remove a control plane: it keeps the image it has. `Ready` is
+the spec does not remove a control plane: it keeps the image it has. A
+StatefulSet `<cluster>-cp` that this cluster does not own, for example one of a
+deleted cluster with the same name, is left as it is (`NotOwned`). `Ready` is
 only about the nodes. The control plane does not use the mounted certificate yet:
 its gRPC port is plaintext and accepts any caller.
 

@@ -155,7 +155,8 @@ func (r *KVCacheClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	if err := r.Get(ctx, client.ObjectKey{Namespace: cluster.Namespace, Name: childName(cluster.Name, "cp")}, liveCp); client.IgnoreNotFound(err) != nil {
 		return ctrl.Result{}, err
 	}
-	if image := controlPlaneImage(&cluster, liveCp); image != "" {
+	notOurs := liveCp.Name != "" && !metav1.IsControlledBy(liveCp, &cluster)
+	if image := controlPlaneImage(&cluster, liveCp); image != "" && !notOurs {
 		if err := r.ensureOwned(ctx, &cluster, DesiredControlPlaneService(&cluster), mergeService); err != nil {
 			return ctrl.Result{}, err
 		}
@@ -175,7 +176,7 @@ func (r *KVCacheClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	// even when nothing else on the cluster changes. The interval is
 	// far below the leaf validity so we wake up many times before the
 	// rotation window opens.
-	if held {
+	if held || notOurs {
 		return ctrl.Result{RequeueAfter: heldRequeueInterval}, nil
 	}
 	return ctrl.Result{RequeueAfter: mtlsRotationCheckInterval}, nil
@@ -217,6 +218,13 @@ func controlPlaneImage(cluster *kvcachev1alpha1.KVCacheCluster, live *appsv1.Sta
 // only about the nodes.
 func controlPlaneCondition(cluster *kvcachev1alpha1.KVCacheCluster, live *appsv1.StatefulSet) metav1.Condition {
 	c := metav1.Condition{Type: conditionControlPlane, Status: metav1.ConditionFalse}
+	if live.Name != "" && !metav1.IsControlledBy(live, cluster) {
+		c.Reason = "NotOwned"
+		c.Message = fmt.Sprintf("StatefulSet %s does not belong to this cluster, so it is left as it is. "+
+			"Kubernetes removes it if its cluster was deleted. If it stays and nothing else needs it, run: "+
+			"kubectl -n %s delete statefulset %s", live.Name, cluster.Namespace, live.Name)
+		return c
+	}
 	image := controlPlaneImage(cluster, live)
 	if image == "" {
 		c.Reason = "ImageNotSpecified"

@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -10,7 +11,9 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	kvcachev1alpha1 "github.com/Stephen-Pu/kvcache/operator/api/v1alpha1"
 )
@@ -145,5 +148,75 @@ func TestControlPlanePorts(t *testing.T) {
 	probe := ctr.ReadinessProbe.HTTPGet
 	if probe == nil || probe.Path != "/readyz" || probe.Port.String() != "http" {
 		t.Errorf("readiness probe %+v", ctr.ReadinessProbe)
+	}
+}
+
+// A cluster made with the name of a deleted one can meet its control plane. It
+// must not take over the image, count its pods or change it.
+func TestControlPlaneOfAnotherOwnerIsLeftAlone(t *testing.T) {
+	deleted := sampleCluster()
+	deleted.UID = "uid-a"
+	deleted.Spec.ControlPlane = &kvcachev1alpha1.ControlPlaneSpec{Image: "cp:a", Replicas: 1}
+	for name, tc := range map[string]struct {
+		image  string
+		orphan bool
+		after  string // the condition once the old one is gone
+	}{
+		"deleted cluster, no image": {"", false, "ImageNotSpecified"},
+		"deleted cluster, image":    {"cp:b", false, "BelowReplicaTarget"},
+		"no owner, no image":        {"", true, "ImageNotSpecified"},
+		"no owner, image":           {"cp:b", true, "BelowReplicaTarget"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			c := sampleCluster()
+			c.UID = "uid-b"
+			c.Spec.ControlPlane = &kvcachev1alpha1.ControlPlaneSpec{Image: tc.image, Replicas: 1}
+			r, cli := newReconciler(t, c)
+			old := DesiredControlPlaneStatefulSet(deleted, "cp:a")
+			if !tc.orphan {
+				if err := controllerutil.SetControllerReference(deleted, old, r.Scheme); err != nil {
+					t.Fatal(err)
+				}
+			}
+			old.Status.ReadyReplicas = 1
+			if err := cli.Create(ctx, old); err != nil {
+				t.Fatal(err)
+			}
+			before := controlPlane(t, cli, c)
+
+			res, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(c)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if after := controlPlane(t, cli, c); !reflect.DeepEqual(before, after) {
+				t.Errorf("changed the other control plane: %+v", after)
+			}
+			var svc corev1.Service
+			if err := cli.Get(ctx, client.ObjectKeyFromObject(old), &svc); !apierrors.IsNotFound(err) {
+				t.Errorf("made a Service for the other control plane (err %v)", err)
+			}
+			expectControlPlane(t, cli, c, metav1.ConditionFalse, "NotOwned", old.Name)
+			if !nodesExist(t, cli) {
+				t.Error("the nodes wait for the control plane")
+			}
+			// Nothing tells the operator when an object without an owner goes away.
+			if res.RequeueAfter > heldRequeueInterval {
+				t.Errorf("looks again after %s", res.RequeueAfter)
+			}
+
+			if err := cli.Delete(ctx, before); err != nil {
+				t.Fatal(err)
+			}
+			reconcileOnce(t, r, c)
+			expectControlPlane(t, cli, c, metav1.ConditionFalse, tc.after, "")
+			sts := controlPlane(t, cli, c)
+			if (sts != nil) != (tc.image != "") {
+				t.Fatalf("control plane after the old one was deleted: %+v", sts)
+			}
+			if sts != nil && (sts.Spec.Template.Spec.Containers[0].Image != "cp:b" || !metav1.IsControlledBy(sts, c)) {
+				t.Errorf("not the control plane of this cluster: %+v", sts)
+			}
+		})
 	}
 }
