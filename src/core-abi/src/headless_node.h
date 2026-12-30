@@ -375,8 +375,11 @@ class HeadlessNode {
     };
     mutable std::mutex                       mu_defer_;
     std::vector<DeferredEvict>               deferred_evicts_;
+    // Both guarded by mu_defer_. An entry is worth another try only after a
+    // reader has let go of one.
+    bool                                     sweep_due_    = false;
+    bool                                     sweeper_stop_ = false;
     std::condition_variable                  defer_cv_;
-    std::atomic<bool>                        sweeper_stop_{false};
     std::thread                              sweeper_;
 
     // True if the leaf was claimed and removed; false if it was

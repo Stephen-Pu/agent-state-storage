@@ -175,7 +175,10 @@ kv_handle_t HeadlessNode::FirstHandle() {
 HeadlessNode::~HeadlessNode() {
     // Stop the sweeper first; everything below may otherwise be torn
     // down while SweeperLoop is mid-iteration.
-    sweeper_stop_.store(true, std::memory_order_release);
+    {
+        std::lock_guard lk(mu_defer_);
+        sweeper_stop_ = true;
+    }
     defer_cv_.notify_all();
     if (sweeper_.joinable()) sweeper_.join();
 }
@@ -890,7 +893,11 @@ int HeadlessNode::Release(kv_handle_t handle) {
     } else if (st.kind == HandleKind::kRead && st.leaf) {
         st.leaf->refcount.Release();
         // Phase G-2 — releasing a reader may unblock a deferred
-        // eviction; nudge the sweeper out of its wait_for tick.
+        // eviction.
+        {
+            std::lock_guard lk(mu_defer_);
+            sweep_due_ = true;
+        }
         defer_cv_.notify_one();
     }
     return KV_OK;
@@ -1007,6 +1014,7 @@ void HeadlessNode::OnDramEvict(const node::tier::DramKey& key) {
     {
         std::lock_guard lk(mu_defer_);
         deferred_evicts_.push_back(std::move(entry));
+        sweep_due_ = true;  // the reader may have let go in the meantime
     }
     defer_cv_.notify_one();
 }
@@ -1046,29 +1054,23 @@ bool HeadlessNode::TryEvictNow(
     return true;
 }
 
-// Sweeper: every ~50ms (or sooner on a Release-driven notify), walk
-// the deferred queue and retry each entry's TryEvictNow. Drop entries
-// whose leaf was already replaced.
+// Sweeper: when a reader has let go of an entry, walk the deferred queue and
+// retry each entry's TryEvictNow. Drop entries whose leaf was already replaced.
 void HeadlessNode::SweeperLoop() {
-    constexpr auto kTick = std::chrono::milliseconds(50);
-    while (!sweeper_stop_.load(std::memory_order_acquire)) {
-        {
-            std::unique_lock<std::mutex> lk(mu_defer_);
-            defer_cv_.wait_for(lk, kTick, [&] {
-                return sweeper_stop_.load(std::memory_order_acquire) ||
-                       !deferred_evicts_.empty();
-            });
-        }
-        if (sweeper_stop_.load(std::memory_order_acquire)) break;
-
+    // Many readers may let go at once; one pass is enough for all of them.
+    constexpr auto kPause = std::chrono::milliseconds(50);
+    std::unique_lock<std::mutex> lk(mu_defer_);
+    while (true) {
+        defer_cv_.wait(lk, [&] {
+            return sweeper_stop_ || (sweep_due_ && !deferred_evicts_.empty());
+        });
+        if (sweeper_stop_) return;
+        sweep_due_ = false;
         // Move the current queue out so we don't hold mu_defer_ across
         // ART ops. Anything we can't evict this pass gets re-queued.
         std::vector<DeferredEvict> work;
-        {
-            std::lock_guard lk(mu_defer_);
-            work.swap(deferred_evicts_);
-        }
-        if (work.empty()) continue;
+        work.swap(deferred_evicts_);
+        lk.unlock();
 
         std::vector<DeferredEvict> still_pending;
         still_pending.reserve(work.size());
@@ -1090,12 +1092,9 @@ void HeadlessNode::SweeperLoop() {
                 still_pending.push_back(std::move(e));
             }
         }
-        if (!still_pending.empty()) {
-            std::lock_guard lk(mu_defer_);
-            for (auto& e : still_pending) {
-                deferred_evicts_.push_back(std::move(e));
-            }
-        }
+        lk.lock();
+        for (auto& e : still_pending) deferred_evicts_.push_back(std::move(e));
+        defer_cv_.wait_for(lk, kPause, [&] { return sweeper_stop_; });
     }
 }
 

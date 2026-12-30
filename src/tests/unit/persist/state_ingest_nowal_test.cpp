@@ -3,6 +3,8 @@
 #include "headless_node.h"
 
 #include <gtest/gtest.h>
+
+#include <chrono>
 #include <vector>
 
 #include "kvcache/kv_errors.h"
@@ -28,4 +30,16 @@ TEST(StateIngestNoWal, RefusesWithoutWalAndStagesNothing) {
     EXPECT_EQ(node->StatePut(id, blob.data(), blob.size()), KV_E_TIER_DOWN);
     std::vector<uint8_t> out;
     EXPECT_EQ(node->StateGet(id, &out), KV_E_TIER_DOWN);  // nothing to read; no DRAM-only entry
+}
+
+// The background thread sleeps when it has nothing to do. It must still end.
+TEST(StateIngestNoWal, NodeEndsPromptlyWhileIdle) {
+    HeadlessNode::Shutdown();  // of the test above, if it ran in this process
+    for (int i = 0; i < 20; ++i) {
+        std::string err;
+        ASSERT_NE(HeadlessNode::GetOrCreate(HeadlessNode::Options{}, &err), nullptr) << err;
+        const auto start = std::chrono::steady_clock::now();
+        HeadlessNode::Shutdown();
+        ASSERT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(2));
+    }
 }

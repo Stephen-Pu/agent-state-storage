@@ -20,6 +20,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -99,7 +100,9 @@ class MutableBufferPool {
     std::vector<IngestHandle>               expired_;
     std::atomic<IngestHandle> next_handle_{1};
 
-    std::atomic<bool>    stop_{false};
+    std::mutex              stop_mu_;
+    std::condition_variable stop_cv_;
+    bool                    stop_ = false;  // guarded by stop_mu_
     std::thread          sweeper_;
 };
 
