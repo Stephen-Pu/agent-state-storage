@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import time
 from dataclasses import dataclass
 from typing import BinaryIO, Iterator, NamedTuple
 
@@ -58,6 +59,29 @@ def blob_chunks(tenant: str, name: str, data: bytes | BinaryIO) -> Iterator[pb.P
             yield pb.PutBlobChunk(data=chunk)
         if not chunk:
             return
+
+
+class Progress:
+    """How long an upload has stood still. Reading the caller's file does not count."""
+
+    def __init__(self) -> None:
+        self._since: float | None = time.monotonic()
+
+    def watch(self, chunks: Iterator[pb.PutBlobChunk]) -> Iterator[pb.PutBlobChunk]:
+        while True:
+            self._since = None
+            chunk = next(chunks, None)
+            self._since = time.monotonic()
+            if chunk is None:
+                return
+            yield chunk
+
+    def left(self, timeout: float | None) -> float | None:
+        """What remains of `timeout`."""
+        since = self._since
+        if timeout is None or since is None:
+            return timeout
+        return max(0.0, since + timeout - time.monotonic())
 
 
 def scan_request(tenant: str, prefix: bytes, start_after: bytes, end_before: bytes,
