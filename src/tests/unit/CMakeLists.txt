@@ -475,6 +475,10 @@ target_link_libraries(test_kvtensor_abi PRIVATE kvcache)
 kvcache_add_test(test_stored_bytes abi/stored_bytes_test.cpp)
 target_link_libraries(test_stored_bytes PRIVATE kvcache)
 
+# A slot that is not used for its ttl goes to somebody else.
+kvcache_add_test(test_reservation_ttl abi/reservation_ttl_test.cpp)
+target_link_libraries(test_reservation_ttl PRIVATE kvcache)
+
 # Handles of different node processes never coincide.
 kvcache_add_test(test_node_handle abi/node_handle_test.cpp)
 target_link_libraries(test_node_handle PRIVATE kvcache)

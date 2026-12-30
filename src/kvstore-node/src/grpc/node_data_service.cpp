@@ -39,8 +39,6 @@ namespace kvcache::node::grpc_server {
 
 namespace {
 
-constexpr std::chrono::seconds kDefaultReservationTtl{300};
-
 // FNV-1a 64-bit hash, identical to the C ABI's tenant-string hash so
 // engine-side and server-side land on the same tenant bucket when the
 // request's tenant_id string matches what the engine opened its ctx
@@ -358,27 +356,6 @@ void NodeDataServiceImpl::ForgetHandle(uint64_t h) {
     handle_to_ctx_.erase(h);
     handle_to_hashes_.erase(h);
     handle_to_cn_.erase(h);
-    reservations_.erase(h);
-}
-
-bool NodeDataServiceImpl::ReleaseExpiredReservations() {
-    const auto now   = std::chrono::steady_clock::now();
-    bool       freed = false;
-    // Under the lock throughout: Seal takes its entry out first, so a slot is
-    // either sealed or given up, never both.
-    std::lock_guard<std::mutex> lk(mu_);
-    for (auto it = reservations_.begin(); it != reservations_.end();) {
-        if (it->second.expires > now) {
-            ++it;
-            continue;
-        }
-        freed |= kv_release(it->second.ctx, it->first) == KV_OK;
-        handle_to_ctx_.erase(it->first);
-        handle_to_hashes_.erase(it->first);
-        handle_to_cn_.erase(it->first);
-        it = reservations_.erase(it);
-    }
-    return freed;
 }
 
 void NodeDataServiceImpl::RecordHandleCN(uint64_t h, const std::string& cn) {
@@ -667,10 +644,7 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
 
     kv_handle_t      h    = 0;
     kv_buffer_desc_t slot{};
-    int rc = kv_reserve(ctx, &loc, request->bytes(), &h, &slot);
-    if (rc == KV_E_NOMEM && ReleaseExpiredReservations()) {
-        rc = kv_reserve(ctx, &loc, request->bytes(), &h, &slot);
-    }
+    int rc = kv_reserve_ttl(ctx, &loc, request->bytes(), request->ttl_seconds(), &h, &slot);
     if (rc != KV_OK) {
         // Phase G-4 — pinned-pool NOMEM is a transient backpressure
         // signal, not a permanent failure. Attach a `retry-after-ms`
@@ -692,10 +666,6 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
     {
         std::lock_guard<std::mutex> lk(mu_);
         handle_to_hashes_[h] = HandleHashes{th, mh};
-        const std::chrono::seconds ttl =
-            request->ttl_seconds() ? std::chrono::seconds(request->ttl_seconds())
-                                   : kDefaultReservationTtl;
-        reservations_[h] = {ctx, ttl, std::chrono::steady_clock::now() + ttl};
     }
     // Phase N-5 — bind the handle to the minting peer's cert CN so
     // Publish / Seal / Release / Fetch on it can verify the caller
@@ -755,12 +725,6 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
     }
     kv_ctx_t* ctx = CtxForHandle(request->server_handle());
     if (!ctx) return {::grpc::StatusCode::FAILED_PRECONDITION, "no ctx"};
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        if (auto it = reservations_.find(request->server_handle()); it != reservations_.end()) {
-            it->second.expires = std::chrono::steady_clock::now() + it->second.ttl;
-        }
-    }
     // Send an empty buffer descriptor since the caller has already
     // written into the previously-reserved slot.
     kv_buffer_desc_t empty{};
@@ -867,10 +831,6 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
     }
     kv_ctx_t* ctx = CtxForHandle(request->server_handle());
     if (!ctx) return {::grpc::StatusCode::FAILED_PRECONDITION, "no ctx"};
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        reservations_.erase(request->server_handle());  // it can no longer expire
-    }
     // Phase M-2: the proto now carries the token list. We forward it
     // straight to kv_seal as the ART path source — same shape every
     // Python adapter uses via its connector layer.

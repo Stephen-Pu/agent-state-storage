@@ -83,8 +83,9 @@ message ReserveRequest {
   Locator locator      = 1;
   uint64  bytes        = 2;
   uint32  priority     = 3;  // 0=P0, 1=P1, 2=P2 (LLD §5.1)
-  // The slot may be given to others when it has not been published to for
-  // this long. 0 = server default (5 min).
+  // The slot is lent for this long, and each Publish starts the time again.
+  // After that it may go to another client: do not write to it any more.
+  // Publish and Seal then fail. 0 = server default (5 min).
   uint32  ttl_seconds  = 4;
 }
 

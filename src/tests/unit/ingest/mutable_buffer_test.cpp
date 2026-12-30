@@ -58,6 +58,40 @@ TEST(MutableBufferPoolTest, ExhaustionReturnsInvalid) {
     pool.Release(h2);
 }
 
+TEST(MutableBufferPoolTest, RenewStartsTheTimeAgain) {
+    auto tm = MakeTm(2);
+    ingest::MutableBufferPool::Options o;
+    o.start_sweeper = false;
+    ingest::MutableBufferPool pool(tm.get(), o);
+    const auto used = pool.Reserve(std::chrono::seconds(2));
+    const auto idle = pool.Reserve(std::chrono::seconds(2));
+    std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+    EXPECT_TRUE(pool.Renew(used));
+    std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+    EXPECT_FALSE(pool.Renew(idle)) << "too late, although nothing has swept yet";
+    EXPECT_FALSE(pool.Hold(idle).has_value());
+    pool.SweepOnce();
+    EXPECT_TRUE(pool.GetSlot(used).has_value());
+    EXPECT_FALSE(pool.GetSlot(idle).has_value());
+    EXPECT_EQ(pool.TakeExpired(), std::vector<ingest::IngestHandle>{idle});
+    EXPECT_TRUE(pool.TakeExpired().empty());
+}
+
+// While a slot is being read for a seal, nobody else may get it.
+TEST(MutableBufferPoolTest, HeldSlotDoesNotExpire) {
+    auto tm = MakeTm(1);
+    ingest::MutableBufferPool::Options o;
+    o.start_sweeper = false;
+    ingest::MutableBufferPool pool(tm.get(), o);
+    const auto h = pool.Reserve(std::chrono::seconds(1));
+    ASSERT_TRUE(pool.Hold(h).has_value());
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    pool.SweepOnce();
+    EXPECT_EQ(pool.Reserve(), ingest::kInvalidIngestHandle);
+    EXPECT_TRUE(pool.Release(h));
+    EXPECT_NE(pool.Reserve(), ingest::kInvalidIngestHandle);
+}
+
 TEST(MutableBufferPoolTest, TtlSweeperReclaimsExpired) {
     auto tm = MakeTm(2);
     ingest::MutableBufferPool::Options o;

@@ -107,7 +107,8 @@ class HeadlessNode {
     // fingerprint and lands on the right ART subtree.
     int Reserve(const kv_locator_t* locator, std::size_t bytes,
                 uint64_t tenant_hash, uint64_t model_hash,
-                kv_handle_t* out_handle, kv_buffer_desc_t* out_slot);
+                kv_handle_t* out_handle, kv_buffer_desc_t* out_slot,
+                uint32_t ttl_seconds = 0);  // 0: the default, 5 minutes
 
     int Publish(kv_handle_t handle, kv_buffer_desc_t src, uint64_t watermark);
 
