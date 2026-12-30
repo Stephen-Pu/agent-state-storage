@@ -196,7 +196,7 @@ def architecture(t):
     tw = (lw - 16) // 2
     agents = [("OpenAI Agents SDK", "session · snapshots", "shipped"), ("LangGraph", "checkpointer · store", "shipped"),
               ("Your own loop", "Python SDK · gRPC", "shipped"), ("MCP clients", "session handles", "M3")]
-    engines = [("vLLM", "KV connector", "shipped"), ("SGLang", "HiCache backend", "M4"),
+    engines = [("vLLM", "connector interface", "partial"), ("SGLang", "HiCache backend", "M4"),
                ("NVIDIA Dynamo", "native offload", "M4"), ("TensorRT-LLM", "via LMCache", "later")]
     for group, x0 in ((agents, L), (engines, rx0)):
         for i, (name, sub, st) in enumerate(group):
@@ -285,10 +285,11 @@ def architecture(t):
     cy0 = ny1 + 28
     p.append(glass(a, L, cy0, 560, 108, rx=18))
     p.append(f'<text x="{L + 22}" y="{cy0 + 30}" class="eb">CONTROL PLANE</text>')
-    for i, label in enumerate(("etcd membership", "HRW routing", "operator · CRD", "quotas")):
+    for i, (label, st) in enumerate((("etcd membership", "shipped"), ("HRW routing", "shipped"),
+                                     ("operator · CRD", "shipped"), ("quotas: not enforced", "partial"))):
         x = L + 22 + (i % 2) * 268
         y = cy0 + 50 + (i // 2) * 32
-        p.append(mark(a, x + 8, y + 8, "shipped") + f'<text x="{x + 26}" y="{y + 13}" font-size="14.5" class="s">{label}</text>')
+        p.append(mark(a, x + 8, y + 8, st) + f'<text x="{x + 26}" y="{y + 13}" font-size="14.5" class="s">{label}</text>')
     px0 = L + 580
     p.append(glass(a, px0, cy0, R - px0, 108, rx=18, dashed=True))
     p.append(f'<text x="{px0 + 22}" y="{cy0 + 30}" class="eb">PEER NODES</text>')
