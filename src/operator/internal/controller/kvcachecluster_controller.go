@@ -394,7 +394,15 @@ func mergeStatefulSet(existing, desired client.Object) bool {
 	if !reflect.DeepEqual(e.Spec.Template.Spec.Containers, d.Spec.Template.Spec.Containers) ||
 		!reflect.DeepEqual(e.Spec.Template.Labels, d.Spec.Template.Labels) ||
 		!reflect.DeepEqual(mountedMtlsKeys(e), mountedMtlsKeys(d)) {
+		// Others annotate it too: `kubectl rollout restart` does nothing else,
+		// and without its annotation the pods would roll back.
+		annotations := e.Spec.Template.Annotations
 		e.Spec.Template = d.Spec.Template
+		for k, v := range annotations {
+			if _, ours := d.Spec.Template.Annotations[k]; !ours {
+				metav1.SetMetaDataAnnotation(&e.Spec.Template.ObjectMeta, k, v)
+			}
+		}
 		changed = true
 	}
 	return changed
