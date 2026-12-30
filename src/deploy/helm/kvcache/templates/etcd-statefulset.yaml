@@ -30,7 +30,7 @@ spec:
             - --listen-peer-urls=http://0.0.0.0:2380
             - --initial-advertise-peer-urls=http://$(POD_NAME).$(SERVICE_NAME):2380
             - --initial-cluster-state=new
-            - --initial-cluster={{- range $i, $_ := until (int .Values.etcd.replicaCount) }}{{- if $i -}},{{- end -}}{{ $.Release.Name }}-etcd-{{ $i }}=http://{{ $.Release.Name }}-etcd-{{ $i }}.{{ $.Release.Name }}-etcd:2380{{- end -}}
+            - --initial-cluster={{- range $i, $_ := until (int .Values.etcd.replicaCount) }}{{- if $i -}},{{- end -}}{{ $.Release.Name }}-etcd-{{ $i }}=http://{{ $.Release.Name }}-etcd-{{ $i }}.{{ $.Release.Name }}-etcd:2380{{- end }}
           env:
             - name: POD_NAME
               valueFrom: { fieldRef: { fieldPath: metadata.name } }
