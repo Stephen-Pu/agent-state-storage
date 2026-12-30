@@ -50,8 +50,8 @@ go: go-proto
 
 # Phase A-6 — Go proto stubs are gitignored; regenerate from .proto files.
 # Pre-req: protoc-gen-go + protoc-gen-go-grpc on $PATH
-#   go install google.golang.org/protobuf/cmd/protoc-gen-go@latest
-#   go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@latest
+#   go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.34.1
+#   go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.5.1
 go-proto:
 	$(MAKE) -C src/control-plane proto
 	$(MAKE) -C src/kvctl proto
