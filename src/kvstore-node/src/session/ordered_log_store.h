@@ -55,8 +55,9 @@ class OrderedLogStore {
     static constexpr std::size_t kDefaultCompactMinBytes = 64u << 20;
 
     // Open (create if absent) the log at `path` and replay it. An empty path
-    // gives a non-durable in-memory store. Returns nullptr with *err set only
-    // when the file cannot be opened or created.
+    // gives a non-durable in-memory store. Returns nullptr with *err set, and
+    // the file untouched, when it cannot be opened, created or read in full,
+    // is in use by another process, or is corrupt before its last record.
     static std::unique_ptr<OrderedLogStore> Open(const std::string& path, std::string* err,
                                                  std::size_t compact_min_bytes =
                                                      kDefaultCompactMinBytes);

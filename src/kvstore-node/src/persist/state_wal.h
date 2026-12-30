@@ -36,7 +36,8 @@ class StateWal {
    public:
     // Open (create if absent) at `path`, replaying existing records into the
     // in-memory map. Missing file is fine. A torn tail is truncated. Only a
-    // hard error (cannot open/create the file) returns nullptr with *err set.
+    // hard error (cannot open, create or read the file) returns nullptr with
+    // *err set; the file is then left as it was.
     static std::unique_ptr<StateWal> Open(const std::string& path, std::string* err);
 
     ~StateWal();

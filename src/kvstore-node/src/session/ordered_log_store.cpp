@@ -3,13 +3,14 @@
 
 #include <fcntl.h>
 #include <sys/file.h>
-#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+
+#include "persist/read_file.h"
 
 namespace kvcache::node::session {
 
@@ -140,21 +141,7 @@ std::unique_ptr<OrderedLogStore> OrderedLogStore::Open(const std::string& path, 
     // and is truncated; a bad record with more data after it is corruption,
     // and Open refuses rather than delete what follows.
     std::vector<uint8_t> buf;
-    struct stat st {};
-    if (::fstat(s->fd_, &st) != 0) {
-        if (err) *err = std::string("fstat: ") + std::strerror(errno);
-        return nullptr;
-    }
-    buf.resize(static_cast<std::size_t>(st.st_size));
-    std::size_t got = 0;
-    while (got < buf.size()) {
-        const ssize_t r =
-            ::pread(s->fd_, buf.data() + got, buf.size() - got, static_cast<off_t>(got));
-        if (r < 0 && errno == EINTR) continue;
-        if (r <= 0) break;
-        got += static_cast<std::size_t>(r);
-    }
-    buf.resize(got);
+    if (!persist::ReadWholeFile(s->fd_, path, &buf, err)) return nullptr;
 
     std::size_t off = 0;
     std::vector<Mutation> batch;
