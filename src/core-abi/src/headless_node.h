@@ -8,7 +8,6 @@
 #pragma once
 
 #include <atomic>
-#include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -202,8 +201,6 @@ class HeadlessNode {
         return nixl_ ? nixl_->backend() : nullptr;
     }
 
-    // Phase G-2 — explicit destructor so the sweeper joins before
-    // the ART / events fields it touches are destroyed.
     ~HeadlessNode();
 
     // Phase D-3 — process-wide active singleton (one HeadlessNode per
@@ -246,8 +243,8 @@ class HeadlessNode {
     // Per-handle bookkeeping. Two flavors of handle live here:
     //
     //   kIngestHandle  : created by Reserve; owns a MutableBuffer slot.
-    //   kReadHandle    : created by Lookup; references a sealed ART leaf and
-    //                     holds a refcount on it.
+    //   kReadHandle    : created by Lookup; shares a sealed ART leaf with the
+    //                     index, which may drop it at any time.
     enum class HandleKind { kIngest, kRead };
     struct HandleState {
         HandleKind kind;
@@ -321,13 +318,6 @@ class HeadlessNode {
     // key, the callback consults this map, removes the corresponding
     // leaf from ART (so future Lookups miss instead of hitting on a
     // dead pointer), and publishes a KV_EVENT_EVICT.
-    //
-    // Refcount semantics: leaves carry an initial Acquire() at Seal,
-    // representing the ART-owned reference. The callback decrements
-    // that ref before removing — if other holders are still in flight
-    // (refcount > 1), the removal is skipped and the leaf becomes a
-    // "Lookup hits, Fetch misses" zombie until the next eviction
-    // round retries it (Phase G-2 will add a sweeper).
     struct DramKeyHasher {
         std::size_t operator()(const node::tier::DramKey& k) const noexcept {
             return node::tier::DramKeyHash{}(k);
@@ -352,43 +342,6 @@ class HeadlessNode {
     // (it acquires mu_evict_ internally at the right point).
     int SealCommit(const HandleState& st,
                    const std::vector<node::prefix::ChunkHash>& chunk_path);
-
-    // ----- Refcount-deferred eviction sweep (Phase G-2) -----
-    //
-    // When OnDramEvict fires but the leaf still has outstanding readers
-    // (refcount > 1), we cannot safely Remove from ART without leaving
-    // dangling handles. The path is queued here and a background
-    // sweeper retries each entry: as soon as TryEvict succeeds, the
-    // leaf is removed and a KV_EVENT_EVICT is published. Entries are
-    // dropped from the queue when either (a) the eviction succeeds or
-    // (b) the path no longer points at the same leaf (a fresh Seal
-    // replaced it).
-    struct DeferredEvict {
-        std::vector<node::prefix::ChunkHash> path;
-        // Identity of the leaf we deferred. If a later Seal replaces
-        // the leaf at this path, the sweeper drops the entry without
-        // acting. Held, so that the new one cannot get its address.
-        std::shared_ptr<node::prefix::LeafData> leaf;
-        // Locator captured at defer time so the EVICT event we
-        // eventually publish carries something useful for subscribers.
-        kv_locator_t locator{};
-    };
-    mutable std::mutex                       mu_defer_;
-    std::vector<DeferredEvict>               deferred_evicts_;
-    // Both guarded by mu_defer_. An entry is worth another try only after a
-    // reader has let go of one.
-    bool                                     sweep_due_    = false;
-    bool                                     sweeper_stop_ = false;
-    std::condition_variable                  defer_cv_;
-    std::thread                              sweeper_;
-
-    std::shared_ptr<node::prefix::LeafData> LeafAt(
-        std::span<const node::prefix::ChunkHash> path) const;
-    // Removes `leaf` from `path`, and publishes the EVICT event, unless a
-    // newer one is there. False if somebody still holds it.
-    bool TryEvictNow(std::span<const node::prefix::ChunkHash> path,
-                     node::prefix::LeafData& leaf);
-    void SweeperLoop();
 };
 
 }  // namespace kvcache::abi
