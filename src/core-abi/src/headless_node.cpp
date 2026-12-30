@@ -620,16 +620,24 @@ int HeadlessNode::Wait(kv_completion_t /*cid*/, uint32_t /*timeout_ms*/) {
 //
 // Must be called WITHOUT mu_ held. Acquires mu_evict_ and mu_ internally at
 // the correct points.
+int HeadlessNode::TakeIngest(kv_handle_t handle, int unknown, HandleState* st) {
+    std::lock_guard lk(mu_);
+    auto it = handles_.find(handle);
+    if (it == handles_.end()) return unknown;
+    if (it->second.kind != HandleKind::kIngest) return KV_E_INVAL;
+    *st = it->second;
+    handles_.erase(it);
+    return KV_OK;
+}
+
 int HeadlessNode::SealCommit(
-    kv_handle_t handle, const HandleState& st,
+    const HandleState& st,
     const std::vector<node::prefix::ChunkHash>& chunk_path) {
     // From here to the Release below nobody else can get the slot. If it has
     // expired, its content may be somebody else's already.
     const auto slot = buffers_->Hold(st.ingest_handle);
     if (!slot) {
         wm_->Drop(st.ingest_handle);
-        std::lock_guard lk(mu_);
-        handles_.erase(handle);
         return KV_E_INVAL;
     }
 
@@ -651,8 +659,6 @@ int HeadlessNode::SealCommit(
             wm_->Drop(st.ingest_handle);
             buffers_->Release(st.ingest_handle);
             BumpPinnedTierGauges(tm_.get());
-            std::lock_guard lk(mu_);
-            handles_.erase(handle);
             return KV_E_SAFETY_NET;
         }
     }
@@ -694,8 +700,8 @@ int HeadlessNode::SealCommit(
     // KV_E_INTERNAL before dropping the watermark / releasing the ingest
     // slot. Each conflict permanently leaked one pinned-tier slot, so after
     // ~half the pool depth Reserve started returning NOMEM. Now Drop +
-    // Release + handles_.erase run on EVERY exit path; only the ART
-    // insertion outcome decides the return code.
+    // Release run on EVERY exit path; only the ART insertion outcome decides
+    // the return code.
     int seal_rc = KV_OK;
     if (!rocks_) {
         // Mirror the seal logic minus RocksDB: ART insert + event publish +
@@ -740,27 +746,17 @@ int HeadlessNode::SealCommit(
     // Before this every Seal left the gauge reading stale-Reserve state
     // until the next Reserve bumped it.
     BumpPinnedTierGauges(tm_.get());
-    std::lock_guard lk(mu_);
-    handles_.erase(handle);
     return seal_rc;
 }
 
 int HeadlessNode::Seal(kv_handle_t handle,
                        const uint32_t* tokens, std::size_t n_tokens) {
     HandleState st;
-    {
-        std::lock_guard lk(mu_);
-        auto it = handles_.find(handle);
-        if (it == handles_.end()) return KV_E_INVAL;
-        st = it->second;
-    }
-    if (st.kind != HandleKind::kIngest) return KV_E_INVAL;
+    if (int rc = TakeIngest(handle, KV_E_INVAL, &st); rc != KV_OK) return rc;
     if (n_tokens < node::prefix::kChunkTokens) {
         // Nothing to seal (smaller than one chunk).
         wm_->Drop(st.ingest_handle);
         buffers_->Release(st.ingest_handle);
-        std::lock_guard lk(mu_);
-        handles_.erase(handle);
         return KV_E_INVAL;
     }
 
@@ -769,7 +765,7 @@ int HeadlessNode::Seal(kv_handle_t handle,
         st.tenant_hash, st.model_hash);
     auto chunk_path = node::prefix::ChunkifyNS({tokens, n_tokens}, ns);
 
-    return SealCommit(handle, st, chunk_path);
+    return SealCommit(st, chunk_path);
 }
 
 // ---------------------------------------------------------------------------
@@ -780,14 +776,8 @@ int HeadlessNode::SealByChunkPath(
     kv_handle_t handle,
     const std::vector<node::prefix::ChunkHash>& chunk_path) {
     HandleState st;
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        auto it = handles_.find(handle);
-        if (it == handles_.end()) return KV_E_NOT_FOUND;
-        st = it->second;
-    }
-    if (st.kind != HandleKind::kIngest) return KV_E_INVAL;
-    return SealCommit(handle, st, chunk_path);
+    if (int rc = TakeIngest(handle, KV_E_NOT_FOUND, &st); rc != KV_OK) return rc;
+    return SealCommit(st, chunk_path);
 }
 
 // ---------------------------------------------------------------------------

@@ -578,7 +578,7 @@ class ForwardedHandle : public ::testing::Test {
     }
 
     // Reserves a slot through the node that does not own the key.
-    uint64_t Reserve(uint32_t first_token) {
+    uint64_t Reserve(uint32_t first_token, uint32_t ttl_seconds = 0) {
         kvcache::proto::ReserveRequest req;
         auto* loc = req.mutable_locator();
         loc->set_tenant_id(std::string(16, 't'));
@@ -586,6 +586,7 @@ class ForwardedHandle : public ::testing::Test {
         loc->set_prefix_hash(std::to_string(1000000000000000ull + first_token));
         loc->set_version(1);
         req.set_bytes(kBytes);
+        req.set_ttl_seconds(ttl_seconds);
         std::string key = loc->tenant_id() + std::string("\x07\0\0\0\0\0\0\0", 8) +
                           loc->prefix_hash();
         const bool a_owns = ring_.Primary({reinterpret_cast<const uint8_t*>(key.data()),
@@ -661,6 +662,25 @@ TEST_F(ForwardedHandle, SealLeavesNoEntry) {
     ASSERT_TRUE(Seal(h, 71000).ok());
     EXPECT_EQ(front_->service->TrackedHandles(), 0u);
     EXPECT_EQ(owner_->service->TrackedHandles(), 0u);
+}
+
+// A client that has gone ends nothing, so its entries have to go in time.
+TEST_F(ForwardedHandle, AbandonedReservationsLeaveNoEntry) {
+    uint32_t       token = 72000;
+    const uint64_t kept  = Reserve(token, /*ttl_seconds=*/2);
+    Node* const    front = front_;
+    for (int round = 0; round < 3; ++round) {
+        for (int i = 0; i < 3; ++i) ASSERT_NE(Reserve(token += 100, 1), 0u);
+        front_ = front;
+        ASSERT_TRUE(Publish(kept, /*forwarded=*/false).ok());
+        std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+        ASSERT_NE(Reserve(token += 100, 1), 0u);
+        // The kept one and the last one, each at both nodes.
+        EXPECT_EQ(a_.service->TrackedHandles() + b_.service->TrackedHandles(), 4u);
+    }
+    front_ = front;
+    EXPECT_TRUE(Publish(kept, /*forwarded=*/false).ok());
+    EXPECT_TRUE(Seal(kept, 72000).ok());
 }
 
 // ---------------------------------------------------------------------------

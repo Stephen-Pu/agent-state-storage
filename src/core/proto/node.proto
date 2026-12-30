@@ -85,7 +85,7 @@ message ReserveRequest {
   uint32  priority     = 3;  // 0=P0, 1=P1, 2=P2 (LLD §5.1)
   // The slot is lent for this long, and each Publish starts the time again.
   // After that it may go to another client: do not write to it any more.
-  // Publish and Seal then fail. 0 = server default (5 min).
+  // Publish and Seal then fail. 0 = server default (5 min), at most 3600.
   uint32  ttl_seconds  = 4;
 }
 

@@ -2,6 +2,7 @@
 // had it before must be told, and must not reach the new owner's data.
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <thread>
@@ -110,6 +111,37 @@ TEST_F(ReservationTtl, WriteThatKeepsPublishingOutlivesTheTtl) {
     }
     ASSERT_EQ(Seal(h, Tokens(300)), KV_OK);
     EXPECT_EQ(Read(Tokens(300)), std::vector<char>(kBytes, 'A'));
+}
+
+// Sealing copies the slot. A client that has given up waiting may release the
+// handle, or seal it again, while that goes on. Only one of the two may end it,
+// or the slot goes to somebody else while it is still being copied.
+TEST_F(ReservationTtl, OnlyOneCallEndsAWrite) {
+    for (int i = 0; i < 400; ++i) {
+        kv_handle_t      h = 0;
+        kv_buffer_desc_t slot{};
+        ASSERT_EQ(Reserve(60, &h, &slot), KV_OK);
+        ASSERT_EQ(kv_publish(ctx_, h, kv_buffer_desc_t{}, slot.len), KV_OK);
+        std::atomic<int>  ended{0}, ready{0};
+        const auto        tokens = Tokens(100000 + 100 * i);
+        auto              end_it = [&](auto call) {
+            ready.fetch_add(1);
+            while (ready.load() < 3) {}
+            if (call() == KV_OK) ended.fetch_add(1);
+        };
+        std::thread seal([&] { end_it([&] { return Seal(h, tokens); }); });
+        std::thread again([&] { end_it([&] { return Seal(h, tokens); }); });
+        std::thread release([&] {
+            end_it([&] {
+                std::this_thread::sleep_for(std::chrono::microseconds(i % 20 * 10));
+                return kv_release(ctx_, h);
+            });
+        });
+        seal.join();
+        again.join();
+        release.join();
+        ASSERT_EQ(ended.load(), 1) << "round " << i;
+    }
 }
 
 // Nobody has asked for the slot since it expired. It is too late all the same,
