@@ -530,6 +530,139 @@ TEST(LookupForwarding, ReserveSealForwardsViaHandleMap) {
     kv_ctx_close(ctx);
 }
 
+// Two services that know each other. Reserve() goes to the one that does not
+// own the key, so that service forwards it and remembers who issued the handle.
+class ForwardedHandle : public ::testing::Test {
+   protected:
+    void SetUp() override {
+        kv_ctx_config_t cfg{};
+        cfg.abi_version = KVCACHE_ABI_VERSION;
+        cfg.tenant_id   = "handle-tenant";
+        cfg.model_id    = "handle-model";
+        ASSERT_EQ(kv_ctx_open(&cfg, &ctx_), KV_OK);
+        std::string err;
+        ASSERT_TRUE(dir_.Start(&err)) << err;
+        for (Node* n : {&a_, &b_}) {
+            n->service = std::make_unique<NodeDataServiceImpl>(ctx_);
+            GrpcServer::Options so;
+            so.bind_host = "127.0.0.1";
+            so.port      = 0;
+            n->server = std::make_unique<GrpcServer>(so, n->service.get());
+            ASSERT_TRUE(n->server->Ok());
+            NodeRegistrar::Options ro{};
+            ro.node_id        = n->id;
+            ro.advertise_host = "127.0.0.1";
+            ro.grpc_port      = n->server->BoundPort();
+            n->registrar = std::make_unique<NodeRegistrar>(&etcd_, ro);
+            ASSERT_TRUE(n->registrar->Start(&err)) << err;
+            n->stub = NodeData::NewStub(::grpc::CreateChannel(
+                "127.0.0.1:" + std::to_string(ro.grpc_port),
+                ::grpc::InsecureChannelCredentials()));
+        }
+        ASSERT_TRUE(WaitFor([&] { return dir_.NodeCount() == 2; }));
+        for (Node* n : {&a_, &b_}) {
+            n->service->EnableForwarding(n->id, &ring_, &dir_);
+        }
+    }
+
+    void TearDown() override {
+        for (Node* n : {&a_, &b_}) {
+            n->stub.reset();
+            if (n->registrar) n->registrar->Stop();
+            if (n->server) n->server->Stop();
+            n->server.reset();
+            n->service.reset();
+        }
+        dir_.Stop();
+        if (ctx_) kv_ctx_close(ctx_);
+    }
+
+    // Reserves a slot through the node that does not own the key.
+    uint64_t Reserve(uint32_t first_token) {
+        kvcache::proto::ReserveRequest req;
+        auto* loc = req.mutable_locator();
+        loc->set_tenant_id(std::string(16, 't'));
+        loc->set_model_id_hash(7);
+        loc->set_prefix_hash(std::to_string(1000000000000000ull + first_token));
+        loc->set_version(1);
+        req.set_bytes(kBytes);
+        std::string key = loc->tenant_id() + std::string("\x07\0\0\0\0\0\0\0", 8) +
+                          loc->prefix_hash();
+        const bool a_owns = ring_.Primary({reinterpret_cast<const uint8_t*>(key.data()),
+                                           key.size()}) == a_.id;
+        owner_ = a_owns ? &a_ : &b_;
+        front_ = a_owns ? &b_ : &a_;
+        ::grpc::ClientContext          c;
+        kvcache::proto::ReserveResponse resp;
+        EXPECT_TRUE(front_->stub->Reserve(&c, req, &resp).ok());
+        return resp.server_handle();
+    }
+
+    ::grpc::Status Publish(uint64_t handle, bool forwarded) {
+        ::grpc::ClientContext c;
+        if (forwarded) c.AddMetadata("x-kvcache-forwarded", "1");
+        kvcache::proto::PublishRequest req;
+        req.set_server_handle(handle);
+        req.set_watermark(kBytes);
+        kvcache::proto::PublishResponse resp;
+        return front_->stub->Publish(&c, req, &resp);
+    }
+
+    ::grpc::Status Seal(uint64_t handle, uint32_t first_token) {
+        ::grpc::ClientContext       c;
+        kvcache::proto::SealRequest req;
+        req.set_server_handle(handle);
+        for (uint32_t t : RangeTokens(first_token, 2 * kChunkTokens)) req.add_tokens(t);
+        kvcache::proto::SealResponse resp;
+        return front_->stub->Seal(&c, req, &resp);
+    }
+
+    struct Node {
+        std::string                          id;
+        std::unique_ptr<NodeDataServiceImpl> service;
+        std::unique_ptr<GrpcServer>          server;
+        std::unique_ptr<NodeRegistrar>       registrar;
+        std::unique_ptr<NodeData::Stub>      stub;
+    };
+
+    static constexpr uint64_t kBytes = 4096;
+    kv_ctx_t*          ctx_ = nullptr;
+    InMemoryEtcdClient etcd_;
+    HrwRing            ring_;
+    NodeDirectory      dir_{&etcd_, &ring_};
+    Node               a_{"node-a", {}, {}, {}, {}};
+    Node               b_{"node-b", {}, {}, {}, {}};
+    Node*              owner_ = nullptr;
+    Node*              front_ = nullptr;
+};
+
+// A call another node has already forwarded is answered here. Were it passed
+// on, two nodes that each hold an entry for the same number would send it to
+// and fro until neither has a thread left.
+TEST_F(ForwardedHandle, ForwardedCallIsNotForwardedAgain) {
+    const uint64_t h = Reserve(70000);
+    ASSERT_NE(h, 0u);
+    owner_->server->Stop();
+    EXPECT_EQ(Publish(h, /*forwarded=*/false).error_code(),
+              ::grpc::StatusCode::UNAVAILABLE);
+    EXPECT_NE(Publish(h, /*forwarded=*/true).error_code(),
+              ::grpc::StatusCode::UNAVAILABLE);
+    EXPECT_EQ(kv_release(ctx_, h), KV_OK);
+}
+
+// Sealing ends a write handle, so nobody releases it afterwards. The entries for
+// it have to go as well, or every write leaves some behind.
+TEST_F(ForwardedHandle, SealLeavesNoEntry) {
+    const uint64_t h = Reserve(71000);
+    ASSERT_NE(h, 0u);
+    EXPECT_EQ(front_->service->TrackedHandles(), 1u);
+    EXPECT_EQ(owner_->service->TrackedHandles(), 1u);
+    ASSERT_TRUE(Publish(h, /*forwarded=*/false).ok());
+    ASSERT_TRUE(Seal(h, 71000).ok());
+    EXPECT_EQ(front_->service->TrackedHandles(), 0u);
+    EXPECT_EQ(owner_->service->TrackedHandles(), 0u);
+}
+
 // ---------------------------------------------------------------------------
 // Phase K-6 — sketch-hint fallback. When the HRW primary IS the
 // caller (`primary == self_node_id`) AND local Lookup misses, the
