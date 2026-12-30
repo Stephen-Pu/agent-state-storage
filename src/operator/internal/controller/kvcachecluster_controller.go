@@ -96,6 +96,11 @@ func (r *KVCacheClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 
 	// 3. Headless Service
 	svc := DesiredHeadlessService(&cluster)
+	if unlabelled, err := r.hasUnlabelledNodes(ctx, &cluster); err != nil {
+		return ctrl.Result{}, err
+	} else if unlabelled {
+		svc.Spec.Selector = labelsFor(&cluster)
+	}
 	if err := r.ensureOwned(ctx, &cluster, svc, mergeService); err != nil {
 		return ctrl.Result{}, err
 	}
@@ -169,6 +174,23 @@ func (r *KVCacheClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return ctrl.Result{RequeueAfter: heldRequeueInterval}, nil
 	}
 	return ctrl.Result{RequeueAfter: mtlsRotationCheckInterval}, nil
+}
+
+// hasUnlabelledNodes reports whether node pods made by an earlier operator still
+// run. They have no component label, and pods lose their DNS names when the
+// Service stops selecting them.
+func (r *KVCacheClusterReconciler) hasUnlabelledNodes(ctx context.Context, cluster *kvcachev1alpha1.KVCacheCluster) (bool, error) {
+	var pods corev1.PodList
+	if err := r.reader().List(ctx, &pods, client.InNamespace(cluster.Namespace),
+		client.MatchingLabels(labelsFor(cluster))); err != nil {
+		return false, err
+	}
+	for _, p := range pods.Items {
+		if p.Labels[componentLabel] == "" {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // planAgentState decides whether the nodes keep agent session state on a
@@ -321,6 +343,7 @@ func mergeStatefulSet(existing, desired client.Object) bool {
 	// Template — replace wholesale on spec drift. The K8s controller
 	// will roll the pods.
 	if !reflect.DeepEqual(e.Spec.Template.Spec.Containers, d.Spec.Template.Spec.Containers) ||
+		!reflect.DeepEqual(e.Spec.Template.Labels, d.Spec.Template.Labels) ||
 		!reflect.DeepEqual(mountedMtlsKeys(e), mountedMtlsKeys(d)) {
 		e.Spec.Template = d.Spec.Template
 		changed = true
