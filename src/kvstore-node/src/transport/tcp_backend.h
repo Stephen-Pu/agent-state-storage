@@ -104,6 +104,7 @@ class TcpBackend final : public INixlBackend {
     // Open a fresh TCP connection to peer; on success returns the socket fd
     // (caller closes). Sets `err` on failure.
     int  ConnectPeer(const RemoteMr& peer, std::string* err) const;
+    bool IsSelf(int fd) const;
 
     std::string                          bind_host_;
     std::atomic<uint16_t>                port_{0};

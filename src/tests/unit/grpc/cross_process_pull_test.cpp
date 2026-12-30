@@ -371,11 +371,6 @@ TEST(CrossProcessPull, FetchPushesBytesToEngine) {
     ::grpc::ClientContext fctx;
     kvcache::proto::FetchRequest freq;
     freq.set_server_handle(lresp.server_handle());
-    // dst_iova / dst_bytes are still needed by HeadlessNode for the
-    // size/bound check (it uses dst.len). Pass the engine buffer's
-    // address+size; they're consulted but the actual write is via
-    // Push to the imported remote MR.
-    freq.set_dst_iova(reinterpret_cast<uint64_t>(engine_dst.data()));
     freq.set_dst_bytes(engine_dst.size());
     freq.set_dst_remote_mr_descriptor(
         std::string(engine_dst_desc.opaque.begin(),
@@ -454,7 +449,6 @@ TEST(CrossProcessPull, FetchKeepsNothingOfTheReader) {
     const uint32_t               first = next_key() + 1;
     kvcache::proto::FetchRequest freq;
     freq.set_server_handle(lresp.server_handle());
-    freq.set_dst_iova(1);
     freq.set_dst_remote_mr_descriptor(std::string(here.opaque.begin(), here.opaque.end()));
     for (const std::size_t room : {kBytes, kBytes - 1}) {  // the second is refused
         kvcache::proto::FetchResponse fresp;
@@ -473,4 +467,128 @@ TEST(CrossProcessPull, FetchKeepsNothingOfTheReader) {
         EXPECT_NE(kv_fetch(ctx, lresp.server_handle(), nullptr, 0, dst, &done), KV_OK) << key;
     }
     kv_ctx_close(ctx);
+}
+
+// One node that clients in other processes use.
+class OverTcp : public ::testing::Test {
+   protected:
+    static constexpr std::size_t kBytes = 4096;
+
+    void SetUp() override {
+        ASSERT_EQ(::setenv("KVCACHE_NIXL_BACKEND",   "tcp",       1), 0);
+        ASSERT_EQ(::setenv("KVCACHE_NIXL_BIND_HOST", "127.0.0.1", 1), 0);
+        kv_ctx_config_t cfg{};
+        cfg.abi_version = KVCACHE_ABI_VERSION;
+        cfg.tenant_id   = "over-tcp";
+        cfg.model_id    = "over-tcp";
+        ASSERT_EQ(kv_ctx_open(&cfg, &ctx_), KV_OK);
+        svc_ = std::make_unique<NodeDataServiceImpl>(ctx_);
+    }
+    void TearDown() override {
+        svc_.reset();
+        if (ctx_) kv_ctx_close(ctx_);
+    }
+
+    kvcache::proto::ReserveResponse Reserve(const std::string& tenant, uint32_t entry,
+                                            std::size_t bytes = kBytes) {
+        kvcache::proto::ReserveRequest  q;
+        kvcache::proto::ReserveResponse r;
+        *q.mutable_locator() = BuildLocator(tenant, 7, RangeTokens(entry, 32));
+        q.set_bytes(bytes);
+        EXPECT_TRUE(svc_->Reserve(nullptr, &q, &r).ok());
+        return r;
+    }
+    ::grpc::Status Publish(uint64_t handle, uint64_t bytes) {
+        kvcache::proto::PublishRequest  q;
+        kvcache::proto::PublishResponse r;
+        q.set_server_handle(handle);
+        q.set_watermark(bytes);
+        return svc_->Publish(nullptr, &q, &r);
+    }
+    void Seal(uint64_t handle, uint32_t entry) {
+        kvcache::proto::SealRequest  q;
+        kvcache::proto::SealResponse r;
+        q.set_server_handle(handle);
+        for (uint32_t t : RangeTokens(entry, 32)) q.add_tokens(t);
+        EXPECT_TRUE(svc_->Seal(nullptr, &q, &r).ok());
+    }
+    uint64_t Lookup(const std::string& tenant, uint32_t entry) {
+        kvcache::proto::LookupRequest  q;
+        kvcache::proto::LookupResponse r;
+        q.set_tenant_id(tenant);
+        q.set_model_id_hash(7);
+        for (uint32_t t : RangeTokens(entry, 32)) q.add_tokens(t);
+        EXPECT_TRUE(svc_->Lookup(nullptr, &q, &r).ok());
+        EXPECT_TRUE(r.hit());
+        return r.server_handle();
+    }
+    // What a client in this process reads.
+    std::string Read(uint64_t handle) {
+        std::string      got(kBytes, '-');
+        kv_buffer_desc_t dst{};
+        dst.addr = got.data();
+        dst.len  = got.size();
+        kv_completion_t done = 0;
+        EXPECT_EQ(kv_fetch(ctx_, handle, nullptr, 0, dst, &done), KV_OK);
+        return got;
+    }
+
+    kv_ctx_t*                            ctx_ = nullptr;
+    std::unique_ptr<NodeDataServiceImpl> svc_;
+};
+
+// A client says where it wants the bytes. That must not be the node: there
+// they would replace what another client has written.
+TEST_F(OverTcp, FetchDoesNotWriteIntoTheNode) {
+    const auto mine = Reserve("mine", 1000);
+    std::memset(reinterpret_cast<void*>(mine.slot_iova()), 'm', kBytes);
+    ASSERT_TRUE(Publish(mine.server_handle(), kBytes).ok());
+    Seal(mine.server_handle(), 1000);
+    const uint64_t handle = Lookup("mine", 1000);
+
+    std::vector<kvcache::proto::ReserveResponse> others;
+    for (uint32_t i = 0; i < 3; ++i) {
+        others.push_back(Reserve("other", 2000 + 100 * i));
+        std::memset(reinterpret_cast<void*>(others.back().slot_iova()), 'o', kBytes);
+    }
+    kvcache::proto::FetchRequest  q;
+    kvcache::proto::FetchResponse r;
+    q.set_server_handle(handle);
+    q.set_dst_bytes(kBytes);
+    q.set_dst_remote_mr_descriptor(others[0].remote_mr_descriptor());
+    EXPECT_FALSE(svc_->Fetch(nullptr, &q, &r).ok());
+    q.clear_dst_remote_mr_descriptor();
+    EXPECT_EQ(svc_->Fetch(nullptr, &q, &r).error_code(), ::grpc::StatusCode::INVALID_ARGUMENT);
+
+    for (const auto& o : others) {
+        EXPECT_EQ(std::string(reinterpret_cast<const char*>(o.slot_iova()), kBytes),
+                  std::string(kBytes, 'o'));
+        EXPECT_EQ(kv_release(ctx_, o.server_handle()), KV_OK);
+    }
+    EXPECT_EQ(Read(handle), std::string(kBytes, 'm'));
+}
+
+// A client that does not write what it has reserved must not find what the
+// client before it wrote there.
+TEST_F(OverTcp, SlotHoldsNothingOfTheClientBefore) {
+    for (int i = 0; i < 40; ++i) {  // more than there are slots
+        const auto a = Reserve("a", 3000);
+        std::memset(reinterpret_cast<void*>(a.slot_iova()), 'a', kBytes);
+        EXPECT_EQ(kv_release(ctx_, a.server_handle()), KV_OK);
+    }
+    const auto b = Reserve("b", 4000);
+    ASSERT_TRUE(Publish(b.server_handle(), kBytes).ok());
+    Seal(b.server_handle(), 4000);
+    EXPECT_EQ(Read(Lookup("b", 4000)), std::string(kBytes, '\0'));
+}
+
+// What follows the reserved bytes belongs to others too.
+TEST_F(OverTcp, PublishOnlyWhatWasReserved) {
+    const auto slot = Reserve("c", 5000, 100);
+    EXPECT_EQ(Publish(slot.server_handle(), 101).error_code(),
+              ::grpc::StatusCode::INVALID_ARGUMENT);
+    EXPECT_FALSE(Publish(slot.server_handle(), UINT64_MAX).ok());
+    EXPECT_TRUE(Publish(slot.server_handle(), 100).ok());
+    Seal(slot.server_handle(), 5000);
+    EXPECT_EQ(Read(Lookup("c", 5000)), std::string(100, '\0') + std::string(kBytes - 100, '-'));
 }

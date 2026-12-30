@@ -419,6 +419,9 @@ int HeadlessNode::Reserve(const kv_locator_t* locator, std::size_t bytes,
     wm_->Track(ih);
     auto slot = buffers_->GetSlot(ih);
     if (!slot) { buffers_->Release(ih); return KV_E_INTERNAL; }
+    // It holds what the client before wrote. This one could publish that
+    // without writing anything, and read it.
+    std::memset(slot->addr, 0, bytes);
     out_slot->addr     = slot->addr;
     out_slot->len      = bytes;
     out_slot->mem_type = KV_MEM_HOST_PINNED;
@@ -430,7 +433,7 @@ int HeadlessNode::Reserve(const kv_locator_t* locator, std::size_t bytes,
         // Phase Q-5 — record (tenant_hash, model_hash) so the matching
         // Seal reproduces the namespace fingerprint we used to insert.
         handles_[h] = HandleState{HandleKind::kIngest, *locator, ih,
-                                   nullptr, tenant_hash, model_hash};
+                                   nullptr, tenant_hash, model_hash, bytes};
     }
     *out_handle = h;
     Rm().reserves_total->Inc(1.0, {});
@@ -452,6 +455,7 @@ int HeadlessNode::Publish(kv_handle_t handle, kv_buffer_desc_t /*src*/,
         st = it->second;
     }
     if (st.kind != HandleKind::kIngest) return KV_E_INVAL;
+    if (watermark > st.reserved_bytes) return KV_E_INVAL;  // others use what follows
     if (!buffers_->Renew(st.ingest_handle)) return KV_E_INVAL;  // expired
     wm_->Publish(st.ingest_handle, watermark);
     return KV_OK;
@@ -530,7 +534,9 @@ int HeadlessNode::FetchWithPriority(kv_handle_t handle, uint64_t tenant_hash,
         return KV_E_NOT_FOUND;
     }
     // Loopback NIXL transfer into the caller's dst buffer.
-    if (!dst.addr || dst.len < f.data.size()) return KV_E_NOMEM;
+    auto*      be            = nixl_->backend();
+    const bool dst_is_remote = dst.mr_key != 0 && be && be->IsRemote(dst.mr_key);
+    if ((!dst.addr && !dst_is_remote) || dst.len < f.data.size()) return KV_E_NOMEM;
     auto src_mr = nixl_->Register(f.data.data(), f.data.size(), &err);
     if (src_mr == node::transport::kInvalidMrKey) return KV_E_TRANSPORT;
 
@@ -557,8 +563,6 @@ int HeadlessNode::FetchWithPriority(kv_handle_t handle, uint64_t tenant_hash,
     // incoming dst_remote_mr_descriptor). The remote path goes over
     // the wire via TcpBackend::Push and lands the bytes in the
     // peer's pre-registered MR.
-    auto* be = nixl_->backend();
-    const bool dst_is_remote = be && be->IsRemote(dst_mr);
     bool xfer_ok = false;
     if (dst_is_remote) {
         // Phase M-7 — Push goes through the same scheduler as Pull so

@@ -258,6 +258,8 @@ class HeadlessNode {
         // fingerprint and lands on the right ART subtree.
         uint64_t tenant_hash   = 0;
         uint64_t model_hash    = 0;
+        // For ingest: what the client may publish at most.
+        uint64_t reserved_bytes = 0;
     };
 
     mutable std::mutex mu_;

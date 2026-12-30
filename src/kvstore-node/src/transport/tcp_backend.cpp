@@ -306,6 +306,24 @@ MrKey TcpBackend::ImportRemoteMr(const RemoteMrDescriptor& desc,
 // Pull
 // ---------------------------------------------------------------------------
 
+// Whether the connection leads to our own listener. The address that was
+// dialled does not tell: 0.0.0.0 leads here as well.
+bool TcpBackend::IsSelf(int fd) const {
+    sockaddr_in peer{};
+    socklen_t   len = sizeof(peer);
+    if (::getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &len) < 0) return false;
+    if (ntohs(peer.sin_port) != port_.load(std::memory_order_acquire)) return false;
+    in_addr bound{};
+    ::inet_pton(AF_INET, bind_host_.c_str(), &bound);
+    if (bound.s_addr != htonl(INADDR_ANY)) return bound.s_addr == peer.sin_addr.s_addr;
+    // We listen on every address of this machine. It is one if we can bind it.
+    peer.sin_port   = 0;
+    const int  s    = ::socket(AF_INET, SOCK_STREAM, 0);
+    const bool here = s < 0 || ::bind(s, reinterpret_cast<sockaddr*>(&peer), sizeof(peer)) == 0;
+    if (s >= 0) ::close(s);
+    return here;
+}
+
 int TcpBackend::ConnectPeer(const RemoteMr& peer, std::string* err) const {
     const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) {
@@ -325,6 +343,11 @@ int TcpBackend::ConnectPeer(const RemoteMr& peer, std::string* err) const {
     }
     if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
         if (err) *err = std::string("tcp: connect: ") + std::strerror(errno);
+        ::close(fd);
+        return -1;
+    }
+    if (IsSelf(fd)) {
+        if (err) *err = "tcp: the peer is this backend";
         ::close(fd);
         return -1;
     }

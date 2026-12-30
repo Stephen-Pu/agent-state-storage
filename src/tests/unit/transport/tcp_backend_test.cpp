@@ -387,6 +387,25 @@ TEST(TcpBackendTest, PushDepositsBytesIntoPeerMr) {
     EXPECT_EQ(std::memcmp(src.data(), dst.data(), kBytes), 0);
 }
 
+// Whoever names the target of a transfer may name this backend itself. Then
+// the bytes would land in a region that somebody else uses.
+TEST(TcpBackendTest, DoesNotConnectToItself) {
+    for (const char* bound : {"127.0.0.1", "0.0.0.0"}) {
+        BackendOptions o;
+        o.bind_host = bound;
+        TcpBackend  self(o), peer(o);
+        std::string src(64, 's'), dst(64, 'd'), err;
+        const auto  from = self.RegisterRegion(src.data(), src.size(), &err);
+        for (TcpBackend* to : {&self, &peer}) {
+            RemoteMrDescriptor d;
+            ASSERT_TRUE(to->ExportMr(to->RegisterRegion(dst.data(), dst.size(), &err), &d, &err));
+            const auto at = self.ImportRemoteMr(d, &err);
+            EXPECT_EQ(self.Push({from, 0, at, 0, src.size()}, &err) != 0, to == &peer) << bound;
+            EXPECT_EQ(dst, to == &peer ? src : std::string(64, 'd')) << bound;
+        }
+    }
+}
+
 TEST(TcpBackendTest, PushRejectsRemoteSrc) {
     TcpBackend a(OnLocalhost());
     TcpBackend b(OnLocalhost());

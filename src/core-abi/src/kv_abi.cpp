@@ -230,6 +230,11 @@ KV_API int kv_forget_remote_mr(kv_ctx_t* ctx, uint32_t mr_key) {
     return KV_OK;
 }
 
+KV_API int kv_is_remote_mr(kv_ctx_t* ctx, uint32_t mr_key) {
+    auto* be = ctx && ctx->node ? ctx->node->backend() : nullptr;
+    return be && be->IsRemote(mr_key);
+}
+
 KV_API int kv_register_local_mr(kv_ctx_t* ctx, void* addr, size_t bytes,
                                  uint32_t* out_mr_key) {
     if (!ctx || !ctx->node || !addr || bytes == 0 || !out_mr_key) {

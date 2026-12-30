@@ -114,7 +114,7 @@ message ReserveResponse {
 
 message PublishRequest {
   fixed64 server_handle = 1;
-  uint64  watermark     = 2;
+  uint64  watermark     = 2;  // at most the bytes that were reserved
 }
 message PublishResponse {
   // Scheduler may report queue position for backpressure (informational).
@@ -124,16 +124,16 @@ message PublishResponse {
 message FetchRequest {
   fixed64  server_handle  = 1;
   repeated Range ranges   = 2;
-  // Destination buffer descriptor (caller-side NIXL MR).
-  uint64   dst_iova       = 3;
+  // Once the address and the region of the destination in the node's own
+  // memory. A client could name any place there.
+  reserved 3, 5;
+  reserved "dst_iova", "dst_mr_key";
   uint64   dst_bytes      = 4;
-  uint32   dst_mr_key     = 5;
   uint32   priority       = 6;
-  // Phase M-3 B — opaque NIXL RemoteMrDescriptor for the destination
-  // buffer. When non-empty the server calls ImportRemoteMr on it to
-  // resolve a backend-local key and uses that as the Pull destination,
-  // ignoring `dst_iova` / `dst_mr_key`. Empty falls back to the
-  // legacy in-process path.
+  // Required: the caller's buffer, as ExportMr of the caller's own backend
+  // describes it. The node writes the bytes there. INVALID_ARGUMENT if it
+  // describes memory of the node, so with the loopback backend nobody can
+  // fetch over gRPC; an engine in the node's process calls kv_fetch.
   bytes    dst_remote_mr_descriptor = 7;
 }
 
