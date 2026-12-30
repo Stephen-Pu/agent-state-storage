@@ -22,15 +22,16 @@ type KVCacheTenantSpec struct {
 	// +kubebuilder:validation:Enum=P0;P1;P2
 	DefaultPriority string `json:"defaultPriority,omitempty"`
 
-	// When set, the operator will start a right-to-erase reconcile loop
-	// (LLD §5.2 — 24h SLA) and refuse new reserves on this tenant.
+	// Meant to start a right-to-erase reconcile loop (LLD §5.2 — 24h SLA) and
+	// to refuse new reserves on this tenant. Today the operator only publishes
+	// the flag to etcd; nothing is erased or refused.
 	DeletionPending bool `json:"deletionPending,omitempty"`
 
 	// AllowedIdentities is the mTLS identity allow-list for this tenant
 	// (Phase B8.4). The operator publishes one entry per identity to
-	// etcd under /kvcache/identities/<cluster>/<tenantID>/<id>, where the
-	// node-side IdentityWatcher (B8.3) loads them into the MtlsRegistry so
-	// the B8.2 tenant-cert binding can resolve a client cert → this tenant.
+	// etcd under /kvcache/identities/<cluster>/<tenantID>/<id>. The node-side
+	// IdentityWatcher (B8.3) can load them into the MtlsRegistry, but the
+	// kvstore-node binary does not start it yet: the list has no effect.
 	// Each entry must carry at least one of spiffeID / cn.
 	AllowedIdentities []TenantIdentity `json:"allowedIdentities,omitempty"`
 }

@@ -40,9 +40,18 @@ A second controller reconciles `KVCacheTenant` CRs: it validates the
 spec (`tenantID` hex, parseable quota quantities, allowed
 `defaultPriority`, parent `clusterRef` in the same namespace) and
 publishes the validated entry to `/kvcache/tenants/<cluster>/<tenant_id>`
-in the per-cluster etcd. Both `Validated` and `Published` conditions
-land on `.status.conditions`; nodes and CP watch that prefix for
-live quota updates.
+in the per-cluster etcd, and `allowedIdentities` to
+`/kvcache/identities/<cluster>/<tenant_id>/`. The conditions `Validated`,
+`Published` and `IdentitiesPublished` land on `.status.conditions`. Compare their
+`observedGeneration` with `.metadata.generation`: only when they are equal is the
+condition about the current spec.
+
+**Published does not mean enforced.** Nothing reads these entries yet: no quota,
+no priority and no `allowedIdentities` of a `KVCacheTenant` has an effect on the
+nodes or the control plane. A node with mTLS takes the tenant of the agent session
+API from the client certificate (SPIFFE path, else CN): any certificate that the
+cluster's CA signed is accepted as the tenant it names. Deleting a `KVCacheTenant` leaves its entries in
+etcd, and `deletionPending` erases nothing.
 
 Membership status (`.status.nodesActive` etc.) is sourced from the
 in-cluster etcd's `/nodes/` prefix when reachable; the operator falls
@@ -73,9 +82,9 @@ Phase H-4 landed:
   so after the Secret. Open connections go on with the old certificate.
 - Operator-side `TenantPublisher` writes validated KVCacheTenant
   specs to `/kvcache/tenants/<cluster>/<tenant_id>` in the
-  per-cluster etcd; kvstore-node and the CP watch that prefix for
-  live quota updates. Both `Validated` and `Published` conditions
-  surface on `KVCacheTenant.status.conditions`.
+  per-cluster etcd. Both `Validated` and `Published` conditions
+  surface on `KVCacheTenant.status.conditions`. Reading them in
+  kvstore-node and the CP is still to do.
 
 ## Agent session state
 
