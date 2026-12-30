@@ -73,6 +73,32 @@ class AgentState(unittest.TestCase):
         self.assertNotIn("agent-state", [v["name"] for v in pod["volumes"]])
 
 
+class Workloads(unittest.TestCase):
+    def test_commands_are_strings(self):
+        # The API server refuses the object otherwise; rendering does not notice.
+        r = helm(PLAINTEXT)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for d in yaml.safe_load_all(r.stdout):
+            if not d or d["kind"] not in ("StatefulSet", "DaemonSet", "Deployment"):
+                continue
+            for c in d["spec"]["template"]["spec"]["containers"]:
+                for a in c.get("command", []) + c.get("args", []):
+                    with self.subTest(d["metadata"]["name"], arg=a):
+                        self.assertIsInstance(a, str)
+
+    def test_etcd_members_know_each_other(self):
+        for n in (1, 3):
+            with self.subTest(n):
+                r = helm(PLAINTEXT, f"etcd.replicaCount={n}")
+                c = next(d for d in yaml.safe_load_all(r.stdout)
+                         if d and d["kind"] == "StatefulSet" and d["metadata"]["name"] == "rel-etcd"
+                         )["spec"]["template"]["spec"]["containers"][0]
+                self.assertIn("--initial-cluster=" + ",".join(
+                    f"rel-etcd-{i}=http://rel-etcd-{i}.rel-etcd:2380" for i in range(n)), c["args"])
+                # The other arguments use both names.
+                self.assertEqual([e["name"] for e in c.get("env", [])], ["POD_NAME", "SERVICE_NAME"])
+
+
 class Transport(unittest.TestCase):
     def test_default_backend_is_in_the_standard_image(self):
         # Dockerfile.kvstore-node does not build UCX; with "ucx" that node exits.
