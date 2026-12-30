@@ -46,6 +46,16 @@ instead of being ignored.
 
 Clusters created through the operator (`KVCacheCluster`) do get mTLS.
 
+### etcd
+
+The nodes find each other in etcd, and the control plane finds them there. They
+share cached KV: each entry is written to one node and looked up at that node, so
+the hosts must reach each other on port 7000. Agent sessions are not shared; they
+stay on the node they were written to.
+
+With `etcd.byoEtcd=true`, give each release an etcd of its own. The keys do not
+contain the name of a release, so two releases on one etcd would act as one cluster.
+
 ### RDMA
 
 `node.nixlBackend` is `tcp` by default. `ucx` needs a node image built with

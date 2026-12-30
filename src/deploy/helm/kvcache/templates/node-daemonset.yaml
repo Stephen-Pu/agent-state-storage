@@ -16,6 +16,7 @@ spec:
         app.kubernetes.io/component: kvstore-node
     spec:
       hostNetwork: true   # RDMA / NIXL backends typically need host net
+      dnsPolicy: ClusterFirstWithHostNet   # to resolve the names of etcd
       nodeSelector: {{- toYaml .Values.node.nodeSelector | nindent 8 }}
       containers:
         - name: kvstore-node
@@ -26,6 +27,13 @@ spec:
             - "7000"
             - "--metrics-port"
             - "9090"
+            # The nodes find each other in etcd, and the control plane finds them.
+            - "--node-id"
+            - "$(NODE_NAME)"
+            - "--advertise-host"
+            - "$(POD_IP)"
+            - "--etcd-endpoints"
+            - {{ include "kvcache.etcdEndpoints" . | quote }}
             {{- if .Values.node.state.enabled }}
             - "--state-dir"
             - "/var/lib/kvcache-state"
@@ -33,6 +41,8 @@ spec:
           env:
             - name: NODE_NAME
               valueFrom: { fieldRef: { fieldPath: spec.nodeName } }
+            - name: POD_IP
+              valueFrom: { fieldRef: { fieldPath: status.podIP } }
             - name: KVCACHE_CP_ENDPOINT
               value: "{{ .Release.Name }}-cp:9090"
             - name: KVCACHE_TIER_PINNED_BYTES
