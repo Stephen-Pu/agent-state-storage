@@ -97,7 +97,7 @@ ctest --test-dir build -R '^test_art_index$' --output-on-failure
 ```bash
 make go             # build control-plane + operator + kvctl
 make go-test        # vet + short unit tests (no integration)
-make go-it          # integration: embedded-etcd registry tests (~10–30s)
+make go-it          # integration: control-plane tests with an embedded etcd
 ```
 
 The embedded-etcd integration tests are guarded by the `integration` build
@@ -158,7 +158,7 @@ GitHub Actions (`.github/workflows/ci.yml`) runs these jobs on every push and PR
 | -------------------- | ------ | --------------------------------------------- |
 | `cpp`                | ~3 min | CMake + Ninja + ctest (26 binaries)            |
 | `go-cp`              | ~1 min | `go vet`, `go build`, `go test -short`         |
-| `go-cp-integration`  | ~2 min | embedded-etcd registry tests                   |
+| `go-cp-integration`  | ~2 min | control-plane tests with an embedded etcd       |
 | `go-operator`        | ~1 min | `go vet`, `go build`, `go test`                |
 | `go-kvctl`           | ~30 s  | `go vet`, `go build`                           |
 | `python-adapter`     | ~3 min | Build `libkvcache.so` + pytest E2E             |

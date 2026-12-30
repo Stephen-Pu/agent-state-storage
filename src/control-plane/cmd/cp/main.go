@@ -217,26 +217,54 @@ func env(name, fallback string) string {
 func runElection(ctx context.Context, cli *clientv3.Client, electionPath string,
 	leaseTTL int64, registry *membership.Registry) {
 	for ctx.Err() == nil {
-		sess, err := concurrency.NewSession(cli, concurrency.WithTTL(int(leaseTTL)))
-		if err != nil {
-			log.Printf("control-plane: election session: %v", err)
-			time.Sleep(time.Second)
-			continue
+		if err := lead(ctx, cli, electionPath, leaseTTL, registry); err != nil && ctx.Err() == nil {
+			log.Printf("control-plane: %v; trying again", err)
+			select {
+			case <-ctx.Done():
+			case <-time.After(time.Second):
+			}
 		}
-		e := concurrency.NewElection(sess, electionPath)
-		hostname, _ := os.Hostname()
-		ident := fmt.Sprintf("cp-%s-%d", hostname, time.Now().UnixNano())
-		log.Printf("control-plane: campaigning for leadership as %s", ident)
-		if err := e.Campaign(ctx, ident); err != nil {
-			log.Printf("control-plane: campaign failed: %v", err)
-			sess.Close()
-			continue
-		}
-		log.Printf("control-plane: ELECTED leader as %s", ident)
-		runLeaderDuties(ctx, registry, ident, sess.Lease())
-		_ = e.Resign(context.Background())
-		sess.Close()
 	}
+}
+
+// lead waits until this process is the leader and does the work of one until it
+// is not. It ends with the lease: another leader can be there from then on, and
+// etcd refuses what is written with the old lease.
+func lead(ctx context.Context, cli *clientv3.Client, electionPath string,
+	leaseTTL int64, registry *membership.Registry) error {
+	sess, err := concurrency.NewSession(cli, concurrency.WithTTL(int(leaseTTL)))
+	if err != nil {
+		return fmt.Errorf("election session: %w", err)
+	}
+	defer sess.Close()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		select {
+		case <-sess.Done():
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+
+	e := concurrency.NewElection(sess, electionPath)
+	hostname, _ := os.Hostname()
+	ident := fmt.Sprintf("cp-%s-%d", hostname, time.Now().UnixNano())
+	log.Printf("control-plane: campaigning for leadership as %s", ident)
+	if err := e.Campaign(ctx, ident); err != nil {
+		return fmt.Errorf("campaign: %w", err)
+	}
+	log.Printf("control-plane: ELECTED leader as %s", ident)
+	runLeaderDuties(ctx, registry, ident, sess.Lease())
+	select {
+	case <-sess.Done():
+		return errors.New("lost the lease of the leader")
+	default:
+	}
+	resign, stop := context.WithTimeout(context.Background(), 3*time.Second)
+	defer stop()
+	_ = e.Resign(resign)
+	return nil
 }
 
 // runLeaderDuties is the work loop that only the leader executes.
