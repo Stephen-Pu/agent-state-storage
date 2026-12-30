@@ -220,6 +220,18 @@ int kv_fetch_with_priority(kv_ctx_t* ctx,
  */
 int kv_wait(kv_ctx_t* ctx, kv_completion_t completion, uint32_t timeout_ms);
 
+/* Copy bytes into the slot of a write handle, for a caller that has them in
+ * its own memory. It also starts the time again after which the slot expires.
+ * KV_E_INVAL if the handle is unknown or has expired, or if the bytes go past
+ * what was reserved. kv_publish has to follow when all of them are there. */
+int kv_write(kv_ctx_t* ctx, kv_handle_t handle, uint64_t offset, const void* data, size_t len);
+
+/* Give the bytes of the entry that a read handle stands for to `sink`, all at
+ * once. They are only valid until it returns. Its result is the result of this
+ * call. KV_E_NOT_FOUND, without calling it, if the entry has gone. */
+typedef int (*kv_sink_t)(void* user, const void* data, size_t len);
+int kv_read(kv_ctx_t* ctx, kv_handle_t handle, kv_sink_t sink, void* user);
+
 /*
  * kv_seal — atomically seal a streaming-write handle, making it visible to
  * future lookups and emitting a KV_EVENT_ADD (LLD §3.4 atomic sealing).

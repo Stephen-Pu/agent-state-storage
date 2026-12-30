@@ -27,11 +27,11 @@ class CachedKv:
             b"".join(fields), timeout=10)
         return _parse(answer)
 
-    def reserve(self, entry: int, size: int) -> dict[int, int | bytes]:
+    def reserve(self, entry: int, size: int, ttl: int = 0) -> dict[int, int | bytes]:
         """The ReserveResponse, by field number."""
         locator = (_data(1, hashlib.sha1(self._tenant).digest()[:16]) + _fixed64(2, 7)
                    + _data(3, b"%016d" % entry) + _data(4, _number(6, 32)) + _number(5, 1))
-        return self._call("Reserve", _data(1, locator), _number(2, size))
+        return self._call("Reserve", _data(1, locator), _number(2, size), _number(4, ttl))
 
     def write(self, entry: int, size: int, content: bytes | None = None) -> None:
         """Without `content` nothing is sent, and the entry is all zeros."""
@@ -39,7 +39,31 @@ class CachedKv:
         if content is not None:
             self.put(slot, content)
         self.publish(slot, size)
+        self.seal(slot, entry)
+
+    def send(self, slot: dict[int, int | bytes], content: bytes, piece: int = 1 << 20,
+             announce: int | None = None) -> None:
+        """Send `content` into the slot over gRPC."""
+        pieces = [_data(3, content[i:i + piece]) for i in range(0, len(content), piece)] or [b""]
+        pieces[0] += _fixed64(1, slot[1]) + _number(2, len(content) if announce is None else announce)
+        self.stream(iter(pieces))
+
+    def stream(self, messages) -> None:
+        self._channel.stream_unary("/kvcache.proto.NodeData/Write")(messages, timeout=30)
+
+    def seal(self, slot: dict[int, int | bytes], entry: int) -> None:
         self._call("Seal", _fixed64(1, slot[1]), _data(2, self._tokens(entry)))
+
+    def receive(self, entry: int) -> bytes:
+        """The entry over gRPC."""
+        handle = _fixed64(1, self._lookup(entry)[3])
+        answer = self._channel.unary_stream("/kvcache.proto.NodeData/Read")(handle, timeout=30)
+        pieces = [_parse(m) for m in answer]
+        self._call("Release", handle)
+        content = b"".join(p[2] for p in pieces)
+        assert [p.get(1) for p in pieces] == [len(content)] + [None] * (len(pieces) - 1)
+        assert max(len(p[2]) for p in pieces) <= 1 << 20
+        return content
 
     def publish(self, slot: dict[int, int | bytes], size: int) -> None:
         self._call("Publish", _fixed64(1, slot[1]), _number(2, size))

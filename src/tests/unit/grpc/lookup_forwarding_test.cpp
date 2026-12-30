@@ -36,6 +36,7 @@
 #include "cluster/node_registrar.h"
 #include "grpc/grpc_server.h"
 #include "grpc/node_data_service.h"
+#include "hashing.h"
 #include "kvcache/kv_abi.h"
 #include "node.grpc.pb.h"
 #include "routing/hrw.h"
@@ -564,10 +565,27 @@ class ForwardedHandle : public ::testing::Test {
             ++seals;
             return impl->Seal(c, q, r);
         }
+        ::grpc::Status Lookup(::grpc::ServerContext* c, const kvcache::proto::LookupRequest* q,
+                              kvcache::proto::LookupResponse* r) override {
+            return impl->Lookup(c, q, r);
+        }
+        ::grpc::Status Write(::grpc::ServerContext*                            c,
+                             ::grpc::ServerReader<kvcache::proto::WriteRequest>* in,
+                             kvcache::proto::WriteResponse*                      r) override {
+            ++writes;
+            const auto s = impl->Write(c, in, r);
+            ++writes_ended;
+            return s;
+        }
+        ::grpc::Status Read(::grpc::ServerContext* c, const kvcache::proto::ReadRequest* q,
+                            ::grpc::ServerWriter<kvcache::proto::ReadResponse>* out) override {
+            ++reads;
+            return impl->Read(c, q, out);
+        }
         using Pause = std::atomic<std::chrono::milliseconds>;
         NodeDataServiceImpl* impl = nullptr;
         Pause                before{std::chrono::milliseconds(0)}, after{std::chrono::milliseconds(0)};
-        std::atomic<int>     seals{0};
+        std::atomic<int>     seals{0}, writes{0}, writes_ended{0}, reads{0};
         // Of the last forwarded Publish.
         std::atomic<bool>                                  gave_up{false};
         std::atomic<std::chrono::system_clock::time_point> deadline{};
@@ -1081,4 +1099,82 @@ TEST_F(ForwardedHandle, PeerIsFoundAtItsNewAddress) {
         return ep && ep->grpc_port == ro.grpc_port && dir_.NodeCount() == 2;
     }));
     EXPECT_NE(Reserve(77000), 0u);
+}
+
+// The bytes go to the node that has the slot, whichever node the client uses.
+TEST_F(ForwardedHandle, BytesPassThroughTheNodeInFront) {
+    const uint64_t    h = Reserve(79000);
+    const std::string content = std::string(1000, 'a') + std::string(3000, 'b') + std::string(96, 'c');
+    {
+        ::grpc::ClientContext         c;
+        kvcache::proto::WriteResponse r;
+        auto                          out = front_->stub->Write(&c, &r);
+        kvcache::proto::WriteRequest  m;
+        m.set_server_handle(h);
+        m.set_bytes(kBytes);
+        for (std::size_t at = 0; at < content.size(); at += 1000) {
+            m.set_data(content.substr(at, 1000));
+            ASSERT_TRUE(out->Write(m));
+            m.Clear();
+        }
+        out->WritesDone();
+        const auto s = out->Finish();
+        ASSERT_TRUE(s.ok()) << s.error_message();
+    }
+    EXPECT_EQ(owner_->slow.writes, 1);
+    ASSERT_TRUE(Seal(h, 79000).ok());
+
+    // One of the two nodes owns the key of the lookup, and the other asks it.
+    for (Node* n : {&a_, &b_}) {
+        ::grpc::ClientContext          c1, c2;
+        kvcache::proto::LookupRequest  look;
+        kvcache::proto::LookupResponse found;
+        look.set_tenant_id_hash(kvcache::Fnv1a64(std::string(16, 't').data(), 16));
+        look.set_model_id_hash(7);
+        for (uint32_t t : RangeTokens(79000, 2 * kChunkTokens)) look.add_tokens(t);
+        ASSERT_TRUE(n->stub->Lookup(&c1, look, &found).ok());
+        ASSERT_TRUE(found.hit());
+        kvcache::proto::ReadRequest  q;
+        kvcache::proto::ReadResponse m;
+        q.set_server_handle(found.server_handle());
+        auto        in = n->stub->Read(&c2, q);
+        std::string got;
+        uint64_t    bytes = 0;
+        while (in->Read(&m)) {
+            bytes += m.bytes();
+            got += m.data();
+        }
+        EXPECT_TRUE(in->Finish().ok());
+        EXPECT_EQ(bytes, kBytes);
+        EXPECT_EQ(got, content);
+    }
+    EXPECT_EQ(a_.slow.reads + b_.slow.reads, 3);
+}
+
+// The node in front must not make a whole write of one that has broken off.
+TEST_F(ForwardedHandle, WriteThatBreaksOffIsNotTakenForAWholeOne) {
+    const uint64_t h = Reserve(80000);
+    for (const bool whole : {false, true}) {
+        ::grpc::ClientContext         c;
+        kvcache::proto::WriteResponse r;
+        auto                          out = front_->stub->Write(&c, &r);
+        kvcache::proto::WriteRequest  m;
+        m.set_server_handle(h);
+        m.set_bytes(kBytes);
+        m.set_data(std::string(whole ? kBytes : kBytes - 1, 'x'));
+        ASSERT_TRUE(out->Write(m));
+        if (whole) {
+            out->WritesDone();
+            EXPECT_TRUE(out->Finish().ok());
+            break;
+        }
+        ASSERT_TRUE(WaitFor([&] { return owner_->slow.writes == 1; }));
+        c.TryCancel();
+        EXPECT_FALSE(out->Finish().ok());
+        ASSERT_TRUE(WaitFor([&] { return owner_->slow.writes_ended == 1; }));
+        EXPECT_EQ(Publish(h, /*forwarded=*/false).error_code(),
+                  ::grpc::StatusCode::FAILED_PRECONDITION);
+        EXPECT_EQ(Seal(h, 80000).error_code(), ::grpc::StatusCode::FAILED_PRECONDITION);
+    }
+    EXPECT_TRUE(Seal(h, 80000).ok());
 }

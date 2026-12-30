@@ -19,6 +19,8 @@
 //   Reserve   → kv_reserve      (request carries Locator with both hashes;
 //                                response now also carries the NIXL
 //                                RemoteMrDescriptor for the slot)
+//   Write     → kv_write per message, then kv_publish
+//   Read      → kv_read         (in pieces of 1 MiB)
 //   Publish   → kv_publish      (ctx looked up via server_handle)
 //   Fetch     → kv_fetch+kv_wait (ctx via handle; dst_remote_mr_descriptor
 //                                  imported through the NIXL backend
@@ -171,6 +173,14 @@ class NodeDataServiceImpl final : public kvcache::proto::NodeData::Service {
                              const kvcache::proto::ReserveRequest* request,
                              kvcache::proto::ReserveResponse*      response) override;
 
+    ::grpc::Status Write(::grpc::ServerContext*                                context,
+                         ::grpc::ServerReader<kvcache::proto::WriteRequest>* in,
+                         kvcache::proto::WriteResponse*                        response) override;
+
+    ::grpc::Status Read(::grpc::ServerContext*                                context,
+                        const kvcache::proto::ReadRequest*                    request,
+                        ::grpc::ServerWriter<kvcache::proto::ReadResponse>* out) override;
+
     ::grpc::Status Publish(::grpc::ServerContext*                context,
                              const kvcache::proto::PublishRequest* request,
                              kvcache::proto::PublishResponse*      response) override;
@@ -240,10 +250,36 @@ class NodeDataServiceImpl final : public kvcache::proto::NodeData::Service {
     // do not end while one is under way.
     static constexpr std::chrono::seconds kDefaultTtl{300};
     static constexpr std::chrono::seconds kMaxTtl{3600};
+    // The bytes of a slot, as far as they come over gRPC (Write).
+    enum class Bytes {
+        kElsewhere,  // no Write yet: the client has another way to the slot
+        kInUse,      // a Write or a Seal is under way
+        kPartial,    // the last Write broke off
+        kWhole,
+    };
     struct Lease {
         std::chrono::seconds                  ttl;
         std::chrono::steady_clock::time_point end;
         int                                   calls = 0;  // under way
+        Bytes                                 bytes = Bytes::kElsewhere;
+        uint64_t                              total = 0;  // that Write has announced
+    };
+    // Keeps the others away from the bytes of a slot of this node.
+    class BytesInUse {
+       public:
+        explicit BytesInUse(NodeDataServiceImpl* service) : s_(service) {}
+        ~BytesInUse();
+        BytesInUse(const BytesInUse&)            = delete;
+        BytesInUse& operator=(const BytesInUse&) = delete;
+
+        ::grpc::Status ForWrite(uint64_t server_handle, uint64_t total);
+        void           AllWritten() { after_ = Bytes::kWhole; }
+        ::grpc::Status ForSeal(uint64_t server_handle);
+
+       private:
+        NodeDataServiceImpl* s_;
+        uint64_t             h_     = 0;  // 0: nothing to do at the end
+        Bytes                after_ = Bytes::kPartial;
     };
     class LeaseInUse {
        public:
@@ -260,6 +296,10 @@ class NodeDataServiceImpl final : public kvcache::proto::NodeData::Service {
     std::unordered_map<uint64_t, Lease> leases_;  // writes, own and forwarded
 
     void RememberLease(uint64_t server_handle, std::chrono::seconds ttl);
+    // Not OK while bytes are missing or being written. Needs lease_mu_.
+    static ::grpc::Status AllThere(const Lease& lease);
+    // Whether a call that came directly may use the handle.
+    bool MayUse(::grpc::ServerContext* context, uint64_t server_handle);
     void ForgetExpiredWrites();
     // Resolve a handle back to its ctx; falls back to default_ctx_ on miss.
     kv_ctx_t* CtxForHandle(uint64_t server_handle);

@@ -111,6 +111,12 @@ class HeadlessNode {
 
     int Publish(kv_handle_t handle, kv_buffer_desc_t src, uint64_t watermark);
 
+    // Copy bytes into the slot of a write handle.
+    int Write(kv_handle_t handle, uint64_t offset, const void* data, std::size_t n);
+
+    // The bytes of the entry that a read handle stands for.
+    int Read(kv_handle_t handle, std::shared_ptr<const std::vector<uint8_t>>* out);
+
     // `tenant_hash` plumbs the caller's tenant identity through to the
     // PriorityScheduler so per-tenant round-robin actually kicks in. Pass
     // 0 (kSystemTenantHash) for system traffic that should share a single
@@ -264,11 +270,11 @@ class HeadlessNode {
 
     mutable std::mutex mu_;
     std::unordered_map<kv_handle_t, HandleState> handles_;
-    // Starts at a random number: a node that forwards calls keeps the handles
-    // of its peers next to its own, and a handle from before a restart must
-    // not name something that was handed out after it.
-    static kv_handle_t       FirstHandle();
-    std::atomic<kv_handle_t> next_handle_{FirstHandle()};
+    // Enters `state` under a random number. Whoever knows a handle can use it, so
+    // one must not lead to the others. Also, a node that forwards calls keeps the
+    // handles of its peers next to its own, and a handle from before a restart
+    // must not name something that was handed out after it.
+    kv_handle_t NewHandle(HandleState state);
 
     // SS-2 spine spike, Task 5 / B-plane spike, Task 2 — state_kind-keyed
     // ValuePolicy registry. Registered with SK_KV -> ValuePolicyKv and

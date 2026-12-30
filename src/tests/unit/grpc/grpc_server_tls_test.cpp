@@ -536,6 +536,35 @@ TEST_F(GrpcTlsFixture, HandleOwnershipRejectsForeignCn) {
             << s.error_code() << ": " << s.error_message();
     }
 
+    // The same for the bytes, in both directions.
+    const auto write = [&](NodeData::Stub& stub) {
+        ::grpc::ClientContext         ctx;
+        kvcache::proto::WriteRequest  m;
+        kvcache::proto::WriteResponse r;
+        ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(5));
+        m.set_server_handle(handle);
+        m.set_bytes(4096);
+        m.set_data(std::string(4096, 'a'));
+        auto out = stub.Write(&ctx, &r);
+        out->Write(m);
+        out->WritesDone();
+        return out->Finish().error_code();
+    };
+    const auto read = [&](NodeData::Stub& stub) {
+        ::grpc::ClientContext        ctx;
+        kvcache::proto::ReadRequest  q;
+        kvcache::proto::ReadResponse m;
+        ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(5));
+        q.set_server_handle(handle);
+        auto in = stub.Read(&ctx, q);
+        while (in->Read(&m)) {}
+        return in->Finish().error_code();
+    };
+    EXPECT_EQ(write(*stub2), ::grpc::StatusCode::UNAUTHENTICATED);
+    EXPECT_EQ(read(*stub2), ::grpc::StatusCode::UNAUTHENTICATED);
+    EXPECT_EQ(write(*stubA), ::grpc::StatusCode::OK);
+    EXPECT_EQ(read(*stubA), ::grpc::StatusCode::INVALID_ARGUMENT);  // nothing to read yet
+
     // Client A (owner) can Publish its own handle.
     {
         ::grpc::ClientContext ctx;

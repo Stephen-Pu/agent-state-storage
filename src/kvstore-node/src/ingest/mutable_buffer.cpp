@@ -1,6 +1,7 @@
 // LLD §3.4 — Mutable buffer pool implementation.
 #include "ingest/mutable_buffer.h"
 
+#include <cstring>
 #include <utility>
 
 namespace kvcache::node::ingest {
@@ -39,10 +40,42 @@ IngestHandle MutableBufferPool::Reserve(std::chrono::seconds ttl) {
     return h;
 }
 
+MutableBufferPool::Entries::iterator MutableBufferPool::Find(IngestHandle h) {
+    auto it = active_.find(h);
+    return it != active_.end() && it->second.released ? active_.end() : it;
+}
+
+bool MutableBufferPool::Write(IngestHandle h, uint64_t offset, const void* data, std::size_t n) {
+    constexpr auto kHeld = std::chrono::steady_clock::time_point::max();
+    Entry*         e     = nullptr;  // stays where it is while writers > 0
+    {
+        std::lock_guard lk(mu_);
+        auto            it = Find(h);
+        if (it == active_.end() || it->second.deadline == kHeld ||
+            it->second.deadline <= std::chrono::steady_clock::now() ||
+            offset > it->second.slot.bytes || n > it->second.slot.bytes - offset) {
+            return false;
+        }
+        e = &it->second;
+        ++e->writers;
+    }
+    std::memcpy(static_cast<char*>(e->slot.addr) + offset, data, n);
+    tier::SlotId id;
+    {
+        std::lock_guard lk(mu_);
+        e->deadline = std::chrono::steady_clock::now() + e->ttl;
+        if (--e->writers > 0 || !e->released) return true;
+        id = e->slot.id;
+        active_.erase(h);
+    }
+    tm_->ReleasePinnedSlot(id);
+    return true;
+}
+
 bool MutableBufferPool::Renew(IngestHandle h) {
     const auto now = std::chrono::steady_clock::now();
     std::lock_guard lk(mu_);
-    auto it = active_.find(h);
+    auto it = Find(h);
     if (it == active_.end() || it->second.deadline <= now) return false;
     if (it->second.deadline != std::chrono::steady_clock::time_point::max()) {
         it->second.deadline = now + it->second.ttl;
@@ -52,8 +85,9 @@ bool MutableBufferPool::Renew(IngestHandle h) {
 
 std::optional<IngestSlot> MutableBufferPool::Hold(IngestHandle h) {
     std::lock_guard lk(mu_);
-    auto it = active_.find(h);
-    if (it == active_.end() || it->second.deadline <= std::chrono::steady_clock::now()) {
+    auto it = Find(h);
+    if (it == active_.end() || it->second.writers > 0 ||
+        it->second.deadline <= std::chrono::steady_clock::now()) {
         return std::nullopt;
     }
     it->second.deadline = std::chrono::steady_clock::time_point::max();
@@ -66,9 +100,9 @@ std::vector<IngestHandle> MutableBufferPool::TakeExpired() {
     return std::exchange(expired_, {});
 }
 
-std::optional<IngestSlot> MutableBufferPool::GetSlot(IngestHandle h) const {
+std::optional<IngestSlot> MutableBufferPool::GetSlot(IngestHandle h) {
     std::lock_guard lk(mu_);
-    auto it = active_.find(h);
+    auto it = Find(h);
     if (it == active_.end()) return std::nullopt;
     IngestSlot s{};
     s.addr   = it->second.slot.addr;
@@ -81,8 +115,12 @@ bool MutableBufferPool::Release(IngestHandle h) {
     tier::SlotId id;
     {
         std::lock_guard lk(mu_);
-        auto it = active_.find(h);
+        auto it = Find(h);
         if (it == active_.end()) return false;
+        if (it->second.writers > 0) {
+            it->second.released = true;
+            return true;
+        }
         id = it->second.slot.id;
         active_.erase(it);
     }
@@ -101,7 +139,7 @@ void MutableBufferPool::SweepOnce() {
     {
         std::lock_guard lk(mu_);
         for (auto it = active_.begin(); it != active_.end(); ) {
-            if (it->second.deadline <= now) {
+            if (it->second.deadline <= now && it->second.writers == 0) {
                 to_free.push_back(it->second.slot.id);
                 expired_.push_back(it->first);
                 it = active_.erase(it);

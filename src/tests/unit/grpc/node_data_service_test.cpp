@@ -1065,3 +1065,23 @@ TEST_F(NodeDataFixture, ReserveNomemReturnsResourceExhaustedWithRetryHint) {
         stub_->Release(&rctx, req, &resp);
     }
 }
+
+// Whoever knows a handle can use it, so one must not lead to the others.
+TEST_F(NodeDataFixture, HandlesAreNotInARow) {
+    std::vector<uint64_t> handles;
+    for (uint32_t i = 0; i < 6; ++i) {
+        ::grpc::ClientContext           c;
+        kvcache::proto::ReserveRequest  q;
+        kvcache::proto::ReserveResponse r;
+        *q.mutable_locator() =
+            BuildLocator(tenant_id_, model_id_, RangeTokens(95000 + 100 * i, 32), 64);
+        q.set_bytes(64);
+        ASSERT_TRUE(stub_->Reserve(&c, q, &r).ok());
+        handles.push_back(r.server_handle());
+        EXPECT_EQ(kv_release(ctx_, r.server_handle()), KV_OK);
+    }
+    for (std::size_t i = 1; i < handles.size(); ++i) {
+        const uint64_t a = handles[i - 1], b = handles[i];
+        EXPECT_GT(a > b ? a - b : b - a, 1ull << 32) << i;
+    }
+}

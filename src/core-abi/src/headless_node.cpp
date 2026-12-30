@@ -2,11 +2,16 @@
 #include "headless_node.h"
 
 #include <sys/stat.h>
+#include <unistd.h>
+#if defined(__APPLE__)
+#include <sys/random.h>
+#endif
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstring>
-#include <random>
+#include <system_error>
 
 #include "b3_facade.h"
 #include "kvcache/kv_errors.h"
@@ -162,10 +167,14 @@ void HeadlessNode::RefreshArtGauges() {
         static_cast<double>(art->epoch_manager().GlobalEpoch()), {});
 }
 
-kv_handle_t HeadlessNode::FirstHandle() {
-    std::random_device rd;
-    const uint64_t r = (static_cast<uint64_t>(rd()) << 32) | rd();
-    return (r >> 2) + 1;  // never 0, and never runs into the end
+kv_handle_t HeadlessNode::NewHandle(HandleState state) {
+    for (;;) {
+        uint64_t r = 0;
+        if (::getentropy(&r, sizeof(r)) != 0) throw std::system_error(errno, std::generic_category());
+        const kv_handle_t h = (r >> 2) + 1;  // never 0
+        std::lock_guard   lk(mu_);
+        if (handles_.try_emplace(h, state).second) return h;
+    }
 }
 
 HeadlessNode::~HeadlessNode() = default;
@@ -353,16 +362,11 @@ int HeadlessNode::Lookup(const char* /*tenant_id*/,
 
     *out_meta = r.leaf->locator;
     *out_matched_tokens = r.matched_tokens;
-    kv_handle_t h = next_handle_.fetch_add(1, std::memory_order_relaxed);
-    {
-        std::lock_guard lk(mu_);
-        // Phase Q-5 — record the namespace so subsequent Fetch
-        // / Release on this handle stay scoped (and a future audit
-        // hook can read it without re-deriving).
-        handles_[h] = HandleState{HandleKind::kRead, r.leaf->locator,
-                                   0, r.leaf->shared_from_this(), tenant_hash, model_id_hash};
-    }
-    *out_handle = h;
+    // Phase Q-5 — record the namespace so subsequent Fetch
+    // / Release on this handle stay scoped (and a future audit
+    // hook can read it without re-deriving).
+    *out_handle = NewHandle({HandleKind::kRead, r.leaf->locator, 0, r.leaf->shared_from_this(),
+                             tenant_hash, model_id_hash});
     return KV_OK;
 }
 
@@ -427,15 +431,10 @@ int HeadlessNode::Reserve(const kv_locator_t* locator, std::size_t bytes,
     out_slot->mem_type = KV_MEM_HOST_PINNED;
     out_slot->mr_key   = slot->mr_key;
 
-    kv_handle_t h = next_handle_.fetch_add(1, std::memory_order_relaxed);
-    {
-        std::lock_guard lk(mu_);
-        // Phase Q-5 — record (tenant_hash, model_hash) so the matching
-        // Seal reproduces the namespace fingerprint we used to insert.
-        handles_[h] = HandleState{HandleKind::kIngest, *locator, ih,
-                                   nullptr, tenant_hash, model_hash, bytes};
-    }
-    *out_handle = h;
+    // Phase Q-5 — record (tenant_hash, model_hash) so the matching
+    // Seal reproduces the namespace fingerprint we used to insert.
+    *out_handle = NewHandle(
+        {HandleKind::kIngest, *locator, ih, nullptr, tenant_hash, model_hash, bytes});
     Rm().reserves_total->Inc(1.0, {});
     BumpPinnedTierGauges(tm_.get());
     return KV_OK;
@@ -461,9 +460,42 @@ int HeadlessNode::Publish(kv_handle_t handle, kv_buffer_desc_t /*src*/,
     return KV_OK;
 }
 
+int HeadlessNode::Write(kv_handle_t handle, uint64_t offset, const void* data, std::size_t n) {
+    uint64_t ingest = 0;
+    {
+        std::lock_guard lk(mu_);
+        auto it = handles_.find(handle);
+        if (it == handles_.end() || it->second.kind != HandleKind::kIngest) return KV_E_INVAL;
+        const uint64_t room = it->second.reserved_bytes;
+        if (offset > room || n > room - offset) return KV_E_INVAL;
+        ingest = it->second.ingest_handle;
+    }
+    return buffers_->Write(ingest, offset, data, n) ? KV_OK : KV_E_INVAL;
+}
+
 // ---------------------------------------------------------------------------
-// Fetch / Wait
+// Read / Fetch / Wait
 // ---------------------------------------------------------------------------
+
+int HeadlessNode::Read(kv_handle_t handle, std::shared_ptr<const std::vector<uint8_t>>* out) {
+    auto         span = kvcache::trace::Tracer::Get().StartSpan("kv.read");
+    kv_locator_t locator;
+    {
+        std::lock_guard lk(mu_);
+        auto it = handles_.find(handle);
+        if (it == handles_.end() || it->second.kind != HandleKind::kRead) {
+            span.SetError("not a read handle");
+            return KV_E_INVAL;
+        }
+        locator = it->second.locator;
+    }
+    std::string err;
+    *out = tm_->Open(LocatorContentKey(locator), &err);
+    if (*out) return KV_OK;
+    policy_reg_.of(kvcache::common::SK_KV)
+        .onMiss(kvcache::common::StateIdentityFromLocator(locator));
+    return KV_E_NOT_FOUND;
+}
 
 int HeadlessNode::Fetch(kv_handle_t handle, uint64_t tenant_hash,
                         const kv_range_t* ranges, std::size_t n_ranges,
@@ -632,6 +664,7 @@ int HeadlessNode::SealCommit(
     const auto slot = buffers_->Hold(st.ingest_handle);
     if (!slot) {
         wm_->Drop(st.ingest_handle);
+        buffers_->Release(st.ingest_handle);  // if it is being written
         return KV_E_INVAL;
     }
 

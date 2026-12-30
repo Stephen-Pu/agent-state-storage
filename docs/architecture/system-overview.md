@@ -110,7 +110,7 @@ These hold across all scenarios (lookup / fetch / publish / eviction / membershi
 1. **Data plane never depends on Control Plane** — lookup/fetch/publish continue during CP outage
 2. **Writes never block reads** — unsealed KV is not in ART; seal is atomic flip
 3. **Zero-copy end to end** — engine writes into Pinned slot ≡ NIXL MR; server pulls same physical pages
-4. **Server pulls, never client pushes** — NIXL Pull only; QoS lives server-side
+4. **Server pulls, never client pushes** — over NIXL; QoS lives server-side. Clients without NIXL send and get the bytes over gRPC (`NodeData.Write`, `Read`), outside that QoS
 5. **Per-node metadata strong-consistent; cross-node eventually consistent** — local RocksDB+ART atomic; cluster Bloom 30 s tick
 6. **Cache always degrades to recompute** — D-PERF-1 safety-net; cache correctness never threatens system semantics
 

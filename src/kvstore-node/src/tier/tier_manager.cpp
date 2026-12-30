@@ -67,6 +67,14 @@ bool TierManager::EraseCold(const DramKey& k, std::string* err) {
 
 // ---- Unified fetch (LLD §3.3 — Lazy promotion on access) ----
 
+std::shared_ptr<const std::vector<uint8_t>> TierManager::Open(const DramKey& key,
+                                                              std::string*   err) {
+    if (auto hit = dram_->Lookup(key); hit.owner) return hit.owner;
+    auto r = Fetch(key, err);
+    if (r.hit == FetchHit::kMiss) return nullptr;
+    return std::make_shared<const std::vector<uint8_t>>(std::move(r.data));
+}
+
 TierManager::FetchResult TierManager::Fetch(const DramKey& key, std::string* err) {
     FetchResult r{};
     // T2 first.

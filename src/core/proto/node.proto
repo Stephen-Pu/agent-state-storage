@@ -1,8 +1,8 @@
 // LLD §3 / §4 — Node ↔ Node and KVAgent ↔ Node RPCs.
 //
-// All data transfers (KV bytes) flow over NIXL Pull, NOT gRPC. gRPC carries
-// only metadata: lookup queries, slot reservation tickets, seal commits,
-// event subscription, bloom-sketch fan-out.
+// The bytes of an entry go over gRPC (Write, Read), which has the identity and
+// the encryption of all other calls, or over NIXL (the descriptor of Reserve,
+// Fetch), which has neither with TCP. All other calls carry only metadata.
 syntax = "proto3";
 package kvcache.proto;
 
@@ -21,7 +21,14 @@ service NodeData {
   // Allocate a mutable T1 slot for streaming write (LLD §3.4).
   rpc Reserve   (ReserveRequest)   returns (ReserveResponse);
 
-  // Advance watermark on an in-progress streaming write.
+  // Send the bytes for a reserved slot. Seal and Publish are refused until all
+  // have arrived. After an error send them again, from the first one on.
+  rpc Write     (stream WriteRequest) returns (WriteResponse);
+
+  // Get the bytes of the entry that a Lookup has found.
+  rpc Read      (ReadRequest)      returns (stream ReadResponse);
+
+  // Advance watermark on an in-progress streaming write. Not needed after Write.
   rpc Publish   (PublishRequest)   returns (PublishResponse);
 
   // Submit a fetch plan; server schedules NIXL Pull (LLD §3.5 / §5.1).
@@ -110,6 +117,23 @@ message ReserveResponse {
   oneof remote_mr_place {
     uint64 remote_mr_offset = 6;
   }
+}
+
+message WriteRequest {
+  // In the first message only.
+  fixed64 server_handle = 1;
+  uint64  bytes         = 2;  // in all messages together, at most what was reserved
+
+  bytes   data          = 3;  // what follows the data of the message before
+}
+message WriteResponse {}
+
+message ReadRequest {
+  fixed64 server_handle = 1;
+}
+message ReadResponse {
+  uint64  bytes = 1;  // of the whole entry, in the first message only
+  bytes   data  = 2;  // at most 1 MiB
 }
 
 message PublishRequest {
