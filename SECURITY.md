@@ -31,3 +31,13 @@ This table describes the current code, including the gaps. It is updated with th
 - ⚠️ **The Helm chart has no mTLS.** Nodes installed with it serve plaintext on the host network. Session data on the host is not tied to an owner either: an install with the same namespace and release name on the same host opens it.
 - ⚠️ **The in-cluster etcd still serves clients over plain HTTP.** TLS material is mounted, but the client listener switches to HTTPS only once every caller speaks TLS (operator phase H-4).
 - Nothing that the node stores is encrypted at rest: neither agent state on disk nor cached KV in memory.
+
+## Fixed
+
+There is no release yet. If you run a node that you built from `main`, build it again from the commit given here or a newer one.
+
+| Fixed in | What a client could do before |
+|---|---|
+| `ad55180` (2026-12-30) | With access to the gRPC port, also over mTLS: name any address in a `Fetch`, so that the node wrote cached KV there or crashed. Agent sessions are served by the same process. |
+| `ad55180` (2026-12-30) | `Reserve` a slot and `Publish` it without writing: it then read what the client before, possibly of another tenant, had written there. |
+| `ad55180` (2026-12-30) | `Publish` more bytes than it had reserved, so that the entry took in the memory after its slot. |
