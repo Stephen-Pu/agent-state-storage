@@ -1,3 +1,4 @@
+{{- include "kvcache.checkTransport" . -}}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -60,7 +61,7 @@ spec:
       volumes:
         {{- if .Values.node.state.enabled }}
         - name: agent-state
-          hostPath: { path: {{ .Values.node.state.hostPath | quote }}, type: DirectoryOrCreate }
+          hostPath: { path: {{ printf "%s/%s/%s" .Values.node.state.hostPath .Release.Namespace .Release.Name | quote }}, type: DirectoryOrCreate }
         {{- end }}
         {{- if .Values.node.tier.nvme.enabled }}
         - name: nvme

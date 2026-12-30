@@ -9,15 +9,21 @@ import unittest
 import yaml
 
 CHART = pathlib.Path(__file__).parent / "kvcache"
+PLAINTEXT = "node.allowPlaintext=true"
 
 
-def node_pod(*settings):
-    """The pod spec of the node DaemonSet, rendered with `--set` settings."""
-    cmd = ["helm", "template", "t", str(CHART)]
+def helm(*settings, release="rel", namespace="ns"):
+    cmd = ["helm", "template", release, str(CHART), "--namespace", namespace]
     for s in settings:
         cmd += ["--set", s]
-    out = subprocess.run(cmd, check=True, capture_output=True, text=True).stdout
-    sets = [d for d in yaml.safe_load_all(out) if d and d["kind"] == "DaemonSet"]
+    return subprocess.run(cmd, capture_output=True, text=True)
+
+
+def node_pod(*settings, **where):
+    """The pod spec of the node DaemonSet, rendered with `--set` settings."""
+    r = helm(PLAINTEXT, *settings, **where)
+    assert r.returncode == 0, r.stderr
+    sets = [d for d in yaml.safe_load_all(r.stdout) if d and d["kind"] == "DaemonSet"]
     assert len(sets) == 1, sets
     return sets[0]["spec"]["template"]["spec"]
 
@@ -36,29 +42,62 @@ def volume_at(pod, path):
 
 
 class AgentState(unittest.TestCase):
-    def test_is_kept_on_the_host_by_default(self):
+    def host_dir(self, pod):
         # Without --state-dir the node keeps agent state in memory only.
-        pod = node_pod()
         self.assertIsNotNone(state_dir(pod), "node runs without --state-dir")
-        self.assertEqual(
-            volume_at(pod, state_dir(pod))["hostPath"],
-            {"path": "/var/lib/kvcache-state", "type": "DirectoryOrCreate"},
-        )
+        host = volume_at(pod, state_dir(pod))["hostPath"]
+        self.assertEqual(host["type"], "DirectoryOrCreate")
+        return host["path"]
+
+    def test_is_kept_on_the_host_by_default(self):
+        self.assertEqual(self.host_dir(node_pod()), "/var/lib/kvcache-state/ns/rel")
+
+    def test_other_installs_do_not_get_the_same_directory(self):
+        dirs = {
+            self.host_dir(node_pod(*custom, release=r, namespace=n))
+            for custom in [(), ("node.state.hostPath=/data/agent",)]
+            for r, n in [("a", "x"), ("b", "x"), ("a", "y")]
+        }
+        self.assertEqual(len(dirs), 6, dirs)
 
     def test_does_not_depend_on_the_nvme_tier(self):
-        pod = node_pod("node.tier.nvme.enabled=false")
-        self.assertIsNotNone(state_dir(pod), "node runs without --state-dir")
-        self.assertIn("hostPath", volume_at(pod, state_dir(pod)))
+        self.host_dir(node_pod("node.tier.nvme.enabled=false"))
 
     def test_host_directory_can_be_chosen(self):
         pod = node_pod("node.state.hostPath=/data/agent")
-        self.assertIsNotNone(state_dir(pod), "node runs without --state-dir")
-        self.assertEqual(volume_at(pod, state_dir(pod))["hostPath"]["path"], "/data/agent")
+        self.assertEqual(self.host_dir(pod), "/data/agent/ns/rel")
 
     def test_can_be_turned_off(self):
         pod = node_pod("node.state.enabled=false")
         self.assertIsNone(state_dir(pod))
         self.assertNotIn("agent-state", [v["name"] for v in pod["volumes"]])
+
+
+class Transport(unittest.TestCase):
+    def test_default_backend_is_in_the_standard_image(self):
+        # Dockerfile.kvstore-node does not build UCX; with "ucx" that node exits.
+        env = {e["name"]: e.get("value") for e in node_pod()["containers"][0]["env"]}
+        self.assertEqual(env["KVCACHE_NIXL_BACKEND"], "tcp")
+
+    def refused(self, *settings):
+        r = helm(*settings)
+        self.assertNotEqual(r.returncode, 0, "rendered")
+        return r.stderr
+
+    def test_plaintext_must_be_asked_for(self):
+        for settings in [(), ("node.allowPlaintext=false",), ("mtls.enabled=false",)]:
+            with self.subTest(settings):
+                self.assertIn("node.allowPlaintext=true", self.refused(*settings))
+
+    def test_mtls_is_refused_while_the_chart_cannot_provide_it(self):
+        for settings in [("mtls.enabled=true",), ("mtls.enabled=true", PLAINTEXT)]:
+            with self.subTest(settings):
+                self.assertIn("mtls.enabled", self.refused(*settings))
+
+    def test_values_from_an_older_chart_get_the_same_explanation(self):
+        # `helm upgrade --reuse-values` keeps old values, without the new keys.
+        err = self.refused("node.state=null", "node.allowPlaintext=null", "mtls=null")
+        self.assertIn("node.allowPlaintext=true", err)
 
 
 if __name__ == "__main__":

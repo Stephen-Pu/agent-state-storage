@@ -24,8 +24,8 @@ class GrpcServer {
         std::string bind_host = "0.0.0.0";
         uint16_t    port      = 7000;
 
-        // mTLS material on disk. Provide ALL THREE to enable mTLS;
-        // leaving any one empty keeps the listener insecure. The
+        // mTLS material on disk. Provide ALL THREE to enable mTLS, or
+        // none for a plaintext listener; anything else is an error. The
         // operator-emitted StatefulSet mounts these from a Secret at
         // /etc/kvcache/tls/{ca.crt,tls.crt,tls.key}.
         std::string tls_ca_pem_path;

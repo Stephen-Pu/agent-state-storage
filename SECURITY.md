@@ -12,7 +12,7 @@ This table describes the current code, including the gaps. It is updated with th
 
 | Area | Today | Where |
 |---|---|---|
-| Node gRPC transport | **mTLS when TLS material is configured.** The Helm chart and the operator turn it on by default (cert-manager issues the certificates). | `kvstore-node/src/grpc/grpc_server.*`, `deploy/helm/kvcache/values.yaml` (`mtls.enabled: true`) |
+| Node gRPC transport | **mTLS when TLS material is configured.** The node refuses to start with incomplete material. The operator turns mTLS on by default, with a CA it generates. The Helm chart cannot set it up yet: it installs only after `node.allowPlaintext=true`. | `kvstore-node/src/grpc/grpc_server.*`, `operator/internal/controller/tls.go`, `deploy/helm/kvcache/README.md` |
 | Session API tenant (`agentstate.v1`) | With mTLS the tenant is resolved **from the client certificate**; a request naming another tenant gets `PERMISSION_DENIED`. Without TLS the request's tenant field is trusted (local development only). Every stored key starts with the tenant. | `kvstore-node/src/session/agent_state_service.*`, `main.cpp` (`EnableCertTenant`) |
 | Tenant identity (KV `NodeData`) | The code can resolve the tenant **from the client certificate** and reject a request that names another tenant, but the node binary does **not** turn this on yet (see Known gaps). | `kvstore-node/src/security/mtls.*`, `grpc/node_data_service.cpp` (`EnableTenantCertBinding`) |
 | Cross-tenant isolation of cached state | Every state identity includes the tenant, so one tenant cannot look up or probe another tenant's prefixes. Quotas are per tenant. | `core/common/state_identity.h`, `core/common/locator.h` |
@@ -25,5 +25,6 @@ This table describes the current code, including the gaps. It is updated with th
 - ⚠️ **Tenant-to-certificate binding is off in the node binary.** With mTLS on, any client holding a certificate from the cluster CA can name any tenant in its requests. The check exists (`NodeDataServiceImpl::EnableTenantCertBinding`) but `kvstore-node` never enables it.
 - ⚠️ **Without TLS the session API trusts the request's tenant.** Anyone who can reach the port can read or erase any tenant's agent state by naming the tenant. The node prints a startup warning in this mode; it does not refuse to start.
 - ⚠️ **A node started without TLS material listens in plaintext on `0.0.0.0`.** That is meant for local development only. In this mode the tenant is whatever the client claims. Always configure mTLS outside a single machine.
+- ⚠️ **The Helm chart has no mTLS.** Nodes installed with it serve plaintext on the host network. Session data on the host is not tied to an owner either: an install with the same namespace and release name on the same host opens it.
 - ⚠️ **The in-cluster etcd still serves clients over plain HTTP.** TLS material is mounted, but the client listener switches to HTTPS only once every caller speaks TLS (operator phase H-4).
 - The DRAM and NVMe tiers are not encrypted at rest.
