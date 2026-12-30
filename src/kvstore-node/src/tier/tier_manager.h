@@ -98,6 +98,10 @@ class TierManager {
     // tier, promote per the Options. Returns the bytes the caller asked for.
     FetchResult Fetch(const DramKey& key, std::string* err);
 
+    // The same without a copy if it is in DRAM. Null if it is in no tier. The
+    // bytes stay as they are, whatever is evicted or written in the meantime.
+    std::shared_ptr<const std::vector<uint8_t>> Open(const DramKey& key, std::string* err);
+
     // ---- accessors for tests / ops ----
     PinnedTier& pinned() noexcept { return *pinned_; }
     DramTier&   dram  () noexcept { return *dram_;   }

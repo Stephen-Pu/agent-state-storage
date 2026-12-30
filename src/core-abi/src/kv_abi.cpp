@@ -125,6 +125,19 @@ KV_API int kv_publish(kv_ctx_t* ctx, kv_handle_t handle, kv_buffer_desc_t src,
     return ctx->node->Publish(handle, src, watermark);
 }
 
+KV_API int kv_write(kv_ctx_t* ctx, kv_handle_t handle, uint64_t offset, const void* data,
+                    size_t len) {
+    if (!ctx || !ctx->node || (!data && len > 0)) return KV_E_INVAL;
+    return ctx->node->Write(handle, offset, data, len);
+}
+
+KV_API int kv_read(kv_ctx_t* ctx, kv_handle_t handle, kv_sink_t sink, void* user) {
+    if (!ctx || !ctx->node || !sink) return KV_E_INVAL;
+    std::shared_ptr<const std::vector<uint8_t>> bytes;
+    if (int rc = ctx->node->Read(handle, &bytes); rc != KV_OK) return rc;
+    return sink(user, bytes->data(), bytes->size());
+}
+
 KV_API int kv_fetch(kv_ctx_t* ctx, kv_handle_t handle,
                    const kv_range_t* ranges, size_t n,
                    kv_buffer_desc_t dst, kv_completion_t* completion) {

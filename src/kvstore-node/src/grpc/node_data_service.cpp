@@ -12,6 +12,8 @@
 // so test failures look identical whether you go through the wire or not.
 #include "grpc/node_data_service.h"
 
+#include <algorithm>
+
 #include <grpcpp/grpcpp.h>
 #include <grpcpp/security/auth_context.h>
 
@@ -101,6 +103,12 @@ constexpr std::chrono::seconds kPeerTimeout{10};
 std::chrono::system_clock::time_point PeerDeadline() {
     return std::chrono::system_clock::now() + kPeerTimeout;
 }
+
+// More than the bytes of an entry take, also with a slow client.
+constexpr std::chrono::seconds kPeerBytesTimeout{120};
+
+// Clients take messages of up to 4 MiB if they do not ask for more.
+constexpr std::size_t kReadPiece = 1 << 20;
 
 // For passing a call on to another node, which must not pass it on again. Ends
 // with the call it is for, and at `deadline` in any case: a peer that stands
@@ -403,6 +411,57 @@ NodeDataServiceImpl::LeaseInUse::~LeaseInUse() {
     --it->second.calls;
     // Also after an error: the owner may have renewed it all the same.
     it->second.end = std::chrono::steady_clock::now() + it->second.ttl;
+}
+
+::grpc::Status NodeDataServiceImpl::BytesInUse::ForWrite(uint64_t h, uint64_t total) {
+    std::lock_guard<std::mutex> lk(s_->lease_mu_);
+    auto it = s_->leases_.find(h);
+    if (it == s_->leases_.end()) {
+        return {::grpc::StatusCode::INVALID_ARGUMENT,
+                "Write: the handle is not of a Reserve, or has expired"};
+    }
+    Lease& l = it->second;
+    if (l.bytes == Bytes::kInUse) {
+        return {::grpc::StatusCode::ABORTED, "Write: another call uses the slot"};
+    }
+    // With fewer bytes than before, the entry would end with old ones.
+    if (total == 0 || (l.total != 0 && l.total != total)) {
+        return {::grpc::StatusCode::INVALID_ARGUMENT,
+                "Write: `bytes` is missing, or not what the Write before had"};
+    }
+    l.total = total;
+    l.bytes = Bytes::kInUse;
+    h_      = h;
+    return ::grpc::Status::OK;
+}
+
+::grpc::Status NodeDataServiceImpl::AllThere(const Lease& l) {
+    if (l.bytes != Bytes::kInUse && l.bytes != Bytes::kPartial) return ::grpc::Status::OK;
+    return {::grpc::StatusCode::FAILED_PRECONDITION,
+            "not all bytes have arrived: Write them again"};
+}
+
+::grpc::Status NodeDataServiceImpl::BytesInUse::ForSeal(uint64_t h) {
+    std::lock_guard<std::mutex> lk(s_->lease_mu_);
+    auto it = s_->leases_.find(h);
+    if (it == s_->leases_.end()) return ::grpc::Status::OK;  // the engine knows
+    Lease& l = it->second;
+    if (auto s = AllThere(l); !s.ok()) return s;
+    after_  = l.bytes;
+    l.bytes = Bytes::kInUse;
+    h_      = h;
+    return ::grpc::Status::OK;
+}
+
+NodeDataServiceImpl::BytesInUse::~BytesInUse() {
+    if (h_ == 0) return;
+    std::lock_guard<std::mutex> lk(s_->lease_mu_);
+    if (auto it = s_->leases_.find(h_); it != s_->leases_.end()) it->second.bytes = after_;
+}
+
+bool NodeDataServiceImpl::MayUse(::grpc::ServerContext* context, uint64_t h) {
+    return !tenant_cert_binding_enabled_.load(std::memory_order_relaxed) ||
+           IsForwardedCall(context) || CheckHandleOwnership(h, ClientCertCN(context));
 }
 
 void NodeDataServiceImpl::ForgetExpiredWrites() {
@@ -780,6 +839,99 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
     return ::grpc::Status::OK;
 }
 
+::grpc::Status NodeDataServiceImpl::Write(
+    ::grpc::ServerContext*                                context,
+    ::grpc::ServerReader<kvcache::proto::WriteRequest>* in,
+    kvcache::proto::WriteResponse*                        response) {
+    kvcache::proto::WriteRequest m;
+    if (!in->Read(&m)) return {::grpc::StatusCode::INVALID_ARGUMENT, "Write: no message"};
+    const uint64_t   handle = m.server_handle();
+    const LeaseInUse in_use(this, handle);
+    if (const std::string owner = ForwardOwnerForHandle(context, handle);
+        !owner.empty() && owner != self_node_id_) {
+        auto peer = GetPeerStub(owner);
+        if (!peer) return {::grpc::StatusCode::UNAVAILABLE,
+                            "Write forward: peer '" + owner + "' down"};
+        const auto fctx =
+            PeerContext(context, std::chrono::system_clock::now() + kPeerBytesTimeout);
+        auto out = peer->stub->Write(fctx.get(), response);
+        // If the client breaks off, the owner sees that bytes are missing.
+        while (out->Write(m) && in->Read(&m)) {}
+        out->WritesDone();
+        return out->Finish();
+    }
+    if (!MayUse(context, handle)) {
+        return {::grpc::StatusCode::UNAUTHENTICATED, "Write: handle not owned by caller"};
+    }
+    kv_ctx_t* ctx = CtxForHandle(handle);
+    if (!ctx) return {::grpc::StatusCode::FAILED_PRECONDITION, "no ctx"};
+    const uint64_t total = m.bytes();
+    BytesInUse     bytes(this);
+    if (auto s = bytes.ForWrite(handle, total); !s.ok()) return s;
+    uint64_t at = 0;
+    do {
+        if (m.data().size() > total - at) {
+            return {::grpc::StatusCode::INVALID_ARGUMENT, "Write: more data than `bytes`"};
+        }
+        if (int rc = kv_write(ctx, handle, at, m.data().data(), m.data().size()); rc != KV_OK) {
+            return ToGrpcStatus(rc, "kv_write");
+        }
+        at += m.data().size();
+    } while (in->Read(&m));
+    // The end of the stream alone does not tell: it looks the same when the
+    // client has gone.
+    if (at < total) {
+        return {::grpc::StatusCode::INVALID_ARGUMENT,
+                "Write: only " + std::to_string(at) + " of " + std::to_string(total) +
+                    " bytes have arrived"};
+    }
+    if (int rc = kv_publish(ctx, handle, {}, total); rc != KV_OK) {
+        return ToGrpcStatus(rc, "kv_publish");
+    }
+    bytes.AllWritten();
+    return ::grpc::Status::OK;
+}
+
+::grpc::Status NodeDataServiceImpl::Read(
+    ::grpc::ServerContext*                                context,
+    const kvcache::proto::ReadRequest*                    request,
+    ::grpc::ServerWriter<kvcache::proto::ReadResponse>* out) {
+    const uint64_t handle = request->server_handle();
+    if (const std::string owner = ForwardOwnerForHandle(context, handle);
+        !owner.empty() && owner != self_node_id_) {
+        auto peer = GetPeerStub(owner);
+        if (!peer) return {::grpc::StatusCode::UNAVAILABLE,
+                            "Read forward: peer '" + owner + "' down"};
+        const auto fctx =
+            PeerContext(context, std::chrono::system_clock::now() + kPeerBytesTimeout);
+        auto                         in = peer->stub->Read(fctx.get(), *request);
+        kvcache::proto::ReadResponse m;
+        while (in->Read(&m)) {
+            if (out->Write(m)) continue;
+            fctx->TryCancel();  // the client has gone
+            break;
+        }
+        return in->Finish();
+    }
+    if (!MayUse(context, handle)) {
+        return {::grpc::StatusCode::UNAUTHENTICATED, "Read: handle not owned by caller"};
+    }
+    kv_ctx_t* ctx = CtxForHandle(handle);
+    if (!ctx) return {::grpc::StatusCode::FAILED_PRECONDITION, "no ctx"};
+    const auto send = [](void* user, const void* data, std::size_t n) -> int {
+        auto* to = static_cast<::grpc::ServerWriter<kvcache::proto::ReadResponse>*>(user);
+        kvcache::proto::ReadResponse m;
+        m.set_bytes(n);
+        for (std::size_t at = 0; at < n; at += m.data().size()) {
+            m.set_data(static_cast<const char*>(data) + at, std::min(kReadPiece, n - at));
+            if (!to->Write(m)) return KV_E_TRANSPORT;  // the client has gone
+            m.clear_bytes();
+        }
+        return KV_OK;
+    };
+    return ToGrpcStatus(kv_read(ctx, handle, send, out), "kv_read");
+}
+
 ::grpc::Status NodeDataServiceImpl::Publish(
     ::grpc::ServerContext* context,
     const kvcache::proto::PublishRequest* request,
@@ -806,6 +958,13 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
     }
     kv_ctx_t* ctx = CtxForHandle(request->server_handle());
     if (!ctx) return {::grpc::StatusCode::FAILED_PRECONDITION, "no ctx"};
+    {
+        std::lock_guard<std::mutex> lk(lease_mu_);
+        auto it = leases_.find(request->server_handle());
+        if (it != leases_.end()) {
+            if (auto s = AllThere(it->second); !s.ok()) return s;
+        }
+    }
     // Send an empty buffer descriptor since the caller has already
     // written into the previously-reserved slot.
     kv_buffer_desc_t empty{};
@@ -915,6 +1074,8 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
     }
     kv_ctx_t* ctx = CtxForHandle(request->server_handle());
     if (!ctx) return {::grpc::StatusCode::FAILED_PRECONDITION, "no ctx"};
+    BytesInUse bytes(this);
+    if (auto s = bytes.ForSeal(request->server_handle()); !s.ok()) return s;
     // Phase M-2: the proto now carries the token list. We forward it
     // straight to kv_seal as the ART path source — same shape every
     // Python adapter uses via its connector layer.

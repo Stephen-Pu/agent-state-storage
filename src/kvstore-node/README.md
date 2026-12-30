@@ -29,5 +29,6 @@ cmake --build build --target kvstore-node
 - NUMA pinning: avoid cross-socket DRAM ↔ NVMe traffic
 - Exposes:
     - UNIX socket / shmem to KVAgent
+    - gRPC to clients (all calls, and the bytes of cached KV with `Write`, `Read`)
     - gRPC to peer nodes (NIXL Pull control + cluster RPCs)
     - gRPC to Control Plane (`control-plane/`)

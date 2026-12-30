@@ -460,9 +460,42 @@ int HeadlessNode::Publish(kv_handle_t handle, kv_buffer_desc_t /*src*/,
     return KV_OK;
 }
 
+int HeadlessNode::Write(kv_handle_t handle, uint64_t offset, const void* data, std::size_t n) {
+    uint64_t ingest = 0;
+    {
+        std::lock_guard lk(mu_);
+        auto it = handles_.find(handle);
+        if (it == handles_.end() || it->second.kind != HandleKind::kIngest) return KV_E_INVAL;
+        const uint64_t room = it->second.reserved_bytes;
+        if (offset > room || n > room - offset) return KV_E_INVAL;
+        ingest = it->second.ingest_handle;
+    }
+    return buffers_->Write(ingest, offset, data, n) ? KV_OK : KV_E_INVAL;
+}
+
 // ---------------------------------------------------------------------------
-// Fetch / Wait
+// Read / Fetch / Wait
 // ---------------------------------------------------------------------------
+
+int HeadlessNode::Read(kv_handle_t handle, std::shared_ptr<const std::vector<uint8_t>>* out) {
+    auto         span = kvcache::trace::Tracer::Get().StartSpan("kv.read");
+    kv_locator_t locator;
+    {
+        std::lock_guard lk(mu_);
+        auto it = handles_.find(handle);
+        if (it == handles_.end() || it->second.kind != HandleKind::kRead) {
+            span.SetError("not a read handle");
+            return KV_E_INVAL;
+        }
+        locator = it->second.locator;
+    }
+    std::string err;
+    *out = tm_->Open(LocatorContentKey(locator), &err);
+    if (*out) return KV_OK;
+    policy_reg_.of(kvcache::common::SK_KV)
+        .onMiss(kvcache::common::StateIdentityFromLocator(locator));
+    return KV_E_NOT_FOUND;
+}
 
 int HeadlessNode::Fetch(kv_handle_t handle, uint64_t tenant_hash,
                         const kv_range_t* ranges, std::size_t n_ranges,
@@ -631,6 +664,7 @@ int HeadlessNode::SealCommit(
     const auto slot = buffers_->Hold(st.ingest_handle);
     if (!slot) {
         wm_->Drop(st.ingest_handle);
+        buffers_->Release(st.ingest_handle);  // if it is being written
         return KV_E_INVAL;
     }
 

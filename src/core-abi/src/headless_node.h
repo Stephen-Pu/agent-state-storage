@@ -111,6 +111,12 @@ class HeadlessNode {
 
     int Publish(kv_handle_t handle, kv_buffer_desc_t src, uint64_t watermark);
 
+    // Copy bytes into the slot of a write handle.
+    int Write(kv_handle_t handle, uint64_t offset, const void* data, std::size_t n);
+
+    // The bytes of the entry that a read handle stands for.
+    int Read(kv_handle_t handle, std::shared_ptr<const std::vector<uint8_t>>* out);
+
     // `tenant_hash` plumbs the caller's tenant identity through to the
     // PriorityScheduler so per-tenant round-robin actually kicks in. Pass
     // 0 (kSystemTenantHash) for system traffic that should share a single

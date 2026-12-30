@@ -62,13 +62,20 @@ class MutableBufferPool {
 
     // Look up the slot for an outstanding handle. Returns nullopt if the
     // handle is unknown (released, aborted, or never issued).
-    std::optional<IngestSlot> GetSlot(IngestHandle h) const;
+    std::optional<IngestSlot> GetSlot(IngestHandle h);
 
     // Start the ttl again. False if the handle is gone or has expired.
     bool Renew(IngestHandle h);
 
+    // Copy bytes into the slot and start the ttl again. Nobody else gets the
+    // slot before that has ended, also if the handle is released meanwhile.
+    // False if the handle is gone, has expired or is held, or if the bytes do
+    // not fit in.
+    bool Write(IngestHandle h, uint64_t offset, const void* data, std::size_t n);
+
     // Like GetSlot, and from now on the handle does not expire: the slot is
-    // the caller's until Release. nullopt if it is gone or has expired.
+    // the caller's until Release. nullopt if it is gone, has expired or is being
+    // written.
     std::optional<IngestSlot> Hold(IngestHandle h);
 
     // The handles swept since the last call, for whoever keeps state by handle.
@@ -89,14 +96,19 @@ class MutableBufferPool {
         tier::SlotDesc slot;
         std::chrono::seconds                  ttl;
         std::chrono::steady_clock::time_point deadline;  // max(): held
+        int  writers  = 0;      // calls of Write under way
+        bool released = false;  // goes when the last of them ends
     };
+    using Entries = std::unordered_map<IngestHandle, Entry>;
+    // The entry of a handle that has not been released. Needs mu_.
+    Entries::iterator       Find(IngestHandle h);
 
     void SweeperLoop();
 
     tier::TierManager*   tm_;
     Options              opts_;
     mutable std::mutex   mu_;
-    std::unordered_map<IngestHandle, Entry> active_;
+    Entries              active_;
     std::vector<IngestHandle>               expired_;
     std::atomic<IngestHandle> next_handle_{1};
 
