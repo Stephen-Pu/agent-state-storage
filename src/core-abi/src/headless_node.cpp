@@ -4,6 +4,7 @@
 #include <sys/stat.h>
 
 #include <cstring>
+#include <random>
 
 #include "kvcache/kv_errors.h"
 #include "metrics.h"  // kvcache::metrics::Registry + Counter/Gauge
@@ -162,6 +163,12 @@ void HeadlessNode::RefreshArtGauges() {
         static_cast<double>(art->epoch_manager().PendingRetires()), {});
     Rm().art_global_epoch->Set(
         static_cast<double>(art->epoch_manager().GlobalEpoch()), {});
+}
+
+kv_handle_t HeadlessNode::FirstHandle() {
+    std::random_device rd;
+    const uint64_t r = (static_cast<uint64_t>(rd()) << 32) | rd();
+    return (r >> 2) + 1;  // never 0, and never runs into the end
 }
 
 HeadlessNode::~HeadlessNode() {
