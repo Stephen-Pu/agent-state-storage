@@ -592,24 +592,16 @@ TEST_F(NodeDataFixture, FetchHonoursPreRegisteredDstMrKey) {
     EXPECT_EQ(kv_unregister_local_mr(ctx_, dst_key), KV_OK);
 }
 
-// Phase G-1 — A1in's capacity is 25% of DRAM (16 MiB of 64 MiB by
-// default), so the 5th 4 MiB seal pushes the oldest one out into the
-// ghost queue. That eviction fires the OnDramEvict callback wired in
-// HeadlessNode::Init, which must prune the canary's ART leaf so a
-// subsequent Lookup misses.
-//
-// A larger seal-count would let us exercise Am-tail eviction too,
-// but the MVP ART (`art_index.cpp`) has a documented "leaves are
-// terminal" limitation that surfaces as kPathConflict once root-slot
-// (first-byte-of-hash) collisions occur — distinct from anything
-// G-1 introduced. We keep the count low to avoid that pre-existing
-// edge.
+// Phase G-1 — the DRAM tier has room for 16 seals of 4 MiB by default, so
+// the 17th pushes the oldest one out into the ghost queue. That eviction
+// fires the OnDramEvict callback wired in HeadlessNode::Init, which must
+// prune the canary's ART leaf so a subsequent Lookup misses.
 TEST_F(NodeDataFixture, DramEvictionPrunesArtLeaf) {
-    // Slot pool is 32 MiB with 4 MiB slots = 8 slots; DRAM is 64 MiB
-    // with A1in budget = 16 MiB. The canary + 4 follow-up seals at
-    // 4 MiB each overrun A1in and evict the canary.
+    // Slot pool is 32 MiB with 4 MiB slots = 8 slots; DRAM is 64 MiB.
+    // The canary + 16 follow-up seals at 4 MiB each overrun it and evict
+    // the canary.
     constexpr std::size_t kBytesPerSeal = 4ull << 20;   // 4 MiB
-    constexpr int         kSeals        = 4;
+    constexpr int         kSeals        = 16;
 
     // Local locator builder with a stronger prefix-hash spread than the
     // test-fixture default — the fixture's xor-by-byte-position mixing

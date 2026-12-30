@@ -117,6 +117,20 @@ TEST(BuildCtxOptions, UnsetTuningFieldsFallThroughToEnv) {
     EXPECT_EQ(o.tier.pinned.slot_bytes, 4ull << 20);  // default (untouched)
 }
 
+TEST(BuildCtxOptions, ALargerCacheRemembersMoreEvictedKeys) {
+    ClearNixlEnv();
+    const auto remembered = [](uint64_t capacity) {
+        kv_ctx_tuning_t t{};
+        t.dram_capacity_bytes = capacity;
+        return BuildCtxOptions(&t).tier.dram.a1out_max_entries;
+    };
+    EXPECT_EQ(BuildCtxOptions(nullptr).tier.dram.a1out_max_entries, 1024u);
+    EXPECT_EQ(remembered(1ull << 20), 1024u);
+    EXPECT_EQ(remembered(64ull << 20), 1024u);
+    EXPECT_EQ(remembered(1ull << 30), 16384u);
+    EXPECT_EQ(remembered(1ull << 60), 1u << 20);
+}
+
 TEST(BuildCtxOptions, ZeroSizeFieldsKeepDefaults) {
     ClearNixlEnv();
     kv_ctx_tuning_t t{};  // pinned_pool_bytes = 0 → keep default

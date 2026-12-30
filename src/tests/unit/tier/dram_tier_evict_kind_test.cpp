@@ -84,7 +84,7 @@ TEST(DramTierKind, KvEntryStillEvictsNormallyWithRegistryWired) {
     reg.registerPolicy(SK_MEMORY, std::make_unique<ValuePolicyPersistentStub>());
 
     DramTier::Options o;
-    o.capacity_bytes    = 256;   // a1in capacity = 64
+    o.capacity_bytes    = 64;    // room for one entry
     o.a1out_max_entries = 16;
     o.policy_registry   = &reg;
     DramTier t(o);
@@ -95,8 +95,8 @@ TEST(DramTierKind, KvEntryStillEvictsNormallyWithRegistryWired) {
     k2.bytes[0] = 2;
     std::vector<uint8_t> v(64, 0xCC);
 
-    // Default state_kind on Insert() is SK_KV. First insert fits within the
-    // 64-byte A1in budget; the second forces the first out into the ghost
+    // Default state_kind on Insert() is SK_KV. First insert fits; the second
+    // forces the first out into the ghost
     // queue — same victim as the no-registry case (registry-gated
     // shouldEvict for SK_KV is always kEvictable).
     t.Insert(k1, v.data(), v.size());
@@ -120,14 +120,14 @@ TEST(DramTierKind, EvictionSkipsNotEvictableAndDropsEvictable) {
     reg.registerPolicy(SK_MEMORY, std::make_unique<ValuePolicyPersistentStub>());
 
     DramTier::Options o;
-    o.capacity_bytes    = 256;   // a1in capacity = 64 (25%)
+    o.capacity_bytes    = 64;    // room for two entries
     o.a1out_max_entries = 16;
     o.policy_registry   = &reg;
     DramTier t(o);
 
     std::vector<uint8_t> v(32, 0xCC);
 
-    // A1in is push_front, so front = newest, back = oldest. A1in budget is
+    // A1in is push_front, so front = newest, back = oldest. There is room for
     // 64 bytes = 2 entries of 32 bytes. We insert 3 entries in oldest→newest
     // order so the tail-to-front layout is [evictable_a (tail), not_evictable,
     // evictable_b (front)]; the 3rd insert triggers EvictToFit.
@@ -140,7 +140,7 @@ TEST(DramTierKind, EvictionSkipsNotEvictableAndDropsEvictable) {
 
     t.Insert(evictable_a, v.data(), v.size(), SK_KV);          // tail (oldest)
     t.Insert(not_evictable, v.data(), v.size(), SK_MEMORY);    // middle
-    // At this point A1in holds 64 bytes (at budget). Inserting evictable_b
+    // At this point A1in holds 64 bytes (all the room). Inserting evictable_b
     // (32 more bytes) forces EvictToFit(32) to free at least 32 bytes from
     // A1in: the tail is evictable_a (SK_KV, evictable) — the walk finds it
     // immediately (byte-identical to old pop_back()) and evicts it first.
@@ -153,7 +153,7 @@ TEST(DramTierKind, EvictionSkipsNotEvictableAndDropsEvictable) {
     EXPECT_EQ(*t.KindOf(not_evictable), static_cast<uint16_t>(SK_MEMORY));
     ASSERT_TRUE(t.KindOf(evictable_b).has_value());
 
-    // Now push another evictable entry in: A1in is again at/over budget
+    // Now push another evictable entry in: the tier is full again
     // (not_evictable + evictable_b = 64 bytes). The walk must skip
     // not_evictable (at the tail) and evict evictable_b's predecessor... to
     // directly exercise "skip a not-evictable tail and take the next
@@ -180,7 +180,7 @@ TEST(DramTierKind, AllNotEvictableStopsCleanlyNoHang) {
     reg.registerPolicy(SK_MEMORY, std::make_unique<ValuePolicyPersistentStub>());
 
     DramTier::Options o;
-    o.capacity_bytes    = 128;   // a1in capacity = 32 (25%)
+    o.capacity_bytes    = 32;    // room for one entry
     o.a1out_max_entries = 16;
     o.policy_registry   = &reg;
     DramTier t(o);
@@ -192,12 +192,12 @@ TEST(DramTierKind, AllNotEvictableStopsCleanlyNoHang) {
     DramKey k2{};
     k2.bytes[0] = 2;
 
-    // Fill A1in to exactly its 32-byte budget with one NOT_EVICTABLE entry.
+    // Fill the 32 bytes with one NOT_EVICTABLE entry.
     t.Insert(k1, v.data(), v.size(), SK_MEMORY);
     ASSERT_TRUE(t.KindOf(k1).has_value());
 
     // Insert a second NOT_EVICTABLE entry that would need eviction to fit
-    // (A1in budget is 32 bytes; this would push usage to 64). EvictToFit
+    // (this pushes usage to 64). EvictToFit
     // must return (not hang) even though nothing is evictable, leaving
     // capacity intentionally unsatisfied.
     t.Insert(k2, v.data(), v.size(), SK_MEMORY);

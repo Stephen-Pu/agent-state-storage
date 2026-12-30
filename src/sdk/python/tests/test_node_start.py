@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import socket
 import subprocess
@@ -145,31 +146,86 @@ def test_says_that_the_nvme_tier_is_not_used(etcd, env):
     assert code is None and served and next(iter(env)) in log, log
 
 
-def _reserve(address: str, size: int) -> grpc.StatusCode:
-    """Ask for room for one cached entry. The SDK has no client for this service."""
-    def varint(n: int) -> bytes:
-        return bytes([n & 127 | 128]) + varint(n >> 7) if n > 127 else bytes([n])
-    locator = b"\x0a\x10" + b"t" * 16 + b"\x1a\x10" + b"p" * 16 + b"\x28\x01"
-    request = b"\x0a" + varint(len(locator)) + locator + b"\x10" + varint(size)
-    with grpc.insecure_channel(address) as channel:
-        try:
-            channel.unary_unary("/kvcache.proto.NodeData/Reserve")(request, timeout=10)
-        except grpc.RpcError as e:
-            return e.code()
-    return grpc.StatusCode.OK
+class _Cache:
+    """The cached-KV calls these tests need. The SDK has no client for this service."""
+
+    def __init__(self, address: str):
+        self._channel = grpc.insecure_channel(address)
+
+    def _call(self, method: str, *fields: bytes) -> bytes:
+        return self._channel.unary_unary(f"/kvcache.proto.NodeData/{method}")(
+            b"".join(fields), timeout=10)
+
+    def reserve(self, entry: int, size: int) -> bytes:
+        """The handle of the new entry, as a field for the other calls."""
+        tenant = hashlib.sha1(b"t").digest()[:16]
+        locator = (_data(1, tenant) + _fixed64(2, 7) + _data(3, b"%016d" % entry)
+                   + _data(4, _number(6, 32)) + _number(5, 1))
+        return self._call("Reserve", _data(1, locator), _number(2, size))[:9]
+
+    def write(self, entry: int, size: int) -> None:
+        handle = self.reserve(entry, size)
+        self._call("Publish", handle, _number(2, size))
+        self._call("Seal", handle, _data(2, self._tokens(entry)))
+
+    def has(self, entry: int) -> bool:
+        answer = self._call("Lookup", _data(1, b"t"), _fixed64(2, 7), _data(3, self._tokens(entry)))
+        return answer.startswith(_number(1, 1))
+
+    @staticmethod
+    def _tokens(entry: int) -> bytes:
+        return b"".join(_varint(1000 * entry + k + 1) for k in range(32))
+
+
+def _varint(n: int) -> bytes:
+    return bytes([n & 127 | 128]) + _varint(n >> 7) if n > 127 else bytes([n])
+
+
+def _number(field: int, n: int) -> bytes:
+    return _varint(field << 3) + _varint(n)
+
+
+def _fixed64(field: int, n: int) -> bytes:
+    return _varint(field << 3 | 1) + n.to_bytes(8, "little")
+
+
+def _data(field: int, value: bytes) -> bytes:
+    return _varint(field << 3 | 2) + _varint(len(value)) + value
 
 
 def test_the_largest_cached_entry_can_be_chosen(fresh_node, monkeypatch):
     node, MiB = fresh_node, 1 << 20
-    assert _reserve(node.address, 4 * MiB) is grpc.StatusCode.OK
+
+    def refusal(size: int) -> grpc.StatusCode:
+        with pytest.raises(grpc.RpcError) as e:
+            _Cache(node.address).reserve(1, size)
+        return e.value.code()
+
+    _Cache(node.address).reserve(1, 4 * MiB)
     # Not RESOURCE_EXHAUSTED: trying again later cannot help.
-    assert _reserve(node.address, 4 * MiB + 1) is grpc.StatusCode.INVALID_ARGUMENT
+    assert refusal(4 * MiB + 1) is grpc.StatusCode.INVALID_ARGUMENT
     node.stop()
     monkeypatch.setenv("KVCACHE_TIER_PINNED_BYTES", "128Mi")
     monkeypatch.setenv("KVCACHE_TIER_DRAM_BYTES", "256Mi")
     monkeypatch.setenv("KVCACHE_MAX_ENTRY_BYTES", "64Mi")
     node.start()
-    assert _reserve(node.address, 64 * MiB) is grpc.StatusCode.OK
-    assert _reserve(node.address, 64 * MiB + 1) is grpc.StatusCode.INVALID_ARGUMENT
-    assert _reserve(node.address, 64 * MiB) is grpc.StatusCode.OK
-    assert _reserve(node.address, 1) is grpc.StatusCode.RESOURCE_EXHAUSTED  # both are lent
+    _Cache(node.address).reserve(1, 64 * MiB)
+    assert refusal(64 * MiB + 1) is grpc.StatusCode.INVALID_ARGUMENT
+    _Cache(node.address).reserve(1, 64 * MiB)
+    assert refusal(1) is grpc.StatusCode.RESOURCE_EXHAUSTED  # both are lent
+
+
+def test_the_memory_for_cached_entries_can_be_chosen(fresh_node, monkeypatch):
+    node, size = fresh_node, 4 << 20
+
+    def kept() -> int:
+        cache = _Cache(node.address)
+        for entry in range(40):
+            cache.write(entry, size)
+        return sum(cache.has(entry) for entry in range(40))
+
+    assert kept() == 16  # 64 MiB
+    node.stop()
+    monkeypatch.setenv("KVCACHE_TIER_DRAM_BYTES", "128Mi")
+    node.start()
+    assert kept() == 32

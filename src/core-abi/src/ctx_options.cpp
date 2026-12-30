@@ -1,6 +1,7 @@
 // Phase ABI-1 — BuildCtxOptions implementation.
 #include "ctx_options.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 
@@ -54,7 +55,13 @@ void ApplyTuning(HeadlessNode::Options* opts, const kv_ctx_tuning_t* t) {
     }
     if (t->pinned_pool_bytes != 0)   opts->tier.pinned.pool_bytes   = t->pinned_pool_bytes;
     if (t->pinned_slot_bytes != 0)   opts->tier.pinned.slot_bytes   = t->pinned_slot_bytes;
-    if (t->dram_capacity_bytes != 0) opts->tier.dram.capacity_bytes = t->dram_capacity_bytes;
+    if (t->dram_capacity_bytes != 0) {
+        opts->tier.dram.capacity_bytes = t->dram_capacity_bytes;
+        // Evicted keys to remember: a larger cache takes longer to turn over.
+        // About 100 bytes each.
+        opts->tier.dram.a1out_max_entries = static_cast<uint32_t>(
+            std::clamp<uint64_t>(t->dram_capacity_bytes >> 16, 1024, 1u << 20));
+    }
 }
 
 }  // namespace
