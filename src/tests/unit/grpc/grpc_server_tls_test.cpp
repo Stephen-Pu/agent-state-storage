@@ -19,6 +19,7 @@
 #include <grpcpp/security/credentials.h>
 #include <openssl/sha.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -29,10 +30,14 @@
 #include <string>
 #include <thread>
 
+#include "cluster/etcd_client.h"
+#include "cluster/node_directory.h"
+#include "cluster/node_registrar.h"
 #include "grpc/grpc_server.h"
 #include "grpc/node_data_service.h"
 #include "kvcache/kv_abi.h"
 #include "node.grpc.pb.h"
+#include "routing/hrw.h"
 
 using kvcache::node::grpc_server::GrpcServer;
 using kvcache::node::grpc_server::NodeDataServiceImpl;
@@ -563,9 +568,11 @@ class RecordingService final : public NodeData::Service {
     ::grpc::Status Lookup(::grpc::ServerContext* ctx, const kvcache::proto::LookupRequest*,
                           kvcache::proto::LookupResponse*) override {
         caller_cert = PeerCert(*ctx->auth_context());
+        ++calls;
         return ::grpc::Status::OK;
     }
-    std::string caller_cert;
+    std::string      caller_cert;
+    std::atomic<int> calls{0};
 };
 
 // TLS files as Kubernetes mounts them from a Secret: links into a directory
@@ -723,4 +730,55 @@ TEST_F(TlsRenewal, RecoversFromUnusableRenewal) {
 
     Publish("v2");
     EXPECT_TRUE(Within10s([&] { return Call(*Connect(StaticClient("v1"))) == Cert("v2"); }));
+}
+
+// Nodes find each other by address, but the certificate names only the cluster.
+// The dialler checks that name; it does not go without a check.
+TEST_F(TlsRenewal, PeerIsDialledByAddressAndCheckedByName) {
+    StartServer();
+    ASSERT_TRUE(server_->Ok()) << server_->error();
+    std::string err;
+    kvcache::node::cluster::InMemoryEtcdClient etcd;
+    kvcache::node::routing::HrwRing            ring;
+    kvcache::node::cluster::NodeDirectory      nodes(&etcd, &ring);
+    ASSERT_TRUE(nodes.Start(&err)) << err;
+    kvcache::node::cluster::NodeRegistrar::Options reg{};
+    reg.node_id        = "other";
+    reg.advertise_host = "127.0.0.1";
+    reg.grpc_port      = server_->BoundPort();
+    kvcache::node::cluster::NodeRegistrar other(&etcd, reg);
+    ASSERT_TRUE(other.Start(&err)) << err;
+    ASSERT_TRUE(Within10s([&] { return nodes.NodeCount() == 1; }));
+
+    kv_ctx_config_t cfg{};
+    cfg.abi_version = KVCACHE_ABI_VERSION;
+    cfg.tenant_id   = "t";
+    cfg.model_id    = "m";
+    kv_ctx_t* ctx   = nullptr;
+    ASSERT_EQ(kv_ctx_open(&cfg, &ctx), KV_OK);
+    for (const std::string name : {"", "someone-else", "node"}) {
+        SCOPED_TRACE("name '" + name + "'");
+        NodeDataServiceImpl self(ctx);
+        auto creds = PeerCredentials(Mount("ca.crt"), Mount("tls.crt"), Mount("tls.key"), 30, &err);
+        ASSERT_NE(creds, nullptr) << err;
+        self.EnableMtlsClient(creds, name);
+        self.EnableForwarding("self", &ring, &nodes);  // every key belongs to "other"
+        GrpcServer::Options o;
+        o.bind_host = "127.0.0.1";
+        o.port      = 0;
+        GrpcServer listener(o, &self);
+        ASSERT_TRUE(listener.Ok()) << listener.error();
+        auto stub = NodeData::NewStub(::grpc::CreateChannel(
+            "127.0.0.1:" + std::to_string(listener.BoundPort()), ::grpc::InsecureChannelCredentials()));
+        ::grpc::ClientContext call;
+        call.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(5));
+        kvcache::proto::LookupRequest req;
+        req.set_tenant_id("t");
+        req.add_tokens(1);
+        kvcache::proto::LookupResponse resp;
+        const auto s = stub->Lookup(&call, req, &resp);
+        EXPECT_EQ(s.ok(), name == "node") << s.error_message();
+        EXPECT_EQ(service_.calls.load(), name == "node" ? 1 : 0);
+    }
+    kv_ctx_close(ctx);
 }

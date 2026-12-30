@@ -140,6 +140,42 @@ func TestStatefulSetCarriesSpec(t *testing.T) {
 	}
 }
 
+// Nodes dial each other by pod IP, which the certificate does not name. They
+// must be told a name that it does.
+func TestNodesKnowTheNameInTheirCertificate(t *testing.T) {
+	cluster := sampleCluster()
+	r, cli := newReconciler(t, cluster)
+	reconcileOnce(t, r, cluster)
+
+	var sts appsv1.StatefulSet
+	if err := cli.Get(context.Background(),
+		client.ObjectKey{Name: childName(cluster.Name, "nodes"), Namespace: cluster.Namespace}, &sts); err != nil {
+		t.Fatal(err)
+	}
+	name := ""
+	for _, e := range sts.Spec.Template.Spec.Containers[0].Env {
+		if e.Name == "KVCACHE_TLS_PEER_NAME" {
+			name = e.Value
+		}
+	}
+	if name == "" {
+		t.Fatal("no KVCACHE_TLS_PEER_NAME")
+	}
+	var secret corev1.Secret
+	if err := cli.Get(context.Background(),
+		client.ObjectKey{Name: MtlsSecretName(cluster.Name), Namespace: cluster.Namespace}, &secret); err != nil {
+		t.Fatal(err)
+	}
+	block, _ := pem.Decode(secret.Data["tls.crt"])
+	leaf, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := leaf.VerifyHostname(name); err != nil {
+		t.Error(err)
+	}
+}
+
 // Phase Q-2 — verify kvstore-node StatefulSet args wire through the
 // node identity + etcd endpoints flags via the K8s $(ENV) substitution
 // pattern. main.cpp only flips on Lookup/Reserve fan-out when all
