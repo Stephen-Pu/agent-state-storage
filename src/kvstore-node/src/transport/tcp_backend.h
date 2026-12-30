@@ -31,6 +31,8 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -103,10 +105,6 @@ class TcpBackend final : public INixlBackend {
     // (caller closes). Sets `err` on failure.
     int  ConnectPeer(const RemoteMr& peer, std::string* err) const;
 
-    // Wire protocol helpers (host-endian, internal).
-    static bool WriteAll(int fd, const void* buf, std::size_t n) noexcept;
-    static bool ReadAll(int fd, void* buf, std::size_t n) noexcept;
-
     std::string                          bind_host_;
     std::atomic<uint16_t>                port_{0};
     int                                  listener_fd_ = -1;
@@ -116,6 +114,13 @@ class TcpBackend final : public INixlBackend {
     std::unordered_map<MrKey, RemoteMr>  remote_mrs_;
     std::atomic<MrKey>                   next_key_{1};
     std::atomic<CompletionId>            next_completion_{1};
+
+    std::chrono::milliseconds            io_timeout_;
+    // The local region that the current peer reads or writes. Unregistering it
+    // ends that transfer first (abort_), as the memory may be freed afterwards.
+    MrKey                                serving_ = kInvalidMrKey;
+    std::condition_variable              served_;
+    std::atomic<bool>                    abort_{false};
 
     std::atomic<bool>                    stop_{false};
     std::thread                          accept_thread_;

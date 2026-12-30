@@ -12,9 +12,17 @@
 #include "transport/tcp_backend.h"
 #include "transport/nixl_wrapper.h"
 
+#include <arpa/inet.h>
 #include <gtest/gtest.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstring>
+#include <memory>
 #include <numeric>
 #include <thread>
 #include <vector>
@@ -29,7 +37,160 @@ BackendOptions OnLocalhost(uint32_t port = 0) {
     o.bind_port = port;
     return o;
 }
+
+// A client that speaks the wire format itself, so it can break the rules.
+class RawClient {
+   public:
+    explicit RawClient(const TcpBackend& b) : fd_(::socket(AF_INET, SOCK_STREAM, 0)) {
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port   = htons(b.ListenerPort());
+        ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        EXPECT_EQ(::connect(fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), 0);
+        const timeval wait{5, 0};
+        ::setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &wait, sizeof(wait));
+    }
+    ~RawClient() { Close(); }
+    void Close() {
+        if (fd_ >= 0) ::close(fd_);
+        fd_ = -1;
+    }
+    void Reset() {
+        const linger reset{1, 0};
+        ::setsockopt(fd_, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset));
+        Close();
+    }
+    void Send(const std::vector<uint8_t>& b) const { ::send(fd_, b.data(), b.size(), 0); }
+    // op 1 = GET, 2 = PUT
+    void Request(uint8_t op, uint32_t key, uint64_t offset, uint64_t length) const {
+        std::vector<uint8_t> r(21);
+        r[0] = op;
+        std::memcpy(&r[1], &key, 4);
+        std::memcpy(&r[5], &offset, 8);
+        std::memcpy(&r[13], &length, 8);
+        Send(r);
+    }
+    int Status() const {
+        uint8_t s = 0;
+        return ::recv(fd_, &s, 1, 0) == 1 ? s : -1;
+    }
+
+   private:
+    int fd_;
+};
+
+// A transfer between two backends that behave.
+bool Works(TcpBackend& server) {
+    TcpBackend           client(OnLocalhost());
+    std::vector<uint8_t> src(64, 7), dst(64);
+    std::string          err;
+    const MrKey          key = server.RegisterRegion(src.data(), src.size(), &err);
+    RemoteMrDescriptor   desc;
+    server.ExportMr(key, &desc, &err);
+    const MrKey       to   = client.RegisterRegion(dst.data(), dst.size(), &err);
+    const MrKey       from = client.ImportRemoteMr(desc, &err);
+    const PullRequest r{to, 0, from, 0, dst.size()};
+    const bool        ok = client.Pull(r, &err) != kInvalidCompletionId && dst == src;
+    server.UnregisterRegion(key);
+    return ok;
+}
 }  // namespace
+
+// The end of the range is computed from two numbers of the client.
+TEST(TcpBackendTest, NothingOutsideTheRegionCanBeReachedThroughOverflow) {
+    TcpBackend           b(OnLocalhost());
+    std::vector<uint8_t> memory(4096, 0x55);
+    std::string          err;
+    const MrKey key = b.RegisterRegion(memory.data() + 1024, 1024, &err);
+    const auto  before = static_cast<uint64_t>(-512);
+    RawClient   get(b), put(b);
+    get.Request(1, key, before, 1024);
+    EXPECT_EQ(get.Status(), 3);
+    put.Request(2, key, before, 1024);
+    put.Send(std::vector<uint8_t>(1024, 0xEE));
+    EXPECT_NE(put.Status(), 0);  // 3, or lost as the server closes at once
+    EXPECT_EQ(memory, std::vector<uint8_t>(4096, 0x55));
+
+    std::vector<uint8_t> other(1024, 1);
+    const MrKey          local = b.RegisterRegion(other.data(), other.size(), &err);
+    EXPECT_EQ(b.Pull({local, 0, key, before, 1024}, &err), kInvalidCompletionId);
+    EXPECT_EQ(b.Pull({key, before, local, 0, 1024}, &err), kInvalidCompletionId);
+    EXPECT_EQ(b.Push({local, 0, key, before, 1024}, &err), kInvalidCompletionId);
+    EXPECT_EQ(b.Push({key, before, local, 0, 1024}, &err), kInvalidCompletionId);
+    EXPECT_EQ(memory, std::vector<uint8_t>(4096, 0x55));
+}
+
+TEST(TcpBackendTest, PeerThatHangsUpDoesNotEndTheProcess) {
+    TcpBackend           b(OnLocalhost());
+    std::vector<uint8_t> src(8 << 20);
+    std::string          err;
+    const MrKey          key = b.RegisterRegion(src.data(), src.size(), &err);
+    for (int i = 0; i < 100; ++i) {
+        RawClient c(b);
+        c.Request(1, key, 0, src.size());
+        std::this_thread::sleep_for(std::chrono::microseconds(i % 5 * 100));
+        c.Reset();
+    }
+    EXPECT_TRUE(Works(b));
+}
+
+TEST(TcpBackendTest, SilentPeerDoesNotBlockTheOthersForLong) {
+    auto o       = OnLocalhost();
+    o.io_timeout = std::chrono::milliseconds(300);
+    TcpBackend b(o);
+    RawClient  silent(b);
+    std::atomic<bool> done{false};
+    std::thread give_up([&] {  // or the test would never end if this fails
+        for (int i = 0; i < 80 && !done; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        silent.Close();
+    });
+    const auto start = std::chrono::steady_clock::now();
+    EXPECT_TRUE(Works(b));
+    EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(2));
+    done = true;
+    give_up.join();
+}
+
+TEST(TcpBackendTest, EndsWhileAPeerIsConnected) {
+    auto      b = std::make_unique<TcpBackend>(OnLocalhost());
+    RawClient silent(*b);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    std::atomic<bool> done{false};
+    std::thread give_up([&] {  // or the test would never end if this fails
+        for (int i = 0; i < 80 && !done; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        silent.Close();
+    });
+    const auto start = std::chrono::steady_clock::now();
+    b.reset();
+    EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(2));
+    done = true;
+    give_up.join();
+}
+
+// Whoever unregisters a region may free the memory or give it to others.
+TEST(TcpBackendTest, NothingArrivesAfterTheRegionIsUnregistered) {
+    TcpBackend           b(OnLocalhost());
+    std::vector<uint8_t> memory(1 << 16, 0x55);
+    std::string          err;
+    const MrKey          key = b.RegisterRegion(memory.data(), memory.size(), &err);
+    RawClient            slow(b);
+    slow.Request(2, key, 0, memory.size());
+    slow.Send(std::vector<uint8_t>(1000, 0xEE));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+    const auto start = std::chrono::steady_clock::now();
+    b.UnregisterRegion(key);
+    EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(2));
+    std::fill(memory.begin(), memory.end(), 0x55);
+    slow.Send(std::vector<uint8_t>(1000, 0xEE));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    EXPECT_EQ(memory, std::vector<uint8_t>(1 << 16, 0x55));
+    EXPECT_TRUE(Works(b));
+}
 
 TEST(TcpBackendTest, ListenerBindsAndExposesPort) {
     TcpBackend b(OnLocalhost());

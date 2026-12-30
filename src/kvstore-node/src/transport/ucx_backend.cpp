@@ -356,8 +356,8 @@ class UcxBackend final : public INixlBackend {
                 uint64_t dst_off = is_get ? local_off : remote_off;
                 void* a = is_get ? local_addr : lit2->second.addr;
                 void* b = is_get ? lit2->second.addr : local_addr;
-                if (dst_off + bytes > (is_get ? local_bytes : lit2->second.bytes) ||
-                    src_off + bytes > (is_get ? lit2->second.bytes : local_bytes)) {
+                if (!InRange(dst_off, bytes, is_get ? local_bytes : lit2->second.bytes) ||
+                    !InRange(src_off, bytes, is_get ? lit2->second.bytes : local_bytes)) {
                     if (err) *err = "ucx: out-of-bounds (local memcpy)";
                     return kInvalidCompletionId;
                 }
@@ -371,11 +371,11 @@ class UcxBackend final : public INixlBackend {
             remote_va = rit->second.remote_va;
             remote_bytes = rit->second.bytes;
         }
-        if (local_off + bytes > local_bytes) {
+        if (!InRange(local_off, bytes, local_bytes)) {
             if (err) *err = "ucx: local out-of-bounds";
             return kInvalidCompletionId;
         }
-        if (remote_off + bytes > remote_bytes) {
+        if (!InRange(remote_off, bytes, remote_bytes)) {
             if (err) *err = "ucx: remote out-of-bounds";
             return kInvalidCompletionId;
         }

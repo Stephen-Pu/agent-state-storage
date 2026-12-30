@@ -2,6 +2,7 @@
 #include "transport/tcp_backend.h"
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <cerrno>
 #include <cstring>
 #include <netdb.h>
@@ -12,6 +13,8 @@
 
 #include <utility>
 #include <vector>
+
+#include "runtime/socket_io.h"
 
 namespace kvcache::node::transport {
 
@@ -35,38 +38,13 @@ inline int CloseFd(int fd) {
 }  // namespace
 
 // ---------------------------------------------------------------------------
-// Wire I/O
-// ---------------------------------------------------------------------------
-
-bool TcpBackend::WriteAll(int fd, const void* buf, std::size_t n) noexcept {
-    const auto* p = static_cast<const uint8_t*>(buf);
-    while (n) {
-        const ssize_t w = ::send(fd, p, n, 0);
-        if (w < 0) { if (errno == EINTR) continue; return false; }
-        if (w == 0) return false;
-        p += w; n -= w;
-    }
-    return true;
-}
-
-bool TcpBackend::ReadAll(int fd, void* buf, std::size_t n) noexcept {
-    auto* p = static_cast<uint8_t*>(buf);
-    while (n) {
-        const ssize_t r = ::recv(fd, p, n, 0);
-        if (r < 0) { if (errno == EINTR) continue; return false; }
-        if (r == 0) return false;  // peer closed mid-read
-        p += r; n -= r;
-    }
-    return true;
-}
-
-// ---------------------------------------------------------------------------
 // Constructor / destructor
 // ---------------------------------------------------------------------------
 
 TcpBackend::TcpBackend(const BackendOptions& opts)
     : bind_host_(opts.bind_host.empty() ? std::string("127.0.0.1")
-                                         : opts.bind_host) {
+                                         : opts.bind_host),
+      io_timeout_(opts.io_timeout) {
     // Create socket.
     const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return;
@@ -96,6 +74,7 @@ TcpBackend::TcpBackend(const BackendOptions& opts)
     }
     port_.store(ntohs(actual.sin_port), std::memory_order_release);
 
+    ::fcntl(fd, F_SETFL, O_NONBLOCK);  // see AcceptNext
     if (::listen(fd, static_cast<int>(opts.listen_backlog)) < 0) {
         CloseFd(fd);
         return;
@@ -106,14 +85,10 @@ TcpBackend::TcpBackend(const BackendOptions& opts)
 }
 
 TcpBackend::~TcpBackend() {
-    stop_.store(true, std::memory_order_release);
-    if (listener_fd_ >= 0) {
-        // shutdown unblocks any accept() spinning in the background thread.
-        ::shutdown(listener_fd_, SHUT_RDWR);
-        ::close(listener_fd_);
-        listener_fd_ = -1;
-    }
+    stop_.store(true);
+    abort_.store(true);
     if (accept_thread_.joinable()) accept_thread_.join();
+    if (listener_fd_ >= 0) ::close(listener_fd_);
 }
 
 // ---------------------------------------------------------------------------
@@ -121,35 +96,30 @@ TcpBackend::~TcpBackend() {
 // ---------------------------------------------------------------------------
 
 void TcpBackend::AcceptLoop() {
-    while (!stop_.load(std::memory_order_acquire)) {
-        sockaddr_in peer{};
-        socklen_t plen = sizeof(peer);
-        const int conn = ::accept(listener_fd_,
-                                  reinterpret_cast<sockaddr*>(&peer), &plen);
-        if (conn < 0) {
-            if (errno == EINTR) continue;
-            // Listener closed during shutdown — exit cleanly.
-            return;
-        }
-        // For Phase C-1 we serve one request per connection synchronously
-        // on the same accept thread. A real production backend would hand
-        // off to a worker pool — Phase C-2 optimisation.
+    // One request per connection, one connection at a time. A real production
+    // backend would hand off to a worker pool — Phase C-2 optimisation.
+    for (int conn; (conn = runtime::AcceptNext(listener_fd_, stop_)) >= 0;) {
         HandleConnection(conn);
         ::close(conn);
+        std::lock_guard lk(mu_);
+        serving_ = kInvalidMrKey;
+        abort_.store(stop_.load());
+        served_.notify_all();
     }
 }
 
 void TcpBackend::HandleConnection(int conn_fd) {
+    const runtime::SocketIo io(conn_fd, io_timeout_, &abort_);
     uint8_t req[kRequestSize];
-    if (!ReadAll(conn_fd, req, sizeof(req))) return;
+    if (!io.ReadAll(req, sizeof(req))) return;
 
     const uint8_t op = req[0];
     if (op != kOpGet && op != kOpPut) {
         // Unknown op — send GET-shaped error and bail.
         const uint8_t status = 1;
         const uint64_t len = 0;
-        WriteAll(conn_fd, &status, 1);
-        WriteAll(conn_fd, &len, 8);
+        io.WriteAll(&status, 1);
+        io.WriteAll(&len, 8);
         return;
     }
 
@@ -168,27 +138,28 @@ void TcpBackend::HandleConnection(int conn_fd) {
         if (it == local_mrs_.end()) {
             if (op == kOpPut) {
                 const uint8_t status = 2;
-                WriteAll(conn_fd, &status, 1);
+                io.WriteAll(&status, 1);
             } else {
                 const uint8_t status = 2;
                 const uint64_t len = 0;
-                WriteAll(conn_fd, &status, 1);
-                WriteAll(conn_fd, &len, 8);
+                io.WriteAll(&status, 1);
+                io.WriteAll(&len, 8);
             }
             return;
         }
         addr  = it->second.addr;
         bytes = it->second.bytes;
+        serving_ = peer_mr_id;
     }
-    if (offset + length > bytes) {
+    if (!InRange(offset, length, bytes)) {
         if (op == kOpPut) {
             const uint8_t status = 3;
-            WriteAll(conn_fd, &status, 1);
+            io.WriteAll(&status, 1);
         } else {
             const uint8_t status = 3;
             const uint64_t len = 0;
-            WriteAll(conn_fd, &status, 1);
-            WriteAll(conn_fd, &len, 8);
+            io.WriteAll(&status, 1);
+            io.WriteAll(&len, 8);
         }
         return;
     }
@@ -197,24 +168,23 @@ void TcpBackend::HandleConnection(int conn_fd) {
         // Phase M-6 — peer is depositing bytes into our MR. Read
         // `length` bytes directly into the target offset, then ack.
         if (length > 0) {
-            if (!ReadAll(conn_fd,
-                          static_cast<uint8_t*>(addr) + offset, length)) {
+            if (!io.ReadAll(static_cast<uint8_t*>(addr) + offset, length)) {
                 const uint8_t status = 4;
-                WriteAll(conn_fd, &status, 1);
+                io.WriteAll(&status, 1);
                 return;
             }
         }
         const uint8_t status = 0;
-        WriteAll(conn_fd, &status, 1);
+        io.WriteAll(&status, 1);
         return;
     }
 
     // GET path.
     const uint8_t status = 0;
-    if (!WriteAll(conn_fd, &status, 1))  return;
-    if (!WriteAll(conn_fd, &length, 8))  return;
+    if (!io.WriteAll(&status, 1))  return;
+    if (!io.WriteAll(&length, 8))  return;
     if (length > 0) {
-        WriteAll(conn_fd, static_cast<uint8_t*>(addr) + offset, length);
+        io.WriteAll(static_cast<uint8_t*>(addr) + offset, length);
     }
 }
 
@@ -235,9 +205,12 @@ MrKey TcpBackend::RegisterRegion(void* addr, std::size_t bytes,
 }
 
 void TcpBackend::UnregisterRegion(MrKey key) {
-    std::lock_guard lk(mu_);
+    std::unique_lock lk(mu_);
     local_mrs_.erase(key);
     remote_mrs_.erase(key);
+    if (key == kInvalidMrKey || serving_ != key) return;
+    abort_.store(true);
+    served_.wait(lk, [&] { return serving_ != key; });
 }
 
 bool TcpBackend::ResolveRegion(MrKey key, void** addr,
@@ -372,7 +345,7 @@ CompletionId TcpBackend::Pull(const PullRequest& req, std::string* err) {
         dst_addr = it->second.addr;
         dst_bytes = it->second.bytes;
     }
-    if (req.dst_off + req.bytes > dst_bytes) {
+    if (!InRange(req.dst_off, req.bytes, dst_bytes)) {
         if (err) *err = "tcp: dst out-of-bounds";
         return kInvalidCompletionId;
     }
@@ -402,7 +375,7 @@ CompletionId TcpBackend::Pull(const PullRequest& req, std::string* err) {
 
     if (!is_remote) {
         // Local path: memcpy.
-        if (req.src_off + req.bytes > src_local_bytes) {
+        if (!InRange(req.src_off, req.bytes, src_local_bytes)) {
             if (err) *err = "tcp: src out-of-bounds";
             return kInvalidCompletionId;
         }
@@ -413,19 +386,20 @@ CompletionId TcpBackend::Pull(const PullRequest& req, std::string* err) {
     }
 
     // Remote path: connect to peer, send GET, receive bytes into dst.
-    if (req.src_off + req.bytes > remote_copy.bytes) {
+    if (!InRange(req.src_off, req.bytes, remote_copy.bytes)) {
         if (err) *err = "tcp: src out-of-bounds (remote)";
         return kInvalidCompletionId;
     }
     int fd = ConnectPeer(remote_copy, err);
     if (fd < 0) return kInvalidCompletionId;
+    const runtime::SocketIo io(fd, io_timeout_, &stop_);
 
     uint8_t out[kRequestSize];
     out[0] = kOpGet;
     std::memcpy(out + 1,  &remote_copy.peer_mr_id, 4);
     std::memcpy(out + 5,  &req.src_off,            8);
     std::memcpy(out + 13, &req.bytes,              8);
-    if (!WriteAll(fd, out, sizeof(out))) {
+    if (!io.WriteAll(out, sizeof(out))) {
         if (err) *err = "tcp: short write of request";
         ::close(fd);
         return kInvalidCompletionId;
@@ -433,7 +407,7 @@ CompletionId TcpBackend::Pull(const PullRequest& req, std::string* err) {
 
     uint8_t status = 255;
     uint64_t resp_len = 0;
-    if (!ReadAll(fd, &status, 1) || !ReadAll(fd, &resp_len, 8)) {
+    if (!io.ReadAll(&status, 1) || !io.ReadAll(&resp_len, 8)) {
         if (err) *err = "tcp: short read of response header";
         ::close(fd);
         return kInvalidCompletionId;
@@ -448,7 +422,7 @@ CompletionId TcpBackend::Pull(const PullRequest& req, std::string* err) {
         ::close(fd);
         return kInvalidCompletionId;
     }
-    if (!ReadAll(fd, static_cast<uint8_t*>(dst_addr) + req.dst_off, resp_len)) {
+    if (!io.ReadAll(static_cast<uint8_t*>(dst_addr) + req.dst_off, resp_len)) {
         if (err) *err = "tcp: short read of payload";
         ::close(fd);
         return kInvalidCompletionId;
@@ -478,7 +452,7 @@ CompletionId TcpBackend::Push(const PushRequest& req, std::string* err) {
         src_addr  = it->second.addr;
         src_bytes = it->second.bytes;
     }
-    if (req.src_off + req.bytes > src_bytes) {
+    if (!InRange(req.src_off, req.bytes, src_bytes)) {
         if (err) *err = "tcp: src out-of-bounds";
         return kInvalidCompletionId;
     }
@@ -506,7 +480,7 @@ CompletionId TcpBackend::Push(const PushRequest& req, std::string* err) {
     }
 
     if (!is_remote) {
-        if (req.dst_off + req.bytes > dst_local_bytes) {
+        if (!InRange(req.dst_off, req.bytes, dst_local_bytes)) {
             if (err) *err = "tcp: dst out-of-bounds";
             return kInvalidCompletionId;
         }
@@ -516,32 +490,33 @@ CompletionId TcpBackend::Push(const PushRequest& req, std::string* err) {
         return next_completion_.fetch_add(1, std::memory_order_relaxed);
     }
 
-    if (req.dst_off + req.bytes > remote_copy.bytes) {
+    if (!InRange(req.dst_off, req.bytes, remote_copy.bytes)) {
         if (err) *err = "tcp: dst out-of-bounds (remote)";
         return kInvalidCompletionId;
     }
     int fd = ConnectPeer(remote_copy, err);
     if (fd < 0) return kInvalidCompletionId;
+    const runtime::SocketIo io(fd, io_timeout_, &stop_);
 
     uint8_t hdr[kRequestSize];
     hdr[0] = kOpPut;
     std::memcpy(hdr + 1,  &remote_copy.peer_mr_id, 4);
     std::memcpy(hdr + 5,  &req.dst_off,            8);
     std::memcpy(hdr + 13, &req.bytes,              8);
-    if (!WriteAll(fd, hdr, sizeof(hdr))) {
+    if (!io.WriteAll(hdr, sizeof(hdr))) {
         if (err) *err = "tcp: short write of PUT header";
         ::close(fd);
         return kInvalidCompletionId;
     }
     if (req.bytes > 0 &&
-        !WriteAll(fd, static_cast<uint8_t*>(src_addr) + req.src_off,
+        !io.WriteAll(static_cast<uint8_t*>(src_addr) + req.src_off,
                    req.bytes)) {
         if (err) *err = "tcp: short write of PUT payload";
         ::close(fd);
         return kInvalidCompletionId;
     }
     uint8_t status = 255;
-    if (!ReadAll(fd, &status, 1)) {
+    if (!io.ReadAll(&status, 1)) {
         if (err) *err = "tcp: short read of PUT ack";
         ::close(fd);
         return kInvalidCompletionId;
