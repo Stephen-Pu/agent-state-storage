@@ -16,6 +16,11 @@ sandbox dependencies and point a `RemoteSnapshotSpec` at the same key:
     Dependencies.with_values({"agent-state": AgentStateSnapshotClient(client)})
     RemoteSnapshotSpec(client_dependency_key="agent-state")
 
+The SDK saves the conversation after each turn, but the workspace only when the
+run ends. If the process dies during a run, the saved conversation can report a
+file as written that is not in the saved workspace. Tell the model so when you
+continue from there.
+
 The SDK saves a workspace under the id it was restored from. So two runs that
 start from one snapshot overwrite each other's workspace, without an error.
 `AgentStateSession.fork()` does not prevent this: it copies the conversation
