@@ -52,6 +52,10 @@ spec:
               value: "{{ .Values.node.tier.pinnedBytes }}"
             - name: KVCACHE_TIER_DRAM_BYTES
               value: "{{ .Values.node.tier.dramBytes }}"
+            {{- with .Values.node.tier.maxEntryBytes }}
+            - name: KVCACHE_MAX_ENTRY_BYTES
+              value: "{{ . }}"
+            {{- end }}
             {{- if .Values.node.tier.nvme.enabled }}
             - name: KVCACHE_TIER_NVME_PATH
               value: "{{ .Values.node.tier.nvme.path }}"

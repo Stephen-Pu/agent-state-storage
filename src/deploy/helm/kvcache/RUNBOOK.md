@@ -22,7 +22,7 @@ healthy range.
 
 | Metric                                       | Type    | Source                          | Healthy range                           |
 |----------------------------------------------|---------|---------------------------------|------------------------------------------|
-| `kv_pinned_tier_slots_total`                 | gauge   | `headless_node.cpp` (G-3)       | constant after Init (e.g. 64)            |
+| `kv_pinned_tier_slots_total`                 | gauge   | `headless_node.cpp` (G-3)       | constant after Init (chart: 128)         |
 | `kv_pinned_tier_slots_in_use`                | gauge   | `headless_node.cpp` (G-3)       | `0 ≤ x ≤ slots_total`                    |
 | `kv_pinned_tier_slots_utilization_ratio`     | gauge   | `headless_node.cpp` (G-3)       | usually < 0.7 in steady state            |
 | `kv_reserves_total`                          | counter | `kv_reserve` ABI                | monotonic; rate matches engine save rate |
@@ -68,9 +68,9 @@ it's completing Seals; the headroom for traffic bursts is gone.
 
 ### Common causes
 
-- **Pool undersized for the workload**: default is 1 GiB / 16 MiB
-  slots → 64 slots. A LLama-3-70B engine doing 30 concurrent
-  prefills can sit here.
+- **Pool undersized for the workload**: the chart sets 8 GiB / 64 MiB
+  slots → 128 slots. Each write holds one until it is sealed, and a
+  write that its client gave up holds it for 5 minutes.
 - **Slow downstream tier**: DRAM tier eviction blocking Seal
   completion, so slots stay held longer than expected.
 - **Engine bug**: Reserves issued without matching Seal /
@@ -78,8 +78,10 @@ it's completing Seals; the headroom for traffic bursts is gone.
 
 ### Remediate
 
-- Resize the pinned pool in the AlluxioCluster CR
-  (`spec.node.tier.pinned.pool_bytes` or `slot_bytes`).
+- Raise `node.tier.pinnedBytes`, or lower `node.tier.maxEntryBytes`
+  if no entry needs it; with the operator, the same names under
+  `spec.tier` of the `KVCacheCluster`. Both restart the nodes, which
+  empties their cache.
 - If the workload is bursty, increase the pool but also confirm
   the engine respects the C ABI's `KV_E_NOMEM` and retries with
   the `retry-after-ms: 50` trailing metadata (Phase G-4).
@@ -115,16 +117,12 @@ point of the KV cache.
    first.
 3. If `slots_in_use << slots_total` yet NOMEM is firing, the
    Reserve is being rejected by a different path — check node
-   logs for `KV_E_NOMEM` traces. There's a defensive NOMEM in
-   `HeadlessNode::Reserve` for over-large requests
-   (`slot->bytes < bytes`).
+   logs for `KV_E_NOMEM` traces. Entries over `maxEntryBytes` are
+   not counted here but in `kv_reserve_invalid_total`.
 
 ### Common causes
 
 - Pool saturation (see KVCachePinnedTierSaturated remediation).
-- Caller asking for a Reserve larger than `slot_bytes`. Engine
-  config mis-sized — `bytes_per_token × max_tokens` must fit one
-  slot.
 
 ### Remediate
 

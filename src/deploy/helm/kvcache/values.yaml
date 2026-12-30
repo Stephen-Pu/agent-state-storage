@@ -58,9 +58,20 @@ node:
     # Use a disk with room to spare: when it is full, session writes fail.
     hostPath: "/var/lib/kvcache-state"
   tier:
-    # LLD §7.1 — co-located default budgets per node.
-    pinnedBytes: "32Gi"
-    dramBytes:   "128Gi"
+    # Memory for cached KV: whole numbers in quotes, with Mi or Gi. A node does
+    # not start if pinnedBytes and dramBytes take more than nine tenths of its
+    # memory limit. Leave more than that free: the index and the agent sessions
+    # are in memory too, and small entries cost up to a sixth more than their size.
+    #
+    # Entries that are being written. Each takes maxEntryBytes of it, whatever
+    # its size: 128 at a time here. Must be a multiple of maxEntryBytes.
+    pinnedBytes: "8Gi"
+    # Finished entries. The least useful ones go when it is full.
+    dramBytes:   "96Gi"
+    # The largest entry. A token of Llama 3.1 70B takes 320 KiB, one of 8B
+    # 128 KiB, so this is about 200 or 500 tokens.
+    maxEntryBytes: "64Mi"
+    # Not used yet: cached KV stays in memory. The node says so when it starts.
     nvme:
       enabled: true
       path:  "/var/lib/kvcache/nvme.bin"
