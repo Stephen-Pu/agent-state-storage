@@ -118,6 +118,13 @@ The confirmation covers only these claims. It does not cover others of the same
 source, a claim that replaces one of them, or a later cluster made from the same
 manifest. A claim that another pod still mounts is not taken over.
 
+To withdraw a pending confirmation, remove its entry from `takeover.volumes`
+(or remove `takeover` for all pending claims). The operator checks the live
+cluster before each ownership update and retries if it changed. The check and
+the write to the claim are separate API requests: withdrawal cannot undo a
+write already in flight or a completed transfer. Check the annotation on each
+claim before retrying an interrupted takeover.
+
 This prevents mistakes, not attacks: whoever can create pods in the namespace
 can mount the volumes anyway. Kubernetes can also still restart a pod that
 already belongs to the StatefulSet. Do not set the annotation by hand.

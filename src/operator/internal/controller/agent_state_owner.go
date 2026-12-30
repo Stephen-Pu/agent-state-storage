@@ -13,6 +13,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -37,6 +38,8 @@ const (
 
 	maxVolumesInMessage = 20
 )
+
+var errTakeoverChanged = errors.New("cluster changed during volume takeover")
 
 // ownAgentStateVolumes checks the volumes of all nodes that the spec asks for,
 // and records the confirmed ones for this cluster. Unless it returns True, the
@@ -112,6 +115,17 @@ func (r *KVCacheClusterReconciler) ownAgentStateVolumes(
 	// next reconcile finds some recorded and goes on with the rest. The update
 	// fails if the claim was changed or replaced since it was read.
 	for _, claim := range confirmed {
+		// Pod and claim reads bypass the cache, but the takeover request
+		// may be stale. Check again before each write: the request can
+		// also be withdrawn partway through a batch.
+		var current kvcachev1alpha1.KVCacheCluster
+		if err := r.reader().Get(ctx, client.ObjectKeyFromObject(cluster), &current); err != nil {
+			return c, err
+		}
+		if current.UID != cluster.UID || current.ResourceVersion != cluster.ResourceVersion ||
+			!current.DeletionTimestamp.IsZero() {
+			return c, errTakeoverChanged
+		}
 		if claim.Annotations == nil {
 			claim.Annotations = map[string]string{}
 		}

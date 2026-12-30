@@ -4,7 +4,9 @@
 package controller
 
 import (
+	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"strings"
@@ -194,6 +196,51 @@ func TestTakeoverCoversOnlyTheNamedVolumes(t *testing.T) {
 	}
 }
 
+// Holding the node rollout must not also hold renewal of the mTLS Secret.
+// Whether a running node reloads it is tested separately from the operator.
+func TestBlockedScaleOutStillRotatesLeaf(t *testing.T) {
+	ctx := context.Background()
+	b := clusterB(1)
+	r, cli := newReconciler(t, b, claim(0, "uid-b"), claim(1, "uid-a"))
+	reconcileOnce(t, r, b)
+	change(t, cli, b, func(s *kvcachev1alpha1.KVCacheClusterSpec) { s.NodeReplicas, s.Image = 2, "next" })
+	reconcileOnce(t, r, b)
+	expectHeld(t, cli, b, claimName(1))
+
+	key := client.ObjectKey{Namespace: b.Namespace, Name: MtlsSecretName(b.Name)}
+	var secret corev1.Secret
+	if err := cli.Get(ctx, key, &secret); err != nil {
+		t.Fatal(err)
+	}
+	ca := secret.Data[mtlsKeyCACert]
+	leaf, leafKey := mintShortLivedLeaf(t, b, ca, secret.Data[mtlsKeyCAKey], 30*time.Minute)
+	secret.Data[mtlsKeyTLSCert], secret.Data[mtlsKeyTLSKey] = leaf, leafKey
+	if err := cli.Update(ctx, &secret); err != nil {
+		t.Fatal(err)
+	}
+	reconcileOnce(t, r, b)
+	var rotated corev1.Secret
+	if err := cli.Get(ctx, key, &rotated); err != nil {
+		t.Fatal(err)
+	}
+	cert := rotated.Data[mtlsKeyTLSCert]
+	if !bytes.Equal(ca, rotated.Data[mtlsKeyCACert]) || bytes.Equal(leaf, cert) {
+		t.Fatal("expected a new leaf under the original CA")
+	}
+	if _, err := tls.X509KeyPair(cert, rotated.Data[mtlsKeyTLSKey]); err != nil {
+		t.Fatal(err)
+	}
+	until, err := parseLeafNotAfter(cert)
+	if err != nil || time.Until(until) < time.Hour {
+		t.Fatalf("renewed certificate expires at %v: %v", until, err)
+	}
+	expectHeld(t, cli, b, claimName(1))
+	sts := liveNodes(t, cli, b)
+	if *sts.Spec.Replicas != 1 || sts.Spec.Template.Spec.Containers[0].Image != b.Spec.Image || ownerOf(t, cli, 1) != "uid-a" {
+		t.Error("renewal must not unblock rollout or take over the other volume")
+	}
+}
+
 func TestTakeoverIsVoid(t *testing.T) {
 	recreated := clusterB(1, fromA(0))
 	recreated.UID = "uid-c" // same manifest, takeover still names uid-b
@@ -275,13 +322,17 @@ func TestInterruptedTakeoverContinues(t *testing.T) {
 	}
 }
 
-func TestVolumeInUseIsNotTakenOver(t *testing.T) {
-	b := clusterB(1, fromA(0))
-	writer := &corev1.Pod{
+func oldWriter(ordinal int) *corev1.Pod {
+	return &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "old-writer", Namespace: "kvcache"},
 		Spec: corev1.PodSpec{Volumes: []corev1.Volume{{Name: "v", VolumeSource: corev1.VolumeSource{
-			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: claimName(0)}}}}},
+			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: claimName(ordinal)}}}}},
 	}
+}
+
+func TestVolumeInUseIsNotTakenOver(t *testing.T) {
+	b := clusterB(1, fromA(0))
+	writer := oldWriter(0)
 	r, cli := newReconciler(t, b, claim(0, "uid-a"), writer)
 	reconcileOnce(t, r, b)
 	if nodesExist(t, cli) || ownerOf(t, cli, 0) != "uid-a" {
@@ -293,9 +344,91 @@ func TestVolumeInUseIsNotTakenOver(t *testing.T) {
 		t.Fatal(err)
 	}
 	reconcileOnce(t, r, b)
-	if !nodesExist(t, cli) {
+	if !nodesExist(t, cli) || ownerOf(t, cli, 0) != "uid-b" {
 		t.Error("the takeover did not continue after the pod was gone")
 	}
+}
+
+// A retry may see the pod disappear through APIReader while the informer
+// still has the earlier takeover request. Only the current request counts.
+func TestTakeoverWithdrawnWhileVolumeInUse(t *testing.T) {
+	b := clusterB(1, fromA(1))
+	writer := oldWriter(1)
+	r, cli := newReconciler(t, b, claim(0, "uid-b"), claim(1, "uid-a"), writer)
+	reconcileOnce(t, r, b)
+	change(t, cli, b, func(s *kvcachev1alpha1.KVCacheClusterSpec) { s.NodeReplicas = 2 })
+	reconcileOnce(t, r, b)
+	expectHeld(t, cli, b, writer.Name)
+
+	cached := liveCluster(t, cli, b)
+	change(t, cli, b, func(s *kvcachev1alpha1.KVCacheClusterSpec) { s.AgentState.Takeover = nil })
+	if err := cli.Delete(context.Background(), writer); err != nil {
+		t.Fatal(err)
+	}
+	r.Client = &staleClusterClient{Client: cli, cached: cached}
+	r.APIReader = cli
+	res, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(b)})
+	if err != nil || !res.Requeue {
+		t.Fatalf("want a fresh plan, got %+v, %v", res, err)
+	}
+	if got := ownerOf(t, cli, 1); got != "uid-a" {
+		t.Errorf("withdrawn takeover changed owner to %q", got)
+	}
+	if got := *liveNodes(t, cli, b).Spec.Replicas; got != 1 {
+		t.Errorf("scaled to %d after withdrawal", got)
+	}
+
+	r.Client = cli
+	reconcileOnce(t, r, b)
+	expectHeld(t, cli, b, claimName(1), "uid-a")
+}
+
+func TestTakeoverWithdrawnBetweenClaims(t *testing.T) {
+	b := clusterB(2, fromA(0), fromA(1))
+	cli := fake.NewClientBuilder().WithScheme(newScheme(t)).
+		WithStatusSubresource(&kvcachev1alpha1.KVCacheCluster{}).
+		WithObjects(b, claim(0, "uid-a"), claim(1, "uid-a")).
+		WithInterceptorFuncs(interceptor.Funcs{Update: func(ctx context.Context, c client.WithWatch, o client.Object, opts ...client.UpdateOption) error {
+			if err := c.Update(ctx, o, opts...); err != nil {
+				return err
+			}
+			if pvc, ok := o.(*corev1.PersistentVolumeClaim); ok && pvc.Name == claimName(0) {
+				change(t, c, b, func(s *kvcachev1alpha1.KVCacheClusterSpec) { s.AgentState.Takeover = nil })
+			}
+			return nil
+		}}).Build()
+	r := &KVCacheClusterReconciler{Client: cli, Scheme: newScheme(t)}
+	reconcileOnce(t, r, b)
+	reconcileOnce(t, r, b)
+	if ownerOf(t, cli, 0) != "uid-b" || ownerOf(t, cli, 1) != "uid-a" || nodesExist(t, cli) {
+		t.Error("withdrawal must leave completed claims alone and stop before the next one")
+	}
+	expectHeld(t, cli, b, claimName(1), "uid-a")
+}
+
+func TestDeletingClusterDoesNotTakeOver(t *testing.T) {
+	b := clusterB(1, fromA(0))
+	now := metav1.Now()
+	b.DeletionTimestamp = &now
+	b.Finalizers = []string{"kvcache.io/test"}
+	r, cli := newReconciler(t, b, claim(0, "uid-a"))
+	reconcileOnce(t, r, b)
+	if nodesExist(t, cli) || ownerOf(t, cli, 0) != "uid-a" {
+		t.Error("deleting cluster took over a volume or started nodes")
+	}
+}
+
+type staleClusterClient struct {
+	client.Client
+	cached *kvcachev1alpha1.KVCacheCluster
+}
+
+func (c *staleClusterClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if dst, ok := obj.(*kvcachev1alpha1.KVCacheCluster); ok && key == client.ObjectKeyFromObject(c.cached) {
+		c.cached.DeepCopyInto(dst)
+		return nil
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
 }
 
 // A StatefulSet of cluster A can outlive A: for a moment while Kubernetes
