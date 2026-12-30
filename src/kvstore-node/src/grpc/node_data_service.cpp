@@ -772,6 +772,10 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
                 response->set_remote_mr_descriptor(std::move(buf));
             }
         }
+        if (uint64_t at = 0;
+            kv_mr_offset(ctx, slot.mr_key, slot.addr, slot.len, &at) == KV_OK) {
+            response->set_remote_mr_offset(at);
+        }
     }
     return ::grpc::Status::OK;
 }

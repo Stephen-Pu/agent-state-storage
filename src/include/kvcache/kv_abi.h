@@ -275,6 +275,16 @@ int kv_export_mr(kv_ctx_t* ctx,
                  size_t    buf_cap,
                  size_t*   out_len);
 
+/* Where in the region of `local_mr_key` the bytes [addr, addr + len) start. A
+ * descriptor from kv_export_mr is always for the whole region, so a peer needs
+ * this to reach one slot in it. KV_E_INVAL if the key is unknown or the bytes
+ * are not all in its region. */
+int kv_mr_offset(kv_ctx_t*   ctx,
+                 uint32_t    local_mr_key,
+                 const void* addr,
+                 size_t      len,
+                 uint64_t*   out_offset);
+
 /* Import a peer's descriptor (typically received from kv_export_mr on
  * another node) into this ctx's NIXL backend, yielding a local mr_key
  * usable as `dst.mr_key` in subsequent kv_fetch calls. Returns KV_OK

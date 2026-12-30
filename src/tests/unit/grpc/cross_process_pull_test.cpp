@@ -167,11 +167,9 @@ TEST(CrossProcessPull, ReserveExportsDescriptorPeerPullsBytes) {
     auto peer_local = peer->RegisterRegion(dst.data(), dst.size(), &err);
     ASSERT_NE(peer_local, kInvalidMrKey) << err;
 
-    // Pull from the freshly-issued slot. Slots are carved sequentially
-    // from the start of the pinned pool; the first slot off a fresh
-    // pool sits at offset 0, matching the bytes we just wrote.
+    // Pull from the freshly-issued slot.
     PullRequest pr{peer_local, /*dst_off=*/0,
-                    peer_remote, /*src_off=*/0,
+                    peer_remote, rresp.remote_mr_offset(),
                     bytes_total};
     auto cid = peer->Pull(pr, &err);
     ASSERT_NE(cid, 0u) << err;
@@ -185,6 +183,88 @@ TEST(CrossProcessPull, ReserveExportsDescriptorPeerPullsBytes) {
     server->Stop();
     server.reset();
     svc.reset();
+    kv_ctx_close(ctx);
+}
+
+// Two clients in other processes write at the same time. Each learns from its
+// own response where to write, and neither may touch the bytes of the other.
+TEST(CrossProcessPull, EachWriterReachesItsOwnSlot) {
+    ASSERT_EQ(::setenv("KVCACHE_NIXL_BACKEND",   "tcp",       1), 0);
+    ASSERT_EQ(::setenv("KVCACHE_NIXL_BIND_HOST", "127.0.0.1", 1), 0);
+    kv_ctx_config_t cfg{};
+    cfg.abi_version = KVCACHE_ABI_VERSION;
+    cfg.tenant_id   = "offset-tenant";
+    cfg.model_id    = "offset-model";
+    kv_ctx_t* ctx = nullptr;
+    ASSERT_EQ(kv_ctx_open(&cfg, &ctx), KV_OK);
+    NodeDataServiceImpl svc(ctx);
+
+    constexpr std::size_t           kBytes = 4096;
+    kvcache::proto::ReserveResponse slots[2];
+    for (uint32_t i = 0; i < 2; ++i) {
+        kvcache::proto::ReserveRequest req;
+        *req.mutable_locator() = BuildLocator("offset-tenant", 7, RangeTokens(70000 + 100 * i, 32));
+        req.set_bytes(kBytes);
+        ASSERT_TRUE(svc.Reserve(nullptr, &req, &slots[i]).ok());
+        ASSERT_TRUE(slots[i].has_remote_mr_offset());
+        std::memset(reinterpret_cast<void*>(slots[i].slot_iova()), 0, kBytes);
+    }
+
+    BackendOptions bo;
+    bo.name      = "tcp";
+    bo.bind_host = "127.0.0.1";
+    std::string err;
+    auto        peer = CreateBackend(bo, &err);
+    ASSERT_NE(peer, nullptr) << err;
+    for (uint8_t i = 0; i < 2; ++i) {
+        std::vector<uint8_t> mine(kBytes, static_cast<uint8_t>(i + 1));
+        const auto           src = peer->RegisterRegion(mine.data(), mine.size(), &err);
+        const std::string&   d   = slots[i].remote_mr_descriptor();
+        const auto           dst = peer->ImportRemoteMr({{d.begin(), d.end()}}, &err);
+        ASSERT_NE(peer->Push({src, 0, dst, slots[i].remote_mr_offset(), kBytes}, &err), 0u) << err;
+    }
+    for (uint8_t i = 0; i < 2; ++i) {
+        const auto* at = reinterpret_cast<const uint8_t*>(slots[i].slot_iova());
+        EXPECT_EQ(std::vector<uint8_t>(at, at + kBytes),
+                  std::vector<uint8_t>(kBytes, static_cast<uint8_t>(i + 1)));
+    }
+    kv_ctx_close(ctx);
+}
+
+TEST(CrossProcessPull, OffsetOnlyOfBytesInTheRegion) {
+    kv_ctx_config_t cfg{};
+    cfg.abi_version = KVCACHE_ABI_VERSION;
+    cfg.tenant_id   = "offset-tenant";
+    cfg.model_id    = "offset-model";
+    kv_ctx_t* ctx = nullptr;
+    ASSERT_EQ(kv_ctx_open(&cfg, &ctx), KV_OK);
+    uint8_t  region[100];
+    uint32_t key = 0;
+    ASSERT_EQ(kv_register_local_mr(ctx, region + 10, 80, &key), KV_OK);
+
+    uint64_t at = 99;
+    EXPECT_EQ(kv_mr_offset(ctx, key, region + 10, 80, &at), KV_OK);
+    EXPECT_EQ(at, 0u);
+    EXPECT_EQ(kv_mr_offset(ctx, key, region + 50, 40, &at), KV_OK);
+    EXPECT_EQ(at, 40u);
+    EXPECT_EQ(kv_mr_offset(ctx, key, region + 50, 41, &at), KV_E_INVAL);
+    EXPECT_EQ(kv_mr_offset(ctx, key, region + 50, SIZE_MAX, &at), KV_E_INVAL);
+    EXPECT_EQ(kv_mr_offset(ctx, key, region + 9, 1, &at), KV_E_INVAL);
+    EXPECT_EQ(kv_mr_offset(ctx, key, region + 91, 0, &at), KV_E_INVAL);
+    EXPECT_EQ(kv_mr_offset(ctx, key, region + 10, 1, nullptr), KV_E_INVAL);
+    EXPECT_EQ(kv_mr_offset(nullptr, key, region + 10, 1, &at), KV_E_INVAL);
+    EXPECT_EQ(at, 40u);  // left as it was
+
+    // The region of a peer has no address here.
+    uint8_t  desc[64];
+    size_t   n        = 0;
+    uint32_t imported = 0;
+    ASSERT_EQ(kv_export_mr(ctx, key, desc, sizeof(desc), &n), KV_OK);
+    ASSERT_EQ(kv_import_remote_mr(ctx, desc, n, &imported), KV_OK);
+    EXPECT_EQ(kv_mr_offset(ctx, imported, reinterpret_cast<void*>(8), 1, &at), KV_E_INVAL);
+
+    EXPECT_EQ(kv_unregister_local_mr(ctx, key), KV_OK);
+    EXPECT_EQ(kv_mr_offset(ctx, key, region + 10, 1, &at), KV_E_INVAL);
     kv_ctx_close(ctx);
 }
 
