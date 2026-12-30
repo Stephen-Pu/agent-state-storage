@@ -474,7 +474,7 @@ int HeadlessNode::Fetch(kv_handle_t handle, uint64_t tenant_hash,
 }
 
 int HeadlessNode::FetchWithPriority(kv_handle_t handle, uint64_t tenant_hash,
-                        const kv_range_t* /*ranges*/, std::size_t /*n_ranges*/,
+                        const kv_range_t* ranges, std::size_t n_ranges,
                         kv_buffer_desc_t dst,
                         int priority,
                         kv_completion_t* out_completion) {
@@ -509,6 +509,13 @@ int HeadlessNode::FetchWithPriority(kv_handle_t handle, uint64_t tenant_hash,
     if (st.kind != HandleKind::kRead || !st.leaf) {
         span.SetError("not a read handle");
         return KV_E_INVAL;
+    }
+    // The value is opaque here, so no part of it can be cut out.
+    for (std::size_t i = 0; i < n_ranges; ++i) {
+        if (!ranges || std::memcmp(&ranges[i], &st.locator.range, sizeof(*ranges)) != 0) {
+            span.SetError("not the range of this entry");
+            return KV_E_INVAL;
+        }
     }
 
     // Resolve the bytes via the unified tier Fetch path.
