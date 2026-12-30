@@ -52,6 +52,7 @@ class _RequestEntry:
     """
 
     matched_tokens: int = 0
+    reported_tokens: int = 0
     handle: int = 0
     finished_load: bool = False
     finished_save: bool = False
@@ -74,6 +75,8 @@ class VllmConnectorMetadata:
     """
 
     matched_tokens_by_request: Dict[str, int] = field(default_factory=dict)
+    # Of these, the tokens that the scheduler has taken off the computation.
+    reported_tokens_by_request: Dict[str, int] = field(default_factory=dict)
 
 
 class VllmKVConnector:
@@ -150,6 +153,7 @@ class VllmKVConnector:
         extra = max(0, int(result.matched_tokens) - num_computed_tokens)
         self._reqs[request_id] = _RequestEntry(
             matched_tokens=int(result.matched_tokens),
+            reported_tokens=extra,
             handle=int(result.handle),
         )
         return extra
@@ -172,10 +176,12 @@ class VllmKVConnector:
         self, request_ids: Sequence[str]) -> VllmConnectorMetadata:
         """Hand the worker the per-request match info it needs to drive
         the next forward pass. Mirrors vLLM's ``build_connector_meta``."""
-        return VllmConnectorMetadata(matched_tokens_by_request={
-            rid: self._reqs[rid].matched_tokens
-            for rid in request_ids if rid in self._reqs
-        })
+        reqs = {rid: self._reqs[rid] for rid in request_ids if rid in self._reqs}
+        return VllmConnectorMetadata(
+            matched_tokens_by_request={
+                rid: e.matched_tokens for rid, e in reqs.items()},
+            reported_tokens_by_request={
+                rid: e.reported_tokens for rid, e in reqs.items()})
 
     def start_load_kv(self, request_id: str, dst_buffer: bytearray) -> int:
         """Async Fetch the cached KV bytes for ``request_id`` into
