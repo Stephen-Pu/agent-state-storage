@@ -11,7 +11,7 @@ Data-plane node process. One per GPU host (D-DEPLOY-1, co-located default).
 | `ingest/`    | ④ Streaming-write engine                | §3.4   |
 | `transport/` | ⑤ NIXL data plane + Priority Scheduler  | §3.5   |
 | `meta/`      | Local metadata (RocksDB)                | §2.3   |
-| `qos/`       | ⑨ Tenant / quota / priority enforcement | §5.1   |
+| `qos/`       | ⑨ Tenant / quota / priority library (tested; the node does not use it yet) | §5.1   |
 | `security/`  | ⑩ mTLS + RBAC + audit                   | §5.2   |
 | `cluster/`   | ⑦ Etcd client, membership FSM           | §4.1   |
 | `routing/`   | ⑥ HRW + Bloom sketch view               | §4.2   |

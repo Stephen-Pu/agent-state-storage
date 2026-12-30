@@ -1,5 +1,10 @@
 # vLLM adapter
 
+> **Status:** the interface is implemented and tested against vLLM's base classes.
+> It has not run with a real engine. The bridge expects fields that vLLM's main
+> branch does not appear to pass, so with a real engine it probably saves and
+> loads nothing.
+
 Implements vLLM's `KVConnectorBase` (5 hooks) by calling the Core ABI through
 `cffi`. LLD §6.1.4.
 

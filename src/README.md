@@ -74,7 +74,7 @@ pip install -e src/adapters/aibrix
 | ⑥  | Routing & placement        | `kvstore-node/src/routing/`           | §4.2   |
 | ⑦  | Cluster coordination       | `kvstore-node/src/cluster/` + `control-plane/` | §4.1 |
 | ⑧  | Replication & persistence  | (MVP: skipped)                        | §4.3   |
-| ⑨  | Multi-tenant QoS           | `kvstore-node/src/qos/` + `control-plane/internal/quota/` | §5.1 |
+| ⑨  | Multi-tenant QoS (not enforced yet) | `kvstore-node/src/qos/` + `control-plane/internal/quota/` | §5.1 |
 | ⑩  | Security & compliance      | `kvstore-node/src/security/`          | §5.2   |
 | ⑪  | Engine integration         | `kvagent/` + `adapters/` + `core-abi/`| §6.1   |
 | ⑫  | Observability & ops        | `kvstore-node/src/obs/` + `kvctl/`    | §6.2   |

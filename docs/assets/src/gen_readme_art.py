@@ -196,7 +196,7 @@ def architecture(t):
     tw = (lw - 16) // 2
     agents = [("OpenAI Agents SDK", "session · snapshots", "shipped"), ("LangGraph", "checkpointer · store", "shipped"),
               ("Your own loop", "Python SDK · gRPC", "shipped"), ("MCP clients", "session handles", "M3")]
-    engines = [("vLLM", "KV connector", "shipped"), ("SGLang", "HiCache backend", "M4"),
+    engines = [("vLLM", "connector interface", "partial"), ("SGLang", "HiCache backend", "M4"),
                ("NVIDIA Dynamo", "native offload", "M4"), ("TensorRT-LLM", "via LMCache", "later")]
     for group, x0 in ((agents, L), (engines, rx0)):
         for i, (name, sub, st) in enumerate(group):
@@ -247,21 +247,23 @@ def architecture(t):
     p.append(plane_tag(a, rx0 + lw - 140, py0 + 28, "recomputable", a["kv"]))
     p.append(f'<text x="{rx0 + 22}" y="{py0 + 62}" font-size="20" font-weight="750" class="t">NodeData</text>')
     p.append(tile(t, a, rx0 + 20, py0 + 80, lw - 40, 54, "Prefix index", "content identity · lookup · fetch", "shipped"))
-    p.append(tile(t, a, rx0 + 20, py0 + 144, lw - 40, 54, "Keep-or-recompute", "cost-based tiering · priorities", "shipped"))
+    p.append(tile(t, a, rx0 + 20, py0 + 144, lw - 40, 54, "Keep-or-recompute", "policy in place · no cost data yet", "partial"))
     # tiers
     ty = py0 + 210
     tiers = (("DRAM", 104), ("NVMe", 104), ("S3 · Alluxio", 152))
     x = rx0 + 20
     for i, (name, tw_) in enumerate(tiers):
+        dash = ' stroke-dasharray="5 5"' if i else ""  # only DRAM is connected in the node
         p.append(f'<rect x="{x}" y="{ty}" width="{tw_}" height="40" rx="10" fill="{a["tile"]}" '
-                 f'fill-opacity="{a["tile_op"]}" stroke="{t["stroke"]}" stroke-opacity=".8"/>'
+                 f'fill-opacity="{a["tile_op"]}" stroke="{t["stroke"]}" stroke-opacity=".8"{dash}/>'
                  f'<text x="{x + tw_ / 2}" y="{ty + 25}" text-anchor="middle" font-size="14.5" font-weight="650" class="t">{name}</text>')
         if i < len(tiers) - 1:
             ax = x + tw_ + 3
             p.append(f'<path d="M{ax} {ty + 20}h14M{ax + 9} {ty + 15}l5 5-5 5" fill="none" stroke="{t["dim"]}" stroke-width="1.6"/>')
         x += tw_ + 20
-    p.append(f'<rect x="{rx0 + 20}" y="{ty + 50}" width="{x - rx0 - 40}" height="4" rx="2" fill="url(#heat)"/>')
-    p.append(f'<text x="{rx0 + 22}" y="{py1 - 22}" font-size="13" class="s m">cache · a lost entry is recomputed</text>')
+    p.append(f'<rect x="{rx0 + 20}" y="{ty + 50}" width="{tiers[0][1]}" height="4" rx="2" fill="url(#heat)"/>')
+    p.append(f'<text x="{rx0 + 40 + tiers[0][1]}" y="{ty + 58}" font-size="13" class="d m">built · not connected yet</text>')
+    p.append(f'<text x="{rx0 + 22}" y="{py1 - 22}" font-size="13" class="s m">in memory · a lost entry is recomputed</text>')
 
     # ---- the session tree (M2) spans both planes ---------------------------------
     by0 = py1 + 26
@@ -285,10 +287,11 @@ def architecture(t):
     cy0 = ny1 + 28
     p.append(glass(a, L, cy0, 560, 108, rx=18))
     p.append(f'<text x="{L + 22}" y="{cy0 + 30}" class="eb">CONTROL PLANE</text>')
-    for i, label in enumerate(("etcd membership", "HRW routing", "operator · CRD", "quotas")):
+    for i, (label, st) in enumerate((("etcd membership", "shipped"), ("HRW routing", "shipped"),
+                                     ("operator · CRD", "shipped"), ("quotas: not enforced", "partial"))):
         x = L + 22 + (i % 2) * 268
         y = cy0 + 50 + (i // 2) * 32
-        p.append(mark(a, x + 8, y + 8, "shipped") + f'<text x="{x + 26}" y="{y + 13}" font-size="14.5" class="s">{label}</text>')
+        p.append(mark(a, x + 8, y + 8, st) + f'<text x="{x + 26}" y="{y + 13}" font-size="14.5" class="s">{label}</text>')
     px0 = L + 580
     p.append(glass(a, px0, cy0, R - px0, 108, rx=18, dashed=True))
     p.append(f'<text x="{px0 + 22}" y="{cy0 + 30}" class="eb">PEER NODES</text>')
