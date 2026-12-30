@@ -32,6 +32,7 @@ const (
 	clusterUIDAnnotation = "kvcache.io/cluster-uid"
 
 	conditionVolumesOwned = "AgentStateVolumesOwned"
+	conditionControlPlane = "ControlPlaneReady"
 
 	// Nothing wakes the operator up when a claim or pod is deleted.
 	heldRequeueInterval = 30 * time.Second

@@ -151,18 +151,23 @@ func (r *KVCacheClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}
 
 	// 6. Control-plane StatefulSet + headless Service.
-	cpSvc := DesiredControlPlaneService(&cluster)
-	if err := r.ensureOwned(ctx, &cluster, cpSvc, mergeService); err != nil {
+	liveCp := &appsv1.StatefulSet{}
+	if err := r.Get(ctx, client.ObjectKey{Namespace: cluster.Namespace, Name: childName(cluster.Name, "cp")}, liveCp); client.IgnoreNotFound(err) != nil {
 		return ctrl.Result{}, err
 	}
-	cpSts := DesiredControlPlaneStatefulSet(&cluster)
-	if err := r.ensureOwned(ctx, &cluster, cpSts, mergeStatefulSet); err != nil {
-		return ctrl.Result{}, err
+	if image := controlPlaneImage(&cluster, liveCp); image != "" {
+		if err := r.ensureOwned(ctx, &cluster, DesiredControlPlaneService(&cluster), mergeService); err != nil {
+			return ctrl.Result{}, err
+		}
+		if err := r.ensureOwned(ctx, &cluster, DesiredControlPlaneStatefulSet(&cluster, image), mergeStatefulSet); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
+	conditions := append(agentState, controlPlaneCondition(&cluster, liveCp))
 
 	// 7. Status — StatefulSet ReadyReplicas + etcd-backed counts when
 	//    available + the mTLS leaf NotAfter from step 1b.
-	if err := r.updateStatus(ctx, &cluster, sts, leafNotAfter, agentState); err != nil {
+	if err := r.updateStatus(ctx, &cluster, sts, leafNotAfter, conditions); err != nil {
 		logger.Error(err, "status update failed (non-fatal)")
 	}
 
@@ -191,6 +196,42 @@ func (r *KVCacheClusterReconciler) hasUnlabelledNodes(ctx context.Context, clust
 		}
 	}
 	return false, nil
+}
+
+// controlPlaneImage returns the image to run, or "" for no control plane. An
+// existing one keeps its image when the spec names none, so that it still gets
+// every other change. `live` has no containers when there is none.
+func controlPlaneImage(cluster *kvcachev1alpha1.KVCacheCluster, live *appsv1.StatefulSet) string {
+	if cp := cluster.Spec.ControlPlane; cp != nil && cp.Image != "" {
+		return cp.Image
+	}
+	for _, c := range live.Spec.Template.Spec.Containers {
+		if c.Name == cpContainerName {
+			return c.Image
+		}
+	}
+	return ""
+}
+
+// controlPlaneCondition describes the control plane. The Ready condition is
+// only about the nodes.
+func controlPlaneCondition(cluster *kvcachev1alpha1.KVCacheCluster, live *appsv1.StatefulSet) metav1.Condition {
+	c := metav1.Condition{Type: conditionControlPlane, Status: metav1.ConditionFalse}
+	image := controlPlaneImage(cluster, live)
+	if image == "" {
+		c.Reason = "ImageNotSpecified"
+		c.Message = "There is no control plane. Set spec.controlPlane.image; the node image does not contain one."
+		return c
+	}
+	want := *DesiredControlPlaneStatefulSet(cluster, image).Spec.Replicas
+	c.Reason = "BelowReplicaTarget"
+	if live.Status.ReadyReplicas == want {
+		c.Status, c.Reason = metav1.ConditionTrue, "AllReplicasReady"
+	}
+	if cp := cluster.Spec.ControlPlane; cp == nil || cp.Image == "" {
+		c.Message = "spec.controlPlane.image is not set. The control plane keeps the image " + image + "."
+	}
+	return c
 }
 
 // planAgentState decides whether the nodes keep agent session state on a
@@ -367,7 +408,7 @@ func (r *KVCacheClusterReconciler) updateStatus(
 	cluster *kvcachev1alpha1.KVCacheCluster,
 	sts *appsv1.StatefulSet,
 	mtlsLeafNotAfter time.Time,
-	agentState []metav1.Condition,
+	conditions []metav1.Condition,
 ) error {
 	// Re-fetch the StatefulSet so .Status fields reflect what the apps
 	// controller has reported (the `sts` we built is desired-state only).
@@ -408,10 +449,10 @@ func (r *KVCacheClusterReconciler) updateStatus(
 	// SetStatusCondition keeps the transition time of an unchanged condition.
 	newStatus.Conditions = append([]metav1.Condition{}, cluster.Status.Conditions...)
 	meta.SetStatusCondition(&newStatus.Conditions, readyCondition)
-	if len(agentState) == 1 {
+	if meta.FindStatusCondition(conditions, conditionVolumesOwned) == nil {
 		meta.RemoveStatusCondition(&newStatus.Conditions, conditionVolumesOwned)
 	}
-	for _, c := range agentState {
+	for _, c := range conditions {
 		meta.SetStatusCondition(&newStatus.Conditions, c)
 	}
 

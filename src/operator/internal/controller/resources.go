@@ -53,7 +53,9 @@ const (
 	// control-plane defaults (Phase H-2)
 	cpContainerName = "control-plane"
 	cpGrpcPortName  = "grpc"
-	cpGrpcPort      = int32(7100)
+	cpGrpcPort      = int32(7101)
+	cpHttpPortName  = "http" // /healthz, /readyz and /metrics
+	cpHttpPort      = int32(7100)
 	defaultCpReplicas = int32(3)
 )
 
@@ -533,6 +535,12 @@ func DesiredControlPlaneService(cluster *kvcachev1alpha1.KVCacheCluster) *corev1
 					TargetPort: intstr.FromInt(int(cpGrpcPort)),
 					Protocol:   corev1.ProtocolTCP,
 				},
+				{
+					Name:       cpHttpPortName,
+					Port:       cpHttpPort,
+					TargetPort: intstr.FromInt(int(cpHttpPort)),
+					Protocol:   corev1.ProtocolTCP,
+				},
 			},
 			PublishNotReadyAddresses: true,
 		},
@@ -540,18 +548,12 @@ func DesiredControlPlaneService(cluster *kvcachev1alpha1.KVCacheCluster) *corev1
 }
 
 // DesiredControlPlaneStatefulSet — the control-plane process. Defaults
-// to 3 replicas, leader-elected through etcd. Image defaults to the
-// node image (one repo, two binaries — Phase H-3 will split if needed).
-func DesiredControlPlaneStatefulSet(cluster *kvcachev1alpha1.KVCacheCluster) *appsv1.StatefulSet {
-	image := cluster.Spec.Image
+// to 3 replicas, leader-elected through etcd. The node image has no
+// control plane, so the caller chooses the image; see controlPlaneImage.
+func DesiredControlPlaneStatefulSet(cluster *kvcachev1alpha1.KVCacheCluster, image string) *appsv1.StatefulSet {
 	replicas := defaultCpReplicas
-	if cluster.Spec.ControlPlane != nil {
-		if cluster.Spec.ControlPlane.Image != "" {
-			image = cluster.Spec.ControlPlane.Image
-		}
-		if cluster.Spec.ControlPlane.Replicas > 0 {
-			replicas = cluster.Spec.ControlPlane.Replicas
-		}
+	if cluster.Spec.ControlPlane != nil && cluster.Spec.ControlPlane.Replicas > 0 {
+		replicas = cluster.Spec.ControlPlane.Replicas
 	}
 	labels := childLabelsFor(cluster, "control-plane")
 	cpName := childName(cluster.Name, "cp")
@@ -572,7 +574,8 @@ func DesiredControlPlaneStatefulSet(cluster *kvcachev1alpha1.KVCacheCluster) *ap
 		Command:         []string{"/usr/local/bin/cp"},
 		Args: []string{
 			"--etcd-endpoints=" + endpoints,
-			"--listen=:" + portStr(cpGrpcPort),
+			"--listen=:" + portStr(cpHttpPort),
+			"--grpc-listen=:" + portStr(cpGrpcPort),
 			"--tls-ca=" + mtlsMountPath + "/" + mtlsKeyCACert,
 			"--tls-cert=" + mtlsMountPath + "/" + mtlsKeyTLSCert,
 			"--tls-key=" + mtlsMountPath + "/" + mtlsKeyTLSKey,
@@ -586,10 +589,12 @@ func DesiredControlPlaneStatefulSet(cluster *kvcachev1alpha1.KVCacheCluster) *ap
 		},
 		Ports: []corev1.ContainerPort{
 			{Name: cpGrpcPortName, ContainerPort: cpGrpcPort, Protocol: corev1.ProtocolTCP},
+			{Name: cpHttpPortName, ContainerPort: cpHttpPort, Protocol: corev1.ProtocolTCP},
 		},
 		ReadinessProbe: &corev1.Probe{
 			ProbeHandler: corev1.ProbeHandler{
-				TCPSocket: &corev1.TCPSocketAction{Port: intstr.FromString(cpGrpcPortName)},
+				// Answers 200 once the process has reached etcd.
+				HTTPGet: &corev1.HTTPGetAction{Path: "/readyz", Port: intstr.FromString(cpHttpPortName)},
 			},
 			PeriodSeconds:    5,
 			TimeoutSeconds:   3,
