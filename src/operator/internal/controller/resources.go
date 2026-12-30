@@ -69,6 +69,9 @@ func labelsFor(cluster *kvcachev1alpha1.KVCacheCluster) map[string]string {
 	}
 }
 
+// componentLabel tells the pods of a cluster apart: node, etcd or control-plane.
+const componentLabel = "app.kubernetes.io/component"
+
 // childObjectMeta returns the standard ObjectMeta for any child resource:
 // scoped to the parent's namespace, named ``<cluster>-<suffix>``, labelled,
 // and tagged with an OwnerReference so deletion of the cluster cascades.
@@ -156,7 +159,7 @@ func DesiredHeadlessService(cluster *kvcachev1alpha1.KVCacheCluster) *corev1.Ser
 		ObjectMeta: childObjectMeta(cluster, "nodes"),
 		Spec: corev1.ServiceSpec{
 			ClusterIP: corev1.ClusterIPNone,
-			Selector:  labelsFor(cluster),
+			Selector:  childLabelsFor(cluster, "node"),
 			Ports: []corev1.ServicePort{
 				{
 					Name:       grpcPortName,
@@ -289,9 +292,11 @@ func DesiredStatefulSet(cluster *kvcachev1alpha1.KVCacheCluster, agentStateOnVol
 		Spec: appsv1.StatefulSetSpec{
 			Replicas:    &replicas,
 			ServiceName: childName(cluster.Name, "nodes"),
-			Selector:    &metav1.LabelSelector{MatchLabels: labels},
+			// Without the component label: Kubernetes does not allow the
+			// selector of an existing StatefulSet to change.
+			Selector: &metav1.LabelSelector{MatchLabels: labels},
 			Template: corev1.PodTemplateSpec{
-				ObjectMeta: metav1.ObjectMeta{Labels: labels},
+				ObjectMeta: metav1.ObjectMeta{Labels: childLabelsFor(cluster, "node")},
 				Spec: corev1.PodSpec{
 					ServiceAccountName: childName(cluster.Name, "sa"),
 					Containers:         []corev1.Container{container},
@@ -352,7 +357,7 @@ func hasClaimTemplate(sts *appsv1.StatefulSet, name string) bool {
 // the cluster-level label set).
 func childLabelsFor(cluster *kvcachev1alpha1.KVCacheCluster, role string) map[string]string {
 	out := labelsFor(cluster)
-	out["app.kubernetes.io/component"] = role
+	out[componentLabel] = role
 	return out
 }
 
