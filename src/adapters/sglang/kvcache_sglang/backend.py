@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from typing import Optional, Sequence, Set
 
-from kvcache_core import KVCacheConnector, compress_retrieve, compress_store
+from kvcache_core import KVCacheConnector, compress_retrieve, compress_store, retrieve
 
 from .async_load import AsyncLoadDriver
 
@@ -113,16 +113,7 @@ class SGLangKVBackend:
         """
         if self._compress:
             return compress_retrieve(self._cx, tokens, self._bytes_per_token)
-        hit = self._cx.lookup(tokens)
-        if hit is None:
-            return None
-        matched = int(hit.matched_tokens)
-        n_bytes = matched * self._bytes_per_token
-        buf = bytearray(n_bytes)
-        cid = self._cx.fetch(hit.handle, buf)
-        self._cx.wait(cid)
-        self._cx.release(hit.handle)
-        return bytes(buf)
+        return retrieve(self._cx, tokens, self._bytes_per_token)
 
     def drop(self, tokens: Sequence[int]) -> bool:
         """Best-effort hint that ``tokens`` are no longer hot.
@@ -218,15 +209,7 @@ class AsyncSGLangKVBackend:
         self._cx.seal(rsv.handle, tokens)
 
     def retrieve(self, tokens: Sequence[int]) -> Optional[bytes]:
-        hit = self._cx.lookup(tokens)
-        if hit is None:
-            return None
-        n_bytes = int(hit.matched_tokens) * self._bytes_per_token
-        buf = bytearray(n_bytes)
-        cid = self._cx.fetch(hit.handle, buf)
-        self._cx.wait(cid)
-        self._cx.release(hit.handle)
-        return bytes(buf)
+        return retrieve(self._cx, tokens, self._bytes_per_token)
 
     def drop(self, tokens: Sequence[int]) -> bool:
         del tokens

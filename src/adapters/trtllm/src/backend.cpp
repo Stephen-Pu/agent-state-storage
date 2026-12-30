@@ -170,7 +170,18 @@ TrtLlmKVCacheBackend::Retrieve(std::span<const uint32_t> tokens) {
     if (rc == KV_E_NOT_FOUND) return std::nullopt;
     if (rc != KV_OK) ThrowAbi("kv_lookup", rc);
 
-    std::vector<std::byte> buf(static_cast<std::size_t>(matched) * bytes_per_token_);
+    // Lookups match whole chunks; the value may have up to 15 tokens more. One
+    // whose length does not fit was written with another layout.
+    std::size_t stored = 0;
+    rc = kv_lookup_stored_bytes(impl_->ctx, handle, &stored);
+    if (rc != KV_OK || stored % bytes_per_token_ != 0 ||
+        stored / bytes_per_token_ < matched ||
+        stored / bytes_per_token_ >= matched + kChunkTokens) {
+        kv_release(impl_->ctx, handle);
+        if (rc != KV_OK) ThrowAbi("kv_lookup_stored_bytes", rc);
+        return std::nullopt;
+    }
+    std::vector<std::byte> buf(stored);
 
     kv_buffer_desc_t dst{};
     dst.addr     = buf.data();
@@ -182,6 +193,7 @@ TrtLlmKVCacheBackend::Retrieve(std::span<const uint32_t> tokens) {
     rc = kv_fetch(impl_->ctx, handle, nullptr, 0, dst, &cid);
     if (rc != KV_OK) {
         kv_release(impl_->ctx, handle);
+        if (rc == KV_E_NOT_FOUND) return std::nullopt;  // evicted since the lookup
         ThrowAbi("kv_fetch", rc);
     }
     rc = kv_wait(impl_->ctx, cid, 5000);
@@ -190,6 +202,7 @@ TrtLlmKVCacheBackend::Retrieve(std::span<const uint32_t> tokens) {
         ThrowAbi("kv_wait", rc);
     }
     kv_release(impl_->ctx, handle);
+    buf.resize(static_cast<std::size_t>(matched) * bytes_per_token_);
     return buf;
 }
 

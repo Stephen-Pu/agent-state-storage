@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from typing import Optional, Sequence, Set
 
-from kvcache_core import KVCacheConnector, compress_retrieve, compress_store
+from kvcache_core import KVCacheConnector, compress_retrieve, compress_store, retrieve
 
 from .async_load import AsyncLoadDriver
 
@@ -85,15 +85,7 @@ class TGIPrefixCache:
         """Load the cached KV for the matched prefix. None on miss."""
         if self._compress:
             return compress_retrieve(self._cx, input_ids, self._bytes_per_token)
-        hit = self._cx.lookup(input_ids)
-        if hit is None:
-            return None
-        n_bytes = int(hit.matched_tokens) * self._bytes_per_token
-        buf = bytearray(n_bytes)
-        cid = self._cx.fetch(hit.handle, buf)
-        self._cx.wait(cid)
-        self._cx.release(hit.handle)
-        return bytes(buf)
+        return retrieve(self._cx, input_ids, self._bytes_per_token)
 
     def evict(self, input_ids: Sequence[int]) -> bool:
         """Hint that ``input_ids`` are cold. No explicit Drop verb in the
@@ -158,15 +150,7 @@ class AsyncTGIPrefixCache:
         self._cx.seal(rsv.handle, input_ids)
 
     def load(self, input_ids: Sequence[int]) -> Optional[bytes]:
-        hit = self._cx.lookup(input_ids)
-        if hit is None:
-            return None
-        n_bytes = int(hit.matched_tokens) * self._bytes_per_token
-        buf = bytearray(n_bytes)
-        cid = self._cx.fetch(hit.handle, buf)
-        self._cx.wait(cid)
-        self._cx.release(hit.handle)
-        return bytes(buf)
+        return retrieve(self._cx, input_ids, self._bytes_per_token)
 
     def evict(self, input_ids: Sequence[int]) -> bool:
         del input_ids

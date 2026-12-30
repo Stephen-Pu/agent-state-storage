@@ -297,6 +297,8 @@ class KVCacheVllmConnector(KVConnectorBase_V1, SupportsHMA):  # type: ignore[mis
         """
         rid = self._request_id(request)
         tokens = self._request_tokens(request)
+        if self._async_driver is not None:
+            self._async_driver.cancel(rid)  # it uses the handle of the last answer
         n = self._inner.get_num_new_matched_tokens(
             rid, tokens, num_computed_tokens)
         if not (n > 0 and self._async_driver is not None):

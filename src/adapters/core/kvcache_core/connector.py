@@ -168,11 +168,21 @@ class KVCacheConnector:
             raise KVCacheError("kv_seal", rc)
 
     def fetch(self, handle: int, dst: bytearray) -> int:
-        """Pull bytes for an LPM-matched handle into ``dst``.
+        """Pull the first ``len(dst)`` bytes of the value into ``dst``.
 
-        Returns the completion id. Use :py:meth:`wait` to block on it (loopback
-        completes inline in MVP, so wait is a formality).
+        Raises ``ValueError`` if the value is shorter. Returns the completion id.
+        Use :py:meth:`wait` to block on it (loopback completes inline in MVP, so
+        wait is a formality).
         """
+        stored = self.stored_bytes(handle)
+        if stored < len(dst):
+            raise ValueError(f"the cached value has {stored} bytes, not {len(dst)}")
+        if stored > len(dst):  # the ABI copies whole values only
+            whole = bytearray(stored)
+            cid = self.fetch(handle, whole)
+            self.wait(cid)
+            dst[:] = memoryview(whole)[:len(dst)]
+            return cid
         n = len(dst)
         buf = (ctypes.c_uint8 * n).from_buffer(dst)
         slot = self._ffi.new("kv_buffer_desc_t*")

@@ -110,8 +110,7 @@ class AsyncLoadDriver:
         state = self._state.pop(request_id, None)
         if state is None:
             return None
-        if not state.future.done():
-            state.future.result()
+        state.future.result()  # raises if the fetch has failed
         return bytes(state.staging)
 
     def cancel(self, request_id: str) -> None:
