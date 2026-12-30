@@ -17,6 +17,7 @@ image:
 # ---- Etcd (LLD §7.2) ----
 etcd:
   # Set byoEtcd=true and supply `endpoints` to point at an existing etcd cluster.
+  # It must not serve another release: see "etcd" in the chart README.
   byoEtcd: false
   endpoints: []
   # Internal etcd (deployed by the chart when !byoEtcd).

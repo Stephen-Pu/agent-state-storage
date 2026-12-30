@@ -1,6 +1,8 @@
 // LLD §3.4 — Mutable buffer pool implementation.
 #include "ingest/mutable_buffer.h"
 
+#include <utility>
+
 namespace kvcache::node::ingest {
 
 MutableBufferPool::MutableBufferPool(tier::TierManager* tm, const Options& opts)
@@ -21,13 +23,43 @@ void MutableBufferPool::StopSweeper() {
 
 IngestHandle MutableBufferPool::Reserve(std::chrono::seconds ttl) {
     auto slot = tm_->AcquirePinnedSlot();
+    if (!slot) {
+        SweepOnce();
+        slot = tm_->AcquirePinnedSlot();
+    }
     if (!slot) return kInvalidIngestHandle;
+    if (ttl.count() == 0) ttl = opts_.default_ttl;
     const IngestHandle h = next_handle_.fetch_add(1, std::memory_order_relaxed);
-    const auto deadline  = std::chrono::steady_clock::now() +
-        (ttl.count() ? ttl : opts_.default_ttl);
     std::lock_guard lk(mu_);
-    active_[h] = Entry{*slot, deadline};
+    active_[h] = Entry{*slot, ttl, std::chrono::steady_clock::now() + ttl};
     return h;
+}
+
+bool MutableBufferPool::Renew(IngestHandle h) {
+    const auto now = std::chrono::steady_clock::now();
+    std::lock_guard lk(mu_);
+    auto it = active_.find(h);
+    if (it == active_.end() || it->second.deadline <= now) return false;
+    if (it->second.deadline != std::chrono::steady_clock::time_point::max()) {
+        it->second.deadline = now + it->second.ttl;
+    }
+    return true;
+}
+
+std::optional<IngestSlot> MutableBufferPool::Hold(IngestHandle h) {
+    std::lock_guard lk(mu_);
+    auto it = active_.find(h);
+    if (it == active_.end() || it->second.deadline <= std::chrono::steady_clock::now()) {
+        return std::nullopt;
+    }
+    it->second.deadline = std::chrono::steady_clock::time_point::max();
+    const tier::SlotDesc& d = it->second.slot;
+    return IngestSlot{d.addr, d.bytes, d.mr_key};
+}
+
+std::vector<IngestHandle> MutableBufferPool::TakeExpired() {
+    std::lock_guard lk(mu_);
+    return std::exchange(expired_, {});
 }
 
 std::optional<IngestSlot> MutableBufferPool::GetSlot(IngestHandle h) const {
@@ -67,6 +99,7 @@ void MutableBufferPool::SweepOnce() {
         for (auto it = active_.begin(); it != active_.end(); ) {
             if (it->second.deadline <= now) {
                 to_free.push_back(it->second.slot.id);
+                expired_.push_back(it->first);
                 it = active_.erase(it);
             } else {
                 ++it;

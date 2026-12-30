@@ -279,6 +279,86 @@ TEST_F(NodeDataFixture, ReservePublishSealLookupRoundTrip) {
     EXPECT_TRUE(s.ok()) << s.error_message();
 }
 
+// Clients that reserve slots and may never come back for them.
+class Reservations : public NodeDataFixture {
+   protected:
+    ::grpc::Status Reserve(uint32_t ttl_seconds, uint64_t* handle) {
+        ::grpc::ClientContext          c;
+        kvcache::proto::ReserveRequest req;
+        *req.mutable_locator() =
+            BuildLocator(tenant_id_, model_id_, RangeTokens(next_ += 100, 32), kBytes);
+        req.set_bytes(kBytes);
+        req.set_ttl_seconds(ttl_seconds);
+        kvcache::proto::ReserveResponse resp;
+        const auto s = stub_->Reserve(&c, req, &resp);
+        *handle = resp.server_handle();
+        if (s.ok()) open_.push_back(*handle);
+        return s;
+    }
+
+    // Takes every slot that is left.
+    void Exhaust(uint32_t ttl_seconds) {
+        uint64_t h = 0;
+        for (int i = 0; i < 10000; ++i) {
+            const auto s = Reserve(ttl_seconds, &h);
+            if (s.ok()) continue;
+            ASSERT_EQ(s.error_code(), ::grpc::StatusCode::RESOURCE_EXHAUSTED);
+            return;
+        }
+        FAIL() << "the slots do not run out";
+    }
+
+    ::grpc::Status Publish(uint64_t handle) {
+        ::grpc::ClientContext          c;
+        kvcache::proto::PublishRequest req;
+        req.set_server_handle(handle);
+        req.set_watermark(kBytes);
+        kvcache::proto::PublishResponse resp;
+        return stub_->Publish(&c, req, &resp);
+    }
+
+    void TearDown() override {
+        for (uint64_t h : open_) {
+            ::grpc::ClientContext          c;
+            kvcache::proto::ReleaseRequest req;
+            req.set_server_handle(h);
+            kvcache::proto::ReleaseResponse resp;
+            stub_->Release(&c, req, &resp);
+        }
+        NodeDataFixture::TearDown();
+    }
+
+    static constexpr uint64_t kBytes = 2048;
+    uint32_t                  next_  = 500000;
+    std::vector<uint64_t>     open_;
+};
+
+TEST_F(Reservations, ExpiredOnesMakeRoom) {
+    uint64_t lasting = 0, expired = 0, h = 0;
+    ASSERT_TRUE(Reserve(/*ttl_seconds=*/60, &lasting).ok());
+    uint64_t standard = 0;
+    ASSERT_TRUE(Reserve(/*ttl_seconds=*/0, &standard).ok());
+    ASSERT_TRUE(Reserve(/*ttl_seconds=*/1, &expired).ok());
+    Exhaust(/*ttl_seconds=*/1);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    EXPECT_TRUE(Reserve(60, &h).ok());
+    EXPECT_FALSE(Publish(expired).ok());
+    EXPECT_TRUE(Publish(lasting).ok());
+    EXPECT_TRUE(Publish(standard).ok()) << "0 is the default of 5 minutes";
+}
+
+TEST_F(Reservations, PublishingKeepsOneAlive) {
+    uint64_t used = 0, h = 0;
+    ASSERT_TRUE(Reserve(/*ttl_seconds=*/2, &used).ok());
+    Exhaust(/*ttl_seconds=*/1);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+    ASSERT_TRUE(Publish(used).ok());
+    std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+    EXPECT_TRUE(Reserve(60, &h).ok());
+    EXPECT_TRUE(Publish(used).ok());
+}
+
 // Phase M-3 A — distinct (tenant, model) pairs in two RPCs cause the
 // service to lazily open two distinct kv_ctx_t entries. Verifies the
 // per-(tenant_hash, model_hash) cache actually partitions identity.

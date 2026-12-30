@@ -26,6 +26,7 @@
 #include <optional>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 
 #include "tier/tier_manager.h"
 
@@ -53,13 +54,24 @@ class MutableBufferPool {
     MutableBufferPool(const MutableBufferPool&)            = delete;
     MutableBufferPool& operator=(const MutableBufferPool&) = delete;
 
-    // Reserve a new ingest handle. Returns kInvalidIngestHandle if the
-    // pinned-tier pool is exhausted.
+    // Reserve a new ingest handle, which expires when it is not renewed for
+    // `ttl` (zero: default_ttl). Returns kInvalidIngestHandle if the
+    // pinned-tier pool is exhausted, even without what has expired.
     IngestHandle Reserve(std::chrono::seconds ttl = std::chrono::seconds::zero());
 
     // Look up the slot for an outstanding handle. Returns nullopt if the
     // handle is unknown (released, aborted, or never issued).
     std::optional<IngestSlot> GetSlot(IngestHandle h) const;
+
+    // Start the ttl again. False if the handle is gone or has expired.
+    bool Renew(IngestHandle h);
+
+    // Like GetSlot, and from now on the handle does not expire: the slot is
+    // the caller's until Release. nullopt if it is gone or has expired.
+    std::optional<IngestSlot> Hold(IngestHandle h);
+
+    // The handles swept since the last call, for whoever keeps state by handle.
+    std::vector<IngestHandle> TakeExpired();
 
     // Caller-side abort or post-seal release. Returns true if the handle was
     // active and is now gone.
@@ -74,7 +86,8 @@ class MutableBufferPool {
    private:
     struct Entry {
         tier::SlotDesc slot;
-        std::chrono::steady_clock::time_point deadline;
+        std::chrono::seconds                  ttl;
+        std::chrono::steady_clock::time_point deadline;  // max(): held
     };
 
     void SweeperLoop();
@@ -83,6 +96,7 @@ class MutableBufferPool {
     Options              opts_;
     mutable std::mutex   mu_;
     std::unordered_map<IngestHandle, Entry> active_;
+    std::vector<IngestHandle>               expired_;
     std::atomic<IngestHandle> next_handle_{1};
 
     std::atomic<bool>    stop_{false};

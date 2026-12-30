@@ -42,9 +42,13 @@ def ports(container):
     return {p["name"]: p["containerPort"] for p in container["ports"]}
 
 
-def state_dir(pod):
+def flag(pod, name):
     args = pod["containers"][0].get("args", [])
-    return args[args.index("--state-dir") + 1] if "--state-dir" in args else None
+    return args[args.index(name) + 1] if name in args else None
+
+
+def state_dir(pod):
+    return flag(pod, "--state-dir")
 
 
 def volume_at(pod, path):
@@ -53,6 +57,39 @@ def volume_at(pod, path):
         if m["mountPath"] == path:
             return next(v for v in pod["volumes"] if v["name"] == m["name"])
     return None
+
+
+class Cluster(unittest.TestCase):
+    """A node registers only if it gets all three flags."""
+
+    def test_nodes_register_in_etcd(self):
+        pod = node_pod()
+        etcd = flag(pod, "--etcd-endpoints")
+        self.assertEqual(etcd, ",".join(f"rel-etcd-{i}.rel-etcd:2379" for i in range(3)))
+        # The control plane watches the same etcd for the nodes.
+        self.assertIn(f"--etcd-endpoints={etcd}", cp_container()["args"])
+
+        env = {e["name"]: e for e in pod["containers"][0]["env"]}
+        for name, field in [("--node-id", "spec.nodeName"), ("--advertise-host", "status.podIP")]:
+            value = flag(pod, name)
+            self.assertRegex(value or "", r"^\$\(\w+\)$", name)
+            source = env[value[2:-1]]["valueFrom"]["fieldRef"]["fieldPath"]
+            self.assertEqual(source, field)
+
+    def test_nodes_do_not_forward_cached_kv(self):
+        # Most lookups would go to another node than the write did.
+        env = {e["name"]: e.get("value") for e in node_pod()["containers"][0]["env"]}
+        self.assertEqual(env.get("KVCACHE_KV_FORWARDING"), "off")
+
+    def test_nodes_can_resolve_the_names_of_etcd(self):
+        # With the network of the host, the default policy skips the cluster's DNS.
+        pod = node_pod()
+        self.assertTrue(pod["hostNetwork"])
+        self.assertEqual(pod.get("dnsPolicy"), "ClusterFirstWithHostNet")
+
+    def test_nodes_use_an_external_etcd(self):
+        pod = node_pod("etcd.byoEtcd=true", "etcd.endpoints={a:2379,b:2379}")
+        self.assertEqual(flag(pod, "--etcd-endpoints"), "a:2379,b:2379")
 
 
 class AgentState(unittest.TestCase):
@@ -146,7 +183,7 @@ class Ports(unittest.TestCase):
     def test_node(self):
         c = node_pod("node.state.enabled=false")["containers"][0]
         self.assertEqual(ports(c), {"grpc": 7000, "metrics": 9090})
-        self.assertEqual(c["args"], ["--grpc-port", "7000", "--metrics-port", "9090"])
+        self.assertEqual(c["args"][:4], ["--grpc-port", "7000", "--metrics-port", "9090"])
 
     def test_control_plane(self):
         c = cp_container()

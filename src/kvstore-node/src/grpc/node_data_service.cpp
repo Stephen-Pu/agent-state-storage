@@ -644,7 +644,7 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
 
     kv_handle_t      h    = 0;
     kv_buffer_desc_t slot{};
-    int rc = kv_reserve(ctx, &loc, request->bytes(), &h, &slot);
+    int rc = kv_reserve_ttl(ctx, &loc, request->bytes(), request->ttl_seconds(), &h, &slot);
     if (rc != KV_OK) {
         // Phase G-4 — pinned-pool NOMEM is a transient backpressure
         // signal, not a permanent failure. Attach a `retry-after-ms`
