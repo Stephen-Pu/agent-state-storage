@@ -44,6 +44,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include <grpcpp/security/credentials.h>
+
 #include "kvcache/kv_abi.h"
 #include "node.grpc.pb.h"
 
@@ -84,14 +86,11 @@ class NodeDataServiceImpl final : public kvcache::proto::NodeData::Service {
 
     // Phase N-2 — install mTLS material the service should use when
     // it dials peers for cross-node forwarding. When unset (default)
-    // GetPeerStub falls back to InsecureChannelCredentials. The PEM
-    // material is COPIED into the service so callers can free their
-    // buffers. SetSslTargetNameOverride is what the cert's SAN /
+    // GetPeerStub falls back to InsecureChannelCredentials. See
+    // PeerCredentials. SetSslTargetNameOverride is what the cert's SAN /
     // CN must match — operators emit one cluster-wide leaf so all
     // peers present the same identity.
-    void EnableMtlsClient(std::string ca_pem,
-                           std::string cert_pem,
-                           std::string key_pem,
+    void EnableMtlsClient(std::shared_ptr<::grpc::ChannelCredentials> creds,
                            std::string ssl_target_name_override);
 
     // Phase N-3 — when enabled, the Lookup / Reserve / Seal handlers
@@ -259,12 +258,10 @@ class NodeDataServiceImpl final : public kvcache::proto::NodeData::Service {
     // Phase K-8 — set by EnableSketchPublishing.
     cluster::BloomPublisher*                 publisher_ = nullptr;
 
-    // Phase N-2 — mTLS material for outbound peer dials. Empty when
+    // Phase N-2 — mTLS credentials for outbound peer dials. Null when
     // EnableMtlsClient was never called; in that case GetPeerStub
     // falls back to InsecureChannelCredentials.
-    std::string                              peer_tls_ca_;
-    std::string                              peer_tls_cert_;
-    std::string                              peer_tls_key_;
+    std::shared_ptr<::grpc::ChannelCredentials> peer_creds_;
     std::string                              peer_tls_ssl_target_override_;
 
     // Phase N-3 — atomic so handler reads don't need to acquire mu_.

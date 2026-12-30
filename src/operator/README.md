@@ -57,7 +57,10 @@ Phase H-4 landed:
 - mTLS leaf rotation (~90-day validity, regenerated when <1/3 of
   the lifetime remains; CA stable across rotations).
   `.status.mtlsCertNotAfter` surfaces the next expiry. Reconcile
-  rotates via a 6h RequeueAfter tick.
+  rotates via a 6h RequeueAfter tick. The nodes read the mounted files
+  every 30 seconds and use the new certificate for new connections, so
+  they need no restart. Kubernetes updates the mounted files a minute or
+  so after the Secret. Open connections go on with the old certificate.
 - Operator-side `TenantPublisher` writes validated KVCacheTenant
   specs to `/kvcache/tenants/<cluster>/<tenant_id>` in the
   per-cluster etcd; kvstore-node and the CP watch that prefix for

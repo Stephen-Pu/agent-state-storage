@@ -22,7 +22,9 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
+#include <functional>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -34,6 +36,7 @@
 
 using kvcache::node::grpc_server::GrpcServer;
 using kvcache::node::grpc_server::NodeDataServiceImpl;
+using kvcache::node::grpc_server::PeerCredentials;
 using kvcache::proto::NodeData;
 
 namespace {
@@ -222,9 +225,10 @@ TEST_F(GrpcTlsFixture, InsecureClientFails) {
                       std::chrono::seconds(2));
     kvcache::proto::LookupRequest req;
     req.set_tenant_id("tls-tenant");
+    req.add_tokens(1);
     kvcache::proto::LookupResponse resp;
     auto s = stub->Lookup(&ctx, req, &resp);
-    EXPECT_FALSE(s.ok())
+    EXPECT_EQ(s.error_code(), ::grpc::StatusCode::UNAVAILABLE)
         << "insecure client should be rejected by the TLS listener";
 }
 
@@ -250,9 +254,10 @@ TEST_F(GrpcTlsFixture, ClientWithDifferentCaIsRejected) {
                       std::chrono::seconds(2));
     kvcache::proto::LookupRequest req;
     req.set_tenant_id("tls-tenant");
+    req.add_tokens(1);
     kvcache::proto::LookupResponse resp;
     auto s = stub->Lookup(&ctx, req, &resp);
-    EXPECT_FALSE(s.ok())
+    EXPECT_EQ(s.error_code(), ::grpc::StatusCode::UNAVAILABLE)
         << "client cert signed by a different CA should be rejected";
 
     std::system(("rm -rf " + other).c_str());
@@ -309,11 +314,6 @@ TEST_F(GrpcTlsFixture, EnableMtlsClientWithBogusMaterialFailsHandshake) {
     // SSL-credentialed dial it builds collapses. The TLS fixture's
     // own server is the dial target; we just need to observe the
     // failure-mode flip.
-    svc_->EnableMtlsClient(/*ca=*/"-----BEGIN CERTIFICATE-----\nBOGUS\n",
-                           /*cert=*/"-----BEGIN CERTIFICATE-----\nBOGUS\n",
-                           /*key=*/"-----BEGIN PRIVATE KEY-----\nBOGUS\n",
-                           /*target_override=*/"kvcache-test-server");
-
     // Build a stub that mirrors what GetPeerStub would build with
     // that bogus material — we can't reach GetPeerStub directly
     // without a NodeDirectory, but the failure mode is identical.
@@ -321,6 +321,8 @@ TEST_F(GrpcTlsFixture, EnableMtlsClientWithBogusMaterialFailsHandshake) {
     sopts.pem_root_certs  = "-----BEGIN CERTIFICATE-----\nBOGUS\n";
     sopts.pem_cert_chain  = "-----BEGIN CERTIFICATE-----\nBOGUS\n";
     sopts.pem_private_key = "-----BEGIN PRIVATE KEY-----\nBOGUS\n";
+    svc_->EnableMtlsClient(::grpc::SslCredentials(sopts),
+                           /*target_override=*/"kvcache-test-server");
     ::grpc::ChannelArguments cargs;
     cargs.SetSslTargetNameOverride("kvcache-test-server");
     auto channel = ::grpc::CreateCustomChannel(
@@ -545,4 +547,180 @@ TEST_F(GrpcTlsFixture, HandleOwnershipRejectsForeignCn) {
     }
 
     svc_->EnableTenantCertBinding(false);
+}
+
+namespace {
+
+// Tells which certificate the other side presented on this connection.
+std::string PeerCert(const ::grpc::AuthContext& auth) {
+    const auto v = auth.FindPropertyValues("x509_pem_cert");
+    return v.empty() ? "" : std::string(v[0].data(), v[0].size());
+}
+
+// Records the certificate of each caller.
+class RecordingService final : public NodeData::Service {
+   public:
+    ::grpc::Status Lookup(::grpc::ServerContext* ctx, const kvcache::proto::LookupRequest*,
+                          kvcache::proto::LookupResponse*) override {
+        caller_cert = PeerCert(*ctx->auth_context());
+        return ::grpc::Status::OK;
+    }
+    std::string caller_cert;
+};
+
+// TLS files as Kubernetes mounts them from a Secret: links into a directory
+// that is replaced as a whole when the Secret changes.
+class TlsRenewal : public ::testing::Test {
+   protected:
+    void SetUp() override {
+        if (!OpensslAvailable()) GTEST_SKIP() << "openssl(1) not on PATH";
+        const char* tmp = std::getenv("TMPDIR");
+        std::string buf = std::string(tmp ? tmp : "/tmp") + "/kvcache-renew-XXXXXX";
+        ASSERT_NE(mkdtemp(buf.data()), nullptr);
+        dir_ = buf;
+        Sh("openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj /CN=ca -keyout " + dir_ +
+           "/ca.key -out " + dir_ + "/ca.crt");
+        Issue("v1");
+        Issue("v2");
+        Publish("v1");
+        for (const char* f : {"ca.crt", "tls.crt", "tls.key"}) {
+            Sh("mkdir -p " + dir_ + "/mount && ln -s ../..data/" + f + " " + dir_ + "/mount/" + f);
+        }
+    }
+    void TearDown() override {
+        server_.reset();
+        if (!dir_.empty()) std::filesystem::remove_all(dir_);
+    }
+
+    void Issue(const std::string& v) {
+        const std::string d = dir_ + "/" + v;
+        Sh("mkdir " + d + " && cp " + dir_ + "/ca.crt " + d + "/ca.crt");
+        Sh("openssl req -newkey rsa:2048 -nodes -subj /CN=node -keyout " + d + "/tls.key -out " + d +
+           "/tls.csr");
+        Sh("openssl x509 -req -in " + d + "/tls.csr -CA " + dir_ + "/ca.crt -CAkey " + dir_ +
+           "/ca.key -CAcreateserial -days 30 -out " + d + "/tls.crt");
+    }
+    void Publish(const std::string& v) {
+        std::filesystem::create_symlink(v, dir_ + "/..next");
+        std::filesystem::rename(dir_ + "/..next", dir_ + "/..data");
+    }
+    std::string Cert(const std::string& v) const { return SlurpFile(dir_ + "/" + v + "/tls.crt"); }
+    std::string Mount(const std::string& f) const { return dir_ + "/mount/" + f; }
+
+    void StartServer() {
+        GrpcServer::Options o;
+        o.bind_host         = "127.0.0.1";
+        o.port              = 0;
+        o.tls_ca_pem_path   = Mount("ca.crt");
+        o.tls_cert_pem_path = Mount("tls.crt");
+        o.tls_key_pem_path  = Mount("tls.key");
+        o.tls_refresh_sec   = 1;
+        server_ = std::make_unique<GrpcServer>(o, &service_);
+    }
+    std::shared_ptr<::grpc::ChannelCredentials> StaticClient(const std::string& v) const {
+        ::grpc::SslCredentialsOptions o;
+        o.pem_root_certs  = SlurpFile(dir_ + "/" + v + "/ca.crt");
+        o.pem_cert_chain  = Cert(v);
+        o.pem_private_key = SlurpFile(dir_ + "/" + v + "/tls.key");
+        return ::grpc::SslCredentials(o);
+    }
+    // Always a connection of its own, never one that an earlier stub opened.
+    std::unique_ptr<NodeData::Stub> Connect(std::shared_ptr<::grpc::ChannelCredentials> creds) const {
+        ::grpc::ChannelArguments args;
+        args.SetSslTargetNameOverride("node");
+        args.SetInt(GRPC_ARG_USE_LOCAL_SUBCHANNEL_POOL, 1);
+        return NodeData::NewStub(::grpc::CreateCustomChannel(
+            "127.0.0.1:" + std::to_string(server_->BoundPort()), creds, args));
+    }
+    // The certificate the server presents, or the error.
+    static std::string Call(NodeData::Stub& stub) {
+        ::grpc::ClientContext ctx;
+        ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(5));
+        kvcache::proto::LookupResponse resp;
+        const auto s = stub.Lookup(&ctx, {}, &resp);
+        return s.ok() ? PeerCert(*ctx.auth_context()) : s.error_message();
+    }
+    static bool Within10s(const std::function<bool()>& done) {
+        for (int i = 0; i < 50; ++i) {
+            if (done()) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        }
+        return done();
+    }
+
+    std::string                 dir_;
+    RecordingService            service_;
+    std::unique_ptr<GrpcServer> server_;
+};
+
+}  // namespace
+
+TEST_F(TlsRenewal, ServerPresentsTheRenewedCertificate) {
+    StartServer();
+    ASSERT_TRUE(server_->Ok()) << server_->error();
+    auto before = Connect(StaticClient("v1"));
+    ASSERT_EQ(Call(*before), Cert("v1"));
+
+    Publish("v2");
+    EXPECT_TRUE(Within10s([&] { return Call(*Connect(StaticClient("v1"))) == Cert("v2"); }));
+    // The open connection goes on.
+    EXPECT_EQ(Call(*before), Cert("v1"));
+}
+
+TEST_F(TlsRenewal, NodePresentsTheRenewedCertificateToItsPeers) {
+    StartServer();
+    ASSERT_TRUE(server_->Ok()) << server_->error();
+    std::string err;
+    auto creds = PeerCredentials(Mount("ca.crt"), Mount("tls.crt"), Mount("tls.key"), 1, &err);
+    ASSERT_NE(creds, nullptr) << err;
+    Call(*Connect(creds));
+    ASSERT_EQ(service_.caller_cert, Cert("v1"));
+
+    Publish("v2");
+    EXPECT_TRUE(Within10s([&] {
+        Call(*Connect(creds));
+        return service_.caller_cert == Cert("v2");
+    }));
+}
+
+// A certificate that cannot work is an error at the start, not at the first
+// connection.
+TEST_F(TlsRenewal, RefusesUnusableFiles) {
+    const std::string other = dir_ + "/other.key", junk = dir_ + "/junk";
+    Sh("openssl genrsa -out " + other + " 2048 && echo junk > " + junk);
+    const std::string ca = Mount("ca.crt"), cert = Mount("tls.crt"), key = Mount("tls.key");
+    const std::string cases[][3] = {{ca, cert, other}, {ca, junk, key},           {ca, cert, junk},
+                                    {junk, cert, key}, {ca, dir_ + "/none", key}, {dir_ + "/none", cert, key}};
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c[0] + " " + c[1] + " " + c[2]);
+        GrpcServer::Options o;
+        o.bind_host         = "127.0.0.1";
+        o.port              = 0;
+        o.tls_ca_pem_path   = c[0];
+        o.tls_cert_pem_path = c[1];
+        o.tls_key_pem_path  = c[2];
+        GrpcServer server(o, &service_);
+        EXPECT_FALSE(server.Ok());
+        EXPECT_FALSE(server.error().empty());
+        std::string err;
+        EXPECT_EQ(PeerCredentials(c[0], c[1], c[2], 1, &err), nullptr);
+        EXPECT_FALSE(err.empty());
+    }
+}
+
+// Renewed files that do not fit together stop new connections, but only until
+// they are repaired, and not the open ones.
+TEST_F(TlsRenewal, RecoversFromUnusableRenewal) {
+    StartServer();
+    ASSERT_TRUE(server_->Ok()) << server_->error();
+    auto before = Connect(StaticClient("v1"));
+    ASSERT_EQ(Call(*before), Cert("v1"));
+    Sh("cp -R " + dir_ + "/v2 " + dir_ + "/bad && cp " + dir_ + "/v1/tls.key " + dir_ + "/bad/tls.key");
+
+    Publish("bad");
+    EXPECT_TRUE(Within10s([&] { return Call(*Connect(StaticClient("v1"))) != Cert("v1"); }));
+    EXPECT_EQ(Call(*before), Cert("v1"));
+
+    Publish("v2");
+    EXPECT_TRUE(Within10s([&] { return Call(*Connect(StaticClient("v1"))) == Cert("v2"); }));
 }
