@@ -12,10 +12,13 @@
 
 #include "persist/append_record.h"
 #include "persist/read_file.h"
+#include "persist/torn_tail.h"
 
 namespace kvcache::node::session {
 
 namespace {
+
+constexpr std::size_t kMinRecord = 12;  // length, count, checksum
 
 uint32_t Crc32(const uint8_t* p, std::size_t n) {
     uint32_t c = 0xFFFFFFFFu;
@@ -56,31 +59,32 @@ std::string EncodeRecord(const std::vector<Mutation>& batch) {
     return rec;
 }
 
-// Decode one record body [n .. last value byte]. False if malformed.
-bool DecodeBody(const uint8_t* p, std::size_t n, std::vector<Mutation>* out) {
-    if (n < 4) return false;
+// Decode the record body [n .. last value byte] at `p`, which ends within `n`
+// bytes. Returns its length, or 0 if it is malformed.
+std::size_t DecodeBody(const uint8_t* p, std::size_t n, std::vector<Mutation>* out) {
+    if (n < 4) return 0;
     const uint32_t count = GetU32(p);
     std::size_t off = 4;
     out->clear();
     for (uint32_t i = 0; i < count; ++i) {
-        if (off + 1 + 4 > n) return false;
+        if (off + 1 + 4 > n) return 0;
         Mutation m;
         const uint8_t op = p[off++];
-        if (op != Mutation::kPut && op != Mutation::kDel) return false;
+        if (op != Mutation::kPut && op != Mutation::kDel) return 0;
         m.op = static_cast<Mutation::Op>(op);
         const uint32_t klen = GetU32(p + off);
         off += 4;
-        if (klen > n - off || n - off - klen < 4) return false;
+        if (klen > n - off || n - off - klen < 4) return 0;
         m.key.assign(reinterpret_cast<const char*>(p + off), klen);
         off += klen;
         const uint32_t vlen = GetU32(p + off);
         off += 4;
-        if (vlen > n - off) return false;
+        if (vlen > n - off) return 0;
         m.value.assign(reinterpret_cast<const char*>(p + off), vlen);
         off += vlen;
         out->push_back(std::move(m));
     }
-    return off == n;
+    return off;
 }
 
 bool WriteAll(int fd, const char* p, std::size_t n, std::string* err) {
@@ -146,32 +150,28 @@ std::unique_ptr<OrderedLogStore> OrderedLogStore::Open(const std::string& path, 
 
     std::size_t off = 0;
     std::vector<Mutation> batch;
-    while (buf.size() - off >= 12) {
-        const std::size_t remaining = buf.size() - off;
-        const uint32_t rec_len      = GetU32(buf.data() + off);
-        bool ok = rec_len >= 12 && rec_len <= remaining;
-        if (ok) {
-            const uint8_t* body    = buf.data() + off + 4;
-            const std::size_t blen = rec_len - 8;
-            ok = Crc32(body, blen) == GetU32(buf.data() + off + rec_len - 4) &&
-                 DecodeBody(body, blen, &batch);
-        }
-        if (!ok) {
-            const bool torn_tail =
-                rec_len > remaining || (rec_len >= 12 && rec_len == remaining) ||
-                std::all_of(buf.begin() + static_cast<std::ptrdiff_t>(off), buf.end(),
-                            [](uint8_t b) { return b == 0; });
-            if (!torn_tail) {
+    while (buf.size() - off >= kMinRecord) {
+        const uint32_t rec_len = GetU32(buf.data() + off);
+        const uint8_t* body    = buf.data() + off + 4;
+        // The checksum does not cover the length, but the body has one of its
+        // own, so a damaged length does not make the record unreadable.
+        const std::size_t blen = DecodeBody(body, buf.size() - off - 8, &batch);
+        if (blen == 0 || Crc32(body, blen) != GetU32(body + blen)) {
+            if (!persist::IsTornTail(buf, off, rec_len, kMinRecord)) {
                 if (err) {
                     *err = path + " is corrupt at offset " + std::to_string(off) +
-                           " with complete records after it; refusing to truncate";
+                           " with more data after it; refusing to truncate";
                 }
                 return nullptr;
             }
             break;
         }
+        if (rec_len != blen + 8) {
+            std::fprintf(stderr, "%s: the record at offset %zu has a damaged length; its content is intact\n",
+                         path.c_str(), off);
+        }
         s->ApplyToMapLocked(batch);
-        off += rec_len;
+        off += blen + 8;
     }
     if (off < buf.size()) {
         if (::ftruncate(s->fd_, static_cast<off_t>(off)) != 0) {
