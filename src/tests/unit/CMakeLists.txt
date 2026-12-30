@@ -521,7 +521,8 @@ if(KVCACHE_HAVE_GRPC)
     # on PATH, but still gets built so the credentials surface stays
     # compile-tested.
     kvcache_add_test(test_grpc_server_tls
-                      grpc/grpc_server_tls_test.cpp)
+                      grpc/grpc_server_tls_test.cpp
+                      tls_test_main.cpp)
     target_link_libraries(test_grpc_server_tls PRIVATE
         kvstore_node_grpc
         kvcache
@@ -531,7 +532,8 @@ if(KVCACHE_HAVE_GRPC)
 
     # M1 — agentstate.v1 service over an in-process gRPC server.
     kvcache_add_test(test_agent_state_service
-                      session/agent_state_service_test.cpp)
+                      session/agent_state_service_test.cpp
+                      tls_test_main.cpp)
     target_link_libraries(test_agent_state_service PRIVATE
         kvstore_node_grpc
         kvcache

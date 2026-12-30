@@ -79,7 +79,7 @@ bool TryFlag(int& i, int argc, char** argv,
 
 }  // namespace
 
-int main(int argc, char** argv) {
+int Run(int argc, char** argv) {
     kvcache::node::runtime::NodeRuntime::Options o;
     std::string grpc_port_s    = "7000";
     std::string metrics_port_s = "9090";
@@ -451,4 +451,13 @@ int main(int argc, char** argv) {
     kv_ctx_close(ctx);
 #endif
     return 0;
+}
+
+int main(int argc, char** argv) {
+    const int rc = Run(argc, argv);
+    // Everything is stopped, closed and synced here. Leave without the exit
+    // handlers of libraries: gRPC threads that are still ending use the state
+    // that OpenSSL frees there, which crashed the process now and then.
+    std::fflush(nullptr);
+    std::_Exit(rc);
 }
