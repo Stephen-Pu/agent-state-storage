@@ -51,7 +51,8 @@ type KVCacheClusterReconciler struct {
 	// StatefulSet-only status path.
 	Members MemberCounter
 
-	// APIReader reads claims and pods past the cache. Nil falls back to Client.
+	// APIReader checks claims, pods and takeover requests past the cache.
+	// Nil falls back to Client.
 	APIReader client.Reader
 }
 
@@ -67,6 +68,9 @@ func (r *KVCacheClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	var cluster kvcachev1alpha1.KVCacheCluster
 	if err := r.Get(ctx, req.NamespacedName, &cluster); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	if !cluster.DeletionTimestamp.IsZero() {
+		return ctrl.Result{}, nil
 	}
 
 	// 1. ServiceAccount
@@ -109,6 +113,10 @@ func (r *KVCacheClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	held := false
 	if onVolume {
 		owned, err := r.ownAgentStateVolumes(ctx, &cluster, live)
+		if err == errTakeoverChanged {
+			// Replan with the new cluster before touching the StatefulSet.
+			return ctrl.Result{Requeue: true}, nil
+		}
 		if err != nil {
 			return ctrl.Result{}, err
 		}
