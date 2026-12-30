@@ -57,7 +57,7 @@ it's completing Seals; the headroom for traffic bursts is gone.
 
 1. Confirm it's sustained, not a momentary burst:
    ```bash
-   kubectl exec -n {ns} {node-pod} -- curl -s localhost:8080/metrics \
+   kubectl get --raw /api/v1/namespaces/{ns}/pods/{node-pod}:9090/proxy/metrics \
      | grep kv_pinned_tier_slots
    ```
    You should see `slots_in_use` very close to `slots_total`.
@@ -107,7 +107,7 @@ point of the KV cache.
 
 1. Pull the current snapshot:
    ```bash
-   kubectl exec -n {ns} {node-pod} -- curl -s localhost:8080/metrics \
+   kubectl get --raw /api/v1/namespaces/{ns}/pods/{node-pod}:9090/proxy/metrics \
      | grep -E "kv_reserve_(nomem|invalid)_total|kv_pinned_tier_slots"
    ```
 2. If `slots_in_use == slots_total`, the pool is saturated — this

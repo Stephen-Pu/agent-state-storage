@@ -21,9 +21,15 @@ spec:
         - name: kvstore-node
           image: {{ include "kvcache.nodeImage" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          {{- if .Values.node.state.enabled }}
-          args: ["--state-dir", "/var/lib/kvcache-state"]
-          {{- end }}
+          args:
+            - "--grpc-port"
+            - "7000"
+            - "--metrics-port"
+            - "9090"
+            {{- if .Values.node.state.enabled }}
+            - "--state-dir"
+            - "/var/lib/kvcache-state"
+            {{- end }}
           env:
             - name: NODE_NAME
               valueFrom: { fieldRef: { fieldPath: spec.nodeName } }
@@ -42,8 +48,8 @@ spec:
             - name: KVCACHE_NIXL_BACKEND
               value: "{{ .Values.node.nixlBackend }}"
           ports:
-            - { name: grpc, containerPort: 9091 }
-            - { name: metrics, containerPort: 8080 }
+            - { name: grpc, containerPort: 7000 }
+            - { name: metrics, containerPort: 9090 }
           securityContext:
             capabilities:
               add: ["IPC_LOCK"]   # pinned memory mlock
