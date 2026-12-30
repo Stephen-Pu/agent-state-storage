@@ -6,8 +6,8 @@
 //   2. ConfigMap       (cluster identity, NIXL backend, tier sizes,
 //                       etcd endpoints — rendered as YAML)
 //   3. Headless Service (per-pod DNS for the StatefulSet pods)
-//   4. StatefulSet     (kvstore-node replicas; per-pod PVC for NVMe
-//                       when configured)
+//   4. StatefulSet     (kvstore-node replicas; per-pod PVCs for agent
+//                       session state, and for NVMe when configured)
 //
 // Each resource is built by a pure function in resources.go and applied
 // via the "ensure" loop below: GET → if absent CREATE, else PATCH the
@@ -21,12 +21,15 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"reflect"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -89,7 +92,11 @@ func (r *KVCacheClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}
 
 	// 4. StatefulSet (kvstore-node)
-	sts := DesiredStatefulSet(&cluster)
+	agentState, err := r.planAgentState(ctx, &cluster)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	sts := DesiredStatefulSet(&cluster, agentState.Status == metav1.ConditionTrue)
 	if err := r.ensureOwned(ctx, &cluster, sts, mergeStatefulSet); err != nil {
 		return ctrl.Result{}, err
 	}
@@ -118,7 +125,7 @@ func (r *KVCacheClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 
 	// 7. Status — StatefulSet ReadyReplicas + etcd-backed counts when
 	//    available + the mTLS leaf NotAfter from step 1b.
-	if err := r.updateStatus(ctx, &cluster, sts, leafNotAfter); err != nil {
+	if err := r.updateStatus(ctx, &cluster, sts, leafNotAfter, agentState); err != nil {
 		logger.Error(err, "status update failed (non-fatal)")
 	}
 
@@ -127,6 +134,40 @@ func (r *KVCacheClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	// far below the leaf validity so we wake up many times before the
 	// rotation window opens.
 	return ctrl.Result{RequeueAfter: mtlsRotationCheckInterval}, nil
+}
+
+// planAgentState decides whether the nodes keep agent session state on a
+// volume, and returns the decision as the AgentStatePersistent condition.
+//
+// Kubernetes does not allow a claim template to be added to a StatefulSet, and
+// a pod that mounts a missing one is never created. A StatefulSet from before
+// this volume existed is therefore left without it until someone recreates it.
+func (r *KVCacheClusterReconciler) planAgentState(
+	ctx context.Context, cluster *kvcachev1alpha1.KVCacheCluster) (metav1.Condition, error) {
+	c := metav1.Condition{Type: "AgentStatePersistent", Status: metav1.ConditionFalse}
+	if !wantsAgentStateVolume(cluster) {
+		c.Reason = "Disabled"
+		c.Message = "agentState.enabled is false: a pod restart erases agent session state"
+		return c, nil
+	}
+	name := childName(cluster.Name, "nodes")
+	var live appsv1.StatefulSet
+	err := r.Get(ctx, client.ObjectKey{Name: name, Namespace: cluster.Namespace}, &live)
+	if client.IgnoreNotFound(err) != nil {
+		return c, err
+	}
+	if err == nil && !hasClaimTemplate(&live, agentStateVolume) {
+		c.Reason = "StatefulSetHasNoVolume"
+		c.Message = fmt.Sprintf("a pod restart erases agent session state: StatefulSet %s was created "+
+			"without a volume for it, and Kubernetes does not allow one to be added. To have it recreated "+
+			"with the volume, which restarts all nodes at once and erases the sessions they hold now, run: "+
+			"kubectl -n %s delete statefulset %s", name, cluster.Namespace, name)
+		return c, nil
+	}
+	c.Status = metav1.ConditionTrue
+	c.Reason = "OnVolume"
+	c.Message = "each node keeps agent session state on its own volume"
+	return c, nil
 }
 
 // ensureMtlsSecret creates the per-cluster mTLS Secret on first
@@ -262,6 +303,7 @@ func (r *KVCacheClusterReconciler) updateStatus(
 	cluster *kvcachev1alpha1.KVCacheCluster,
 	sts *appsv1.StatefulSet,
 	mtlsLeafNotAfter time.Time,
+	agentState metav1.Condition,
 ) error {
 	// Re-fetch the StatefulSet so .Status fields reflect what the apps
 	// controller has reported (the `sts` we built is desired-state only).
@@ -291,11 +333,10 @@ func (r *KVCacheClusterReconciler) updateStatus(
 	}
 	// Refresh a single Ready condition so kubectl prints it nicely.
 	readyCondition := metav1.Condition{
-		Type:               "Ready",
-		Status:             metav1.ConditionFalse,
-		LastTransitionTime: metav1.Now(),
-		Reason:             "BelowReplicaTarget",
-		Message:            "kvstore-node StatefulSet has fewer Ready replicas than desired",
+		Type:    "Ready",
+		Status:  metav1.ConditionFalse,
+		Reason:  "BelowReplicaTarget",
+		Message: "kvstore-node StatefulSet has fewer Ready replicas than desired",
 	}
 	if live.Status.ReadyReplicas == cluster.Spec.NodeReplicas &&
 		cluster.Spec.NodeReplicas > 0 {
@@ -303,7 +344,10 @@ func (r *KVCacheClusterReconciler) updateStatus(
 		readyCondition.Reason = "AllNodesReady"
 		readyCondition.Message = ""
 	}
-	newStatus.Conditions = []metav1.Condition{readyCondition}
+	// SetStatusCondition keeps the transition time of an unchanged condition.
+	newStatus.Conditions = append([]metav1.Condition{}, cluster.Status.Conditions...)
+	meta.SetStatusCondition(&newStatus.Conditions, readyCondition)
+	meta.SetStatusCondition(&newStatus.Conditions, agentState)
 
 	// Surface the mTLS leaf NotAfter so operators can `kubectl get`
 	// the rotation cadence at a glance.
@@ -312,7 +356,8 @@ func (r *KVCacheClusterReconciler) updateStatus(
 		newStatus.MtlsCertNotAfter = &t
 	}
 
-	if reflect.DeepEqual(cluster.Status, newStatus) {
+	// Semantic: the same instant in another time zone is equal.
+	if equality.Semantic.DeepEqual(cluster.Status, newStatus) {
 		return nil
 	}
 	cluster.Status = newStatus

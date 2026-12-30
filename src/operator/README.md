@@ -19,7 +19,7 @@ Each `KVCacheCluster` drives a four-resource desired-state tree:
 | `ServiceAccount` | `<cluster>-sa` | identity for `kvstore-node` and control-plane pods |
 | `ConfigMap` | `<cluster>-config` | cluster identity, NIXL backend, tier sizes, etcd endpoints |
 | `Service` (headless) | `<cluster>-nodes` | per-pod DNS + gRPC / metrics ports for kvstore-node |
-| `StatefulSet` | `<cluster>-nodes` | `kvstore-node` replicas; per-pod PVC when NVMe tier is configured |
+| `StatefulSet` | `<cluster>-nodes` | `kvstore-node` replicas; per-pod PVC for agent session state, and one more when the NVMe tier is configured |
 | `Service` (headless) | `<cluster>-etcd` | etcd client + peer ports — emitted unless `byoEtcd: true` |
 | `StatefulSet` | `<cluster>-etcd` | 3-replica in-cluster etcd peer group; per-pod PVC for `/var/lib/etcd` |
 | `Service` (headless) | `<cluster>-cp` | control-plane gRPC port |
@@ -64,6 +64,48 @@ Phase H-4 landed:
   live quota updates. Both `Validated` and `Published` conditions
   surface on `KVCacheTenant.status.conditions`.
 
+## Agent session state
+
+Each `kvstore-node` pod keeps agent session state (`agentstate.v1`) on its own
+persistent volume. This is on by default and needs a default StorageClass, as
+the in-cluster etcd does.
+
+```yaml
+spec:
+  agentState:
+    enabled: true            # false: in memory only, a pod restart erases it
+    storageBytes: 10Gi       # per node; when it is full, session writes fail
+    storageClassName: fast   # default: the cluster's default class
+```
+
+- It survives pod restarts, image upgrades and scaling down and up again.
+- It is not replicated. A session exists only on the node that wrote it, so a
+  client must keep using the same pod, for example
+  `<cluster>-nodes-0.<cluster>-nodes.<namespace>.svc.cluster.local:7000`.
+- Deleting the `KVCacheCluster` keeps the volumes. A new cluster with the same
+  name and namespace opens the old sessions. To erase them, delete the
+  `agent-state-<cluster>-nodes-*` PersistentVolumeClaims.
+- The size and class are used when the StatefulSet is created. Later changes to
+  them have no effect.
+
+The `AgentStatePersistent` condition in `.status.conditions` tells whether the
+state is on a volume.
+
+### Clusters created by an older operator
+
+Apply the new CRD before you start the new operator. Existing clusters keep
+running, but their session state stays in memory: Kubernetes does not allow a
+volume to be added to a StatefulSet. To add it, recreate the StatefulSet:
+
+```bash
+kubectl -n <namespace> delete statefulset <cluster>-nodes
+```
+
+The operator creates it again with the volume. All nodes restart at once, and
+the sessions they hold in memory are erased, as with any restart. Do not use
+`--cascade=orphan`: Kubernetes cannot add the volume to the pods that stay, so
+they would keep running without it.
+
 ## Build & test
 
 ```bash
@@ -72,7 +114,7 @@ go build ./...
 go test ./internal/controller -v
 ```
 
-The 39 controller tests run against the controller-runtime fake
+The controller tests run against the controller-runtime fake
 client — no kube-apiserver or kind cluster required, ~3 seconds end
 to end.
 

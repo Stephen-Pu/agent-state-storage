@@ -54,6 +54,23 @@ spec:
                   enum: [ucx, gdr, gds, tcp, nvlink, loopback]
                 byoEtcd:        { type: boolean }
                 etcdEndpoints:  { type: array, items: { type: string } }
+                etcd:
+                  type: object
+                  properties:
+                    image:        { type: string }
+                    replicas:     { type: integer, minimum: 1 }
+                    storageBytes: { type: string }
+                controlPlane:
+                  type: object
+                  properties:
+                    image:    { type: string }
+                    replicas: { type: integer, minimum: 1 }
+                agentState:
+                  type: object
+                  properties:
+                    enabled:          { type: boolean }
+                    storageBytes:     { type: string, pattern: '^[1-9][0-9]*(Ki|Mi|Gi|Ti)?$' }
+                    storageClassName: { type: string }
                 coldStorageBinding:
                   type: object
                   properties:
@@ -74,5 +91,6 @@ spec:
                 nodesJoining:     { type: integer }
                 nodesUnreachable: { type: integer }
                 nodesDraining:    { type: integer }
+                mtlsCertNotAfter: { type: string, format: date-time }
       subresources:
         status: {}

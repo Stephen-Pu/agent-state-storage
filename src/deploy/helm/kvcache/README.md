@@ -25,8 +25,7 @@ install therefore stops until you accept this with `node.allowPlaintext=true`.
 Do so only on an isolated network. `mtls.enabled=true` stops the install too,
 instead of being ignored.
 
-Clusters created through the operator (`KVCacheCluster`) do get mTLS, but they
-keep agent session state in memory only.
+Clusters created through the operator (`KVCacheCluster`) do get mTLS.
 
 ### RDMA
 

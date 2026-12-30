@@ -37,8 +37,29 @@ type KVCacheClusterSpec struct {
 	// Cold-storage binding for the T4 cold tier (pluggable multi-cloud UFS).
 	ColdStorageBinding *ColdStorageBinding `json:"coldStorageBinding,omitempty"`
 
+	// Where the nodes keep agent session state (agentstate.v1).
+	// Default: on one persistent volume per node.
+	AgentState *AgentStateSpec `json:"agentState,omitempty"`
+
 	// Extra resource requests / limits applied to node pods.
 	NodeResources corev1.ResourceRequirements `json:"nodeResources,omitempty"`
+}
+
+// AgentStateSpec configures the volume for agent session state: conversation
+// items, checkpoints and workspace blobs.
+//
+// The size and class are used when the node StatefulSet is created. Kubernetes
+// does not allow them to be changed there afterwards.
+type AgentStateSpec struct {
+	// Keep the state on a volume. Default: true. With false it is in memory
+	// only and a pod restart erases it.
+	Enabled *bool `json:"enabled,omitempty"`
+	// Per-node volume size. Default: "10Gi". When it is full, session writes
+	// fail.
+	StorageBytes string `json:"storageBytes,omitempty"`
+	// StorageClass of the volumes. Default: the default class of the
+	// Kubernetes cluster.
+	StorageClassName *string `json:"storageClassName,omitempty"`
 }
 
 // EtcdSpec configures the in-cluster etcd StatefulSet. Only honoured
