@@ -3,6 +3,7 @@
 
 #include <sys/stat.h>
 
+#include <algorithm>
 #include <cstring>
 #include <random>
 
@@ -401,12 +402,23 @@ int HeadlessNode::HandleStoredBytes(kv_handle_t handle,
 
 int HeadlessNode::Reserve(const kv_locator_t* locator, std::size_t bytes,
                           uint64_t tenant_hash, uint64_t model_hash,
-                          kv_handle_t* out_handle, kv_buffer_desc_t* out_slot) {
+                          kv_handle_t* out_handle, kv_buffer_desc_t* out_slot,
+                          uint32_t ttl_seconds) {
     if (!locator || bytes == 0 || !out_handle || !out_slot) {
         Rm().invalid_total->Inc(1.0, {});
         return KV_E_INVAL;
     }
-    auto ih = buffers_->Reserve();
+    auto ih = buffers_->Reserve(std::chrono::seconds(ttl_seconds));
+    // Slots expire without this class; drop what it still keeps for them.
+    if (const auto expired = buffers_->TakeExpired(); !expired.empty()) {
+        for (auto h : expired) wm_->Drop(h);
+        std::lock_guard lk(mu_);
+        std::erase_if(handles_, [&](const auto& e) {
+            return e.second.kind == HandleKind::kIngest &&
+                   std::find(expired.begin(), expired.end(), e.second.ingest_handle) !=
+                       expired.end();
+        });
+    }
     if (ih == node::ingest::kInvalidIngestHandle) {
         // Phase G-3 — pool exhausted is the canonical backpressure
         // signal. Counter increment + a fresh gauge snapshot so the
@@ -458,6 +470,7 @@ int HeadlessNode::Publish(kv_handle_t handle, kv_buffer_desc_t /*src*/,
         st = it->second;
     }
     if (st.kind != HandleKind::kIngest) return KV_E_INVAL;
+    if (!buffers_->Renew(st.ingest_handle)) return KV_E_INVAL;  // expired
     wm_->Publish(st.ingest_handle, watermark);
     return KV_OK;
 }
@@ -610,6 +623,15 @@ int HeadlessNode::Wait(kv_completion_t /*cid*/, uint32_t /*timeout_ms*/) {
 int HeadlessNode::SealCommit(
     kv_handle_t handle, const HandleState& st,
     const std::vector<node::prefix::ChunkHash>& chunk_path) {
+    // From here to the Release below nobody else can get the slot. If it has
+    // expired, its content may be somebody else's already.
+    const auto slot = buffers_->Hold(st.ingest_handle);
+    if (!slot) {
+        wm_->Drop(st.ingest_handle);
+        std::lock_guard lk(mu_);
+        handles_.erase(handle);
+        return KV_E_INVAL;
+    }
 
     // SS-2 spine spike, Task 5 — store seam. Project the KV identity and
     // consult the policy before the unconditional stage below. cost{} is
@@ -639,8 +661,7 @@ int HeadlessNode::SealCommit(
     // T2. We don't have a structured KV layout in MVP — the bytes are just
     // the engine's opaque payload up to the watermark.
     const uint64_t watermark = wm_->Read(st.ingest_handle);
-    auto slot = buffers_->GetSlot(st.ingest_handle);
-    if (slot && watermark > 0) {
+    if (watermark > 0) {
         auto key = LocatorContentKey(st.locator);
         tm_->StageToDram(key, static_cast<const uint8_t*>(slot->addr),
                          static_cast<std::size_t>(watermark));

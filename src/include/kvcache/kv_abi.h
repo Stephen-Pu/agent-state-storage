@@ -114,12 +114,24 @@ int kv_lookup(kv_ctx_t* ctx,
  * kv_reserve — allocate a mutable buffer slot on the owning node (LLD §3.4).
  * Used at the start of streaming write. Slot lives in T1 Pinned memory and is
  * exposed to the caller via 'slot' as a NIXL-registered region.
+ *
+ * The slot is lent for 5 minutes, and each kv_publish starts them again. After
+ * that it may go to another caller: do not write to it any more. kv_publish and
+ * kv_seal then return KV_E_INVAL, and nothing of the write is kept.
  */
 int kv_reserve(kv_ctx_t* ctx,
                const kv_locator_t* locator,
                size_t bytes,
                kv_handle_t* handle,
                kv_buffer_desc_t* slot);
+
+/* kv_reserve with another time than 5 minutes. 0 means 5 minutes. */
+int kv_reserve_ttl(kv_ctx_t* ctx,
+                   const kv_locator_t* locator,
+                   size_t bytes,
+                   uint32_t ttl_seconds,
+                   kv_handle_t* handle,
+                   kv_buffer_desc_t* slot);
 
 /*
  * kv_publish — advance the watermark for an in-progress streaming write.
