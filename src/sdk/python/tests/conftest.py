@@ -43,7 +43,7 @@ class Node:
     def start(self) -> None:
         log = open(self._log, "w")
         self._proc = subprocess.Popen(
-            [str(self.binary), "--grpc-port", "0", "--metrics-port", "0",
+            [str(self.binary), "--listen-address", "127.0.0.1", "--grpc-port", "0", "--metrics-port", "0",
              "--state-dir", str(self.state_dir)],
             stdout=log, stderr=subprocess.STDOUT,
         )

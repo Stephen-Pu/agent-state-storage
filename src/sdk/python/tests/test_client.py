@@ -129,7 +129,3 @@ def test_request_with_two_large_values(client):
     client.write_records([Record(b"r1", two[0]), Record(b"r2", two[1])])
     assert client.get_items("two") == two
     assert client.get_records([b"r1", b"r2"]) == {b"r1": two[0], b"r2": two[1]}
-
-
-def test_plaintext_listener_warns_at_startup(node):
-    assert "WARNING" in node.log() and "plaintext" in node.log()

@@ -59,6 +59,7 @@ namespace {
 void Usage(const char* argv0) {
     std::fprintf(stderr,
         "usage: %s [--config PATH] [--grpc-port N] [--metrics-port N]\n"
+        "       [--listen-address IPV4]  for both ports (default: 0.0.0.0, all)\n"
         "       [--tls-ca PEM] [--tls-cert PEM] [--tls-key PEM]\n"
         "       [--node-id ID --etcd-endpoints ep1,ep2 --advertise-host H]\n"
         "       [--regulated-mode] [--boundary-allow RULE ...]\n"
@@ -114,6 +115,7 @@ int Run(int argc, char** argv) {
         if (TryFlag(i, argc, argv, "--config",          &o.config_path)) continue;
         if (TryFlag(i, argc, argv, "--grpc-port",       &grpc_port_s))   continue;
         if (TryFlag(i, argc, argv, "--metrics-port",    &metrics_port_s)) continue;
+        if (TryFlag(i, argc, argv, "--listen-address",  &o.bind_host))    continue;
         if (TryFlag(i, argc, argv, "--tls-ca",          &tls_ca))   continue;
         if (TryFlag(i, argc, argv, "--tls-cert",        &tls_cert)) continue;
         if (TryFlag(i, argc, argv, "--tls-key",         &tls_key))  continue;
@@ -414,13 +416,12 @@ int Run(int argc, char** argv) {
     }
     std::fprintf(stderr, "kvstore-node: grpc tls=%s\n",
                   grpc.TlsEnabled() ? "on" : "off");
-    if (!grpc.TlsEnabled() && grpc_opts.bind_host != "127.0.0.1" &&
-        grpc_opts.bind_host != "::1" && grpc_opts.bind_host != "localhost") {
+    if (!grpc.TlsEnabled() && grpc_opts.bind_host != "127.0.0.1") {
         std::fprintf(stderr,
             "kvstore-node: WARNING: gRPC is plaintext on %s:%u and agentstate.v1 "
             "trusts the tenant named in each request; anyone who can reach this "
             "port can read or erase any tenant's state. Use --tls-ca/--tls-cert/"
-            "--tls-key outside a single trusted machine.\n",
+            "--tls-key, or --listen-address 127.0.0.1 on a single trusted machine.\n",
             grpc_opts.bind_host.c_str(), static_cast<unsigned>(grpc.BoundPort()));
     }
 

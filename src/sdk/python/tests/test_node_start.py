@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import os
 import socket
 import subprocess
@@ -13,6 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import grpc
 import pytest
 
+from agent_state_storage import AgentStateError, Client
 from cached_kv import CachedKv
 from conftest import _node_binary
 
@@ -52,7 +54,7 @@ def _run(etcd, *args: str, seconds: float = 3.0, env: dict[str, str] | None = No
         pytest.skip("kvstore-node binary not built (set KVSTORE_NODE_BIN)")
     port = _free_port()
     node = subprocess.Popen(
-        [str(binary), "--grpc-port", str(port), "--node-id", "n1",
+        [str(binary), "--listen-address", "127.0.0.1", "--grpc-port", str(port), "--node-id", "n1",
          "--advertise-host", "127.0.0.1", *args],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
         env={**os.environ, **(env or {})},
@@ -92,7 +94,7 @@ def test_every_etcd_address_must_be_inside_the_boundary(etcd, outside):
 
 
 def test_metrics_port_in_use(etcd):
-    with socket.create_server(("0.0.0.0", 0)) as other:
+    with socket.create_server(("127.0.0.1", 0)) as other:
         code, served, log = _run(
             etcd, "--metrics-port", str(other.getsockname()[1]),
             "--etcd-endpoints", f"127.0.0.1:{etcd.server_port}",
@@ -182,3 +184,73 @@ def test_the_memory_for_cached_entries_can_be_chosen(fresh_node, monkeypatch):
     monkeypatch.setenv("KVCACHE_TIER_DRAM_BYTES", "128Mi")
     node.start()
     assert kept() == 32
+
+
+def _address_of_this_machine() -> str:
+    """One that other machines could use. On Linux, another loopback address does
+    as well: a listener on 127.0.0.1 does not get its connections."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        try:
+            s.connect(("192.0.2.1", 9))  # sends nothing; shows the address of the default route
+            return s.getsockname()[0]
+        except OSError:
+            return "127.0.0.2"
+
+
+def _grpc_answers(host: str, port: int) -> bool:
+    try:
+        with Client(f"{host}:{port}", tenant="t", timeout=2) as client:
+            client.append_items("s", [b"x"])
+        return True
+    except AgentStateError as e:
+        assert e.code in (grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED), e
+        return False
+
+
+def _metrics_answer(host: str, port: int) -> bool:
+    connection = http.client.HTTPConnection(host, port, timeout=2)
+    try:
+        connection.request("GET", "/metrics")
+        answer = connection.getresponse()
+        assert answer.status == 200
+        assert answer.headers["Content-Type"].startswith("text/plain; version=")
+        return True
+    except OSError:
+        return False
+    finally:
+        connection.close()
+
+
+@pytest.mark.parametrize("args, others_can_connect", [
+    ([], True),
+    (["--listen-address", "0.0.0.0"], True),
+    (["--listen-address", "127.0.0.1"], False),
+])
+def test_listen_address_is_for_both_ports(args, others_can_connect):
+    binary = _node_binary()
+    if binary is None:
+        pytest.skip("kvstore-node binary not built (set KVSTORE_NODE_BIN)")
+    outside = _address_of_this_machine()
+    ports = [_free_port(), _free_port()]
+    node = subprocess.Popen(
+        [str(binary), "--grpc-port", str(ports[0]), "--metrics-port", str(ports[1]), *args],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try:
+        deadline = time.monotonic() + 10
+        # Both serve, so that a port which nobody can reach is not just closed.
+        while not (_grpc_answers("127.0.0.1", ports[0]) and _metrics_answer("127.0.0.1", ports[1])):
+            assert node.poll() is None and time.monotonic() < deadline, "the node does not serve"
+            time.sleep(0.05)
+        assert _grpc_answers(outside, ports[0]) == others_can_connect
+        assert _metrics_answer(outside, ports[1]) == others_can_connect
+    finally:
+        node.kill()
+        log = node.communicate()[0]
+    assert ("anyone who can reach" in log) == others_can_connect, log
+
+
+@pytest.mark.parametrize("address", ["localhost", "::1", ""])
+def test_listen_address_is_an_ipv4_address(etcd, address):
+    code, served, log = _run(etcd, *_cluster(etcd), "--listen-address", address)
+    assert code == 1 and "not an IPv4 address" in log, log
+    assert not served and not etcd.requests, log

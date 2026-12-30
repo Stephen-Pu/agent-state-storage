@@ -377,7 +377,7 @@ func TestRealEtcdNodeAndControlPlaneRegister(t *testing.T) {
 		})
 	}
 	run("node", node, "--node-id", "n1", "--etcd-endpoints", endpoint, "--advertise-host", "127.0.0.1",
-		"--grpc-port", "0", "--metrics-port", "0")
+		"--listen-address", "127.0.0.1", "--grpc-port", "0", "--metrics-port", "0")
 	run("control-plane", cp, "--etcd-endpoints", endpoint, "--listen", "127.0.0.1:0", "--grpc-listen", "127.0.0.1:0")
 
 	view := func(cli *clientv3.Client) string {
