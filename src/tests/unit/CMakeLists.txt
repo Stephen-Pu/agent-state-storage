@@ -525,6 +525,8 @@ if(KVCACHE_HAVE_GRPC)
     target_link_libraries(test_grpc_server_tls PRIVATE
         kvstore_node_grpc
         kvcache
+        CURL::libcurl
+        nlohmann_json::nlohmann_json
     )
 
     # M1 — agentstate.v1 service over an in-process gRPC server.

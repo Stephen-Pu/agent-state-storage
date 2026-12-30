@@ -227,6 +227,9 @@ func DesiredStatefulSet(cluster *kvcachev1alpha1.KVCacheCluster, agentStateOnVol
 		"--tls-cert", mtlsMountPath+"/"+mtlsKeyTLSCert,
 		"--tls-key", mtlsMountPath+"/"+mtlsKeyTLSKey,
 	)
+	// Nodes dial each other by pod IP, which the certificate does not name.
+	container.Env = append(container.Env,
+		corev1.EnvVar{Name: "KVCACHE_TLS_PEER_NAME", Value: childName(cluster.Name, "nodes")})
 
 	// Phase Q-1 — cluster identity + discovery flags. K8s substitutes
 	// $(ENV) in args at pod creation when the env var is declared in

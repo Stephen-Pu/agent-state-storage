@@ -62,7 +62,9 @@ void Usage(const char* argv0) {
         "       [--node-id ID --etcd-endpoints ep1,ep2 --advertise-host H]\n"
         "       [--regulated-mode] [--boundary-allow RULE ...]\n"
         "       [--cold-base-url URL]\n"
-        "       [--state-dir DIR]\n",
+        "       [--state-dir DIR]\n"
+        "environment: KVCACHE_TLS_PEER_NAME, the name in the certificates of other\n"
+        "       nodes (default: the address they advertise)\n",
         argv0);
 }
 
@@ -391,7 +393,10 @@ int main(int argc, char** argv) {
                         kv_ctx_close(ctx);
                         return 1;
                     }
-                    svc.EnableMtlsClient(std::move(creds), /*target_override=*/"");
+                    // Not a flag: a node that does not know it must still start when
+                    // the operator is newer.
+                    const char* peer_name = std::getenv("KVCACHE_TLS_PEER_NAME");
+                    svc.EnableMtlsClient(std::move(creds), peer_name ? peer_name : "");
                     std::fprintf(stderr,
                         "kvstore-node: peer-stub mTLS enabled\n");
                 }
