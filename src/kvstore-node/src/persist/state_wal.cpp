@@ -79,11 +79,10 @@ std::unique_ptr<StateWal> StateWal::Open(const std::string& path, std::string* e
                 body[0] == kOpPut ? kMinRecord + GetU32(blob - 4) : std::size_t{rec_len};
             if (want_len < kMinRecord || want_len > remaining ||
                 Crc32(body, want_len - 8) != GetU32(body + want_len - 8)) {
-                if (!IsTornTail(buf, off, rec_len, kMinRecord)) {
-                    if (err) {
-                        *err = path + " is corrupt at offset " + std::to_string(off) +
-                               " with more data after it; refusing to truncate";
-                    }
+                const bool cut_short =
+                    body[0] == kOpPut && want_len == rec_len && want_len > remaining;
+                if (!IsTornTail(buf, off, rec_len, kMinRecord, cut_short)) {
+                    if (err) *err = DamagedLog(path, off, rec_len, buf.size());
                     return nullptr;
                 }
                 break;
@@ -101,6 +100,7 @@ std::unique_ptr<StateWal> StateWal::Open(const std::string& path, std::string* e
         }
         // Truncate any torn tail so future appends start from a clean boundary.
         if (off < buf.size()) {
+            WarnTornTail(path, off, buf.size());
             if (::truncate(path.c_str(), static_cast<off_t>(off)) != 0) {
                 if (err) *err = std::string("state_wal truncate torn tail: ") + std::strerror(errno);
                 return nullptr;

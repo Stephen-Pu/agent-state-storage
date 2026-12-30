@@ -7,9 +7,11 @@
 
 #include <gtest/gtest.h>
 #include <cstdio>
+#include <random>
 #include <string>
 #include <vector>
 
+#include "log_damage.h"
 #include "state_identity.h"
 #include "tier/dram_tier.h"
 
@@ -167,22 +169,59 @@ TEST(StateWal, DamagedLengthLosesNothing) {
     std::remove(path.c_str());
 }
 
-// A crash can cut the last record off, or leave some of its bytes unwritten.
-TEST(StateWal, DamagedLastRecordIsDropped) {
-    const std::string path = TempWalPath("lastcorrupt");
-    for (const bool cut : {true, false}) {
-        SCOPED_TRACE(cut ? "cut off" : "blob not written");
-        const std::vector<off_t> at = WriteLog(path, 3);
-        if (cut) {
-            ASSERT_EQ(::truncate(path.c_str(), at[3] - 10), 0);
-        } else {
-            Overwrite(path, at[3] - 10, 0);
-        }
+// A crash during the last append. That record was not acknowledged.
+TEST(StateWal, UnfinishedLastRecordIsDropped) {
+    const std::string path = TempWalPath("unfinished");
+    const std::vector<off_t> at = WriteLog(path, 5);
+    const std::string whole = kvcache::test::ReadLog(path);
+    int n = 0;
+    for (const std::string& log : kvcache::test::Unfinished(whole, static_cast<std::size_t>(at[4]))) {
+        SCOPED_TRACE("case " + std::to_string(n++));
+        kvcache::test::WriteLog(path, log);
         std::string err;
         auto wal = StateWal::Open(path, &err);
         ASSERT_NE(wal, nullptr) << err;
-        EXPECT_EQ(wal->Size(), 2u);
-        EXPECT_EQ(FileSize(path), at[2]);
+        EXPECT_EQ(wal->Size(), 4u);
+        EXPECT_EQ(FileSize(path), at[4]);
+    }
+    EXPECT_GT(n, 250);
+    std::remove(path.c_str());
+}
+
+// Open gives every record back, or refuses and leaves the file as it is.
+TEST(StateWal, OneDamagedByteOrBlockLosesNoRecord) {
+    const std::string path = TempWalPath("damage");
+    WriteLog(path, 5);
+    const std::string whole = kvcache::test::ReadLog(path);
+    auto check = [&](const std::string& log) {
+        kvcache::test::WriteLog(path, log);
+        std::string err;
+        auto wal = StateWal::Open(path, &err);
+        if (wal == nullptr) {
+            EXPECT_NE(err.find(path), std::string::npos) << err;
+        } else {
+            EXPECT_EQ(wal->Size(), 5u);
+        }
+        EXPECT_TRUE(kvcache::test::ReadLog(path) == log) << "the file changed";
+    };
+    for (std::size_t i = 0; i < whole.size(); ++i) {
+        for (const char mask : {'\x01', '\x80', '\xFF'}) {
+            SCOPED_TRACE("byte " + std::to_string(i));
+            std::string log = whole;
+            log[i] ^= mask;
+            check(log);
+            if (HasFailure()) return;
+        }
+    }
+    std::mt19937 rng(1);
+    for (std::size_t b = 0; b < whole.size(); b += 512) {
+        for (int round = 0; round < 1000; ++round) {
+            SCOPED_TRACE("block at " + std::to_string(b) + ", round " + std::to_string(round));
+            std::string log = whole;
+            for (std::size_t i = b; i < std::min(b + 512, log.size()); ++i) log[i] = static_cast<char>(rng());
+            check(log);
+            if (HasFailure()) return;
+        }
     }
     std::remove(path.c_str());
 }

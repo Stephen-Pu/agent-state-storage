@@ -7,8 +7,12 @@
 
 #include <gtest/gtest.h>
 #include <cstdio>
+#include <map>
+#include <random>
 #include <string>
 #include <vector>
+
+#include "../persist/log_damage.h"
 
 using kvcache::node::session::KV;
 using kvcache::node::session::Mutation;
@@ -25,6 +29,38 @@ std::vector<std::string> Keys(const std::vector<KV>& kvs) {
     std::vector<std::string> out;
     for (const auto& kv : kvs) out.push_back(kv.key);
     return out;
+}
+
+// Make a log of five sessions and return its bytes. Compacting it leaves one
+// record with all of them.
+const std::map<std::string, std::string> kSessions = {
+    {"s1", std::string(700, 'a')}, {"s2", "b"}, {"s3", std::string(300, 'c')}, {"s4", "d"}, {"s5", "e"}};
+std::string FiveSessions(const std::string& path, bool compacted) {
+    std::remove(path.c_str());
+    std::string err;
+    auto s = OrderedLogStore::Open(path, &err, compacted ? 4096 : 1 << 20);
+    EXPECT_NE(s, nullptr) << err;
+    for (const auto& [k, v] : kSessions) EXPECT_TRUE(s->Apply({Put(k, v)}, &err)) << err;
+    std::size_t before = 0;
+    while (compacted && s->LogBytes() >= before) {
+        before = s->LogBytes();
+        EXPECT_TRUE(s->Apply({Put("s2", "b")}, &err)) << err;
+    }
+    return kvcache::test::ReadLog(path);
+}
+
+// Acknowledged sessions must never disappear without a word: Open gives all of
+// them back, or it refuses and leaves the file as it is.
+void ExpectAllOrRefused(const std::string& path, const std::string& log) {
+    kvcache::test::WriteLog(path, log);
+    std::string err;
+    auto s = OrderedLogStore::Open(path, &err);
+    if (s == nullptr) {
+        EXPECT_NE(err.find(path), std::string::npos) << err;
+    } else {
+        for (const auto& [k, v] : kSessions) EXPECT_TRUE(s->Get(k) == v) << k << " is gone";
+    }
+    EXPECT_TRUE(kvcache::test::ReadLog(path) == log) << "the file changed";
 }
 }  // namespace
 
@@ -120,32 +156,79 @@ TEST(OrderedLogStore, BatchIsAtomicAcrossReopen) {
     std::remove(path.c_str());
 }
 
-TEST(OrderedLogStore, TornTailIsTruncated) {
+// A crash during the last append. That record was not acknowledged.
+TEST(OrderedLogStore, UnfinishedLastRecordIsDropped) {
     const std::string path = TempLogPath("torn");
     std::remove(path.c_str());
     std::string err;
+    std::size_t first_end = 0;
     {
         auto s = OrderedLogStore::Open(path, &err);
         ASSERT_NE(s, nullptr) << err;
         ASSERT_TRUE(s->Apply({Put("keep", "v")}, &err));
+        first_end = s->LogBytes();
+        ASSERT_TRUE(s->Apply({Put("torn", std::string(1200, 'x')), Put("torn2", "y"), Del("keep")}, &err));
     }
-    {
-        const int fd = ::open(path.c_str(), O_WRONLY | O_APPEND);
-        ASSERT_GE(fd, 0);
-        const char junk[] = "\x40\x00\x00\x00\x01garbage";  // claims 64 bytes, has 12
-        ASSERT_EQ(::write(fd, junk, sizeof(junk) - 1), static_cast<ssize_t>(sizeof(junk) - 1));
-        ::close(fd);
-    }
-    {
+    const std::string whole = kvcache::test::ReadLog(path);
+    int n = 0;
+    for (const std::string& log : kvcache::test::Unfinished(whole, first_end)) {
+        SCOPED_TRACE("case " + std::to_string(n++) + ", " + std::to_string(log.size()) + " bytes");
+        kvcache::test::WriteLog(path, log);
         auto s = OrderedLogStore::Open(path, &err);
         ASSERT_NE(s, nullptr) << err;
         EXPECT_EQ(s->Get("keep").value_or("?"), "v");
+        EXPECT_FALSE(s->Get("torn").has_value());
+        EXPECT_EQ(s->LogBytes(), first_end);
         ASSERT_TRUE(s->Apply({Put("after", "w")}, &err)) << err;
+        s.reset();
+        s = OrderedLogStore::Open(path, &err);
+        ASSERT_NE(s, nullptr) << err;
+        EXPECT_EQ(s->Get("after").value_or("?"), "w");
     }
-    auto s = OrderedLogStore::Open(path, &err);
-    ASSERT_NE(s, nullptr) << err;
-    EXPECT_EQ(s->Get("keep").value_or("?"), "v");
-    EXPECT_EQ(s->Get("after").value_or("?"), "w");
+    EXPECT_GT(n, 1200);
+    std::remove(path.c_str());
+}
+
+TEST(OrderedLogStore, OneDamagedByteLosesNoSession) {
+    const std::string path = TempLogPath("badbyte");
+    for (const bool compacted : {false, true}) {
+        const std::string whole = FiveSessions(path, compacted);
+        for (std::size_t i = 0; i < whole.size(); ++i) {
+            for (const char mask : {'\x01', '\x80', '\xFF'}) {
+                SCOPED_TRACE(std::string(compacted ? "compacted" : "appended") + ", byte " + std::to_string(i));
+                std::string log = whole;
+                log[i] ^= mask;
+                ExpectAllOrRefused(path, log);
+                if (HasFailure()) return;
+            }
+        }
+    }
+    std::remove(path.c_str());
+}
+
+// A bad block can cover the length and the content of a record.
+TEST(OrderedLogStore, OneDamagedBlockLosesNoSession) {
+    const std::string path = TempLogPath("badblock");
+    std::mt19937 rng(1);
+    for (const bool compacted : {false, true}) {
+        const std::string whole = FiveSessions(path, compacted);
+        ASSERT_GT(whole.size(), 1024u);
+        for (std::size_t b = 0; b < whole.size(); b += 512) {
+            for (int round = 0; round < 3000; ++round) {
+                SCOPED_TRACE(std::string(compacted ? "compacted" : "appended") + ", block at " +
+                             std::to_string(b) + ", round " + std::to_string(round));
+                std::string log = whole;
+                for (std::size_t i = b; i < std::min(b + 512, log.size()); ++i) {
+                    log[i] = round == 0 ? '\xFF' : static_cast<char>(rng());
+                }
+                // The end of an appended log may be a record that was never
+                // written; that of a compacted one may not.
+                if (round == 1 && compacted) std::fill_n(log.begin() + b, std::min<std::size_t>(512, log.size() - b), '\0');
+                ExpectAllOrRefused(path, log);
+                if (HasFailure()) return;
+            }
+        }
+    }
     std::remove(path.c_str());
 }
 
@@ -297,31 +380,29 @@ TEST(OrderedLogStore, DamagedLengthLosesNothing) {
     std::remove(path.c_str());
 }
 
-TEST(OrderedLogStore, CorruptLastRecordIsTreatedAsTornTail) {
+// The last record is whole, so it may have been acknowledged.
+TEST(OrderedLogStore, DamagedLastRecordRefusesToOpen) {
     const std::string path = TempLogPath("lastcorrupt");
     std::remove(path.c_str());
     std::string err;
-    off_t first_end = 0;
+    std::size_t first_end = 0;
     {
         auto s = OrderedLogStore::Open(path, &err);
         ASSERT_NE(s, nullptr) << err;
         ASSERT_TRUE(s->Apply({Put("keep", "v")}, &err));
-        first_end = static_cast<off_t>(s->LogBytes());
-        ASSERT_TRUE(s->Apply({Put("torn", "w")}, &err));
+        first_end = s->LogBytes();
+        ASSERT_TRUE(s->Apply({Put("last", "w")}, &err));
     }
-    {
-        const int fd = ::open(path.c_str(), O_RDWR);
-        ASSERT_GE(fd, 0);
-        char c = 0;
-        ASSERT_EQ(::pread(fd, &c, 1, first_end + 10), 1);
-        c ^= 0x5A;
-        ASSERT_EQ(::pwrite(fd, &c, 1, first_end + 10), 1);
-        ::close(fd);
-    }
+    std::string log = kvcache::test::ReadLog(path);
+    log[first_end + 14] ^= 0x5A;
+    kvcache::test::WriteLog(path, log);
+    EXPECT_EQ(OrderedLogStore::Open(path, &err), nullptr);
+    // What the message offers works, and gives up only that record.
+    EXPECT_NE(err.find("cut the file to " + std::to_string(first_end) + " bytes"), std::string::npos) << err;
+    ASSERT_EQ(::truncate(path.c_str(), static_cast<off_t>(first_end)), 0);
     auto s = OrderedLogStore::Open(path, &err);
     ASSERT_NE(s, nullptr) << err;
     EXPECT_EQ(s->Get("keep").value_or("?"), "v");
-    EXPECT_FALSE(s->Get("torn").has_value());
     std::remove(path.c_str());
 }
 

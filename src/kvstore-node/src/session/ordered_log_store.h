@@ -3,8 +3,9 @@
 // An in-memory std::map holds every live key; an append-only log file makes
 // it durable. Each Apply() writes ONE record holding the whole batch, fsyncs
 // it, and only then updates the map, so a batch is all-or-nothing across a
-// crash. Open() replays the log; a torn or corrupt tail record is truncated
-// and every complete record before it is kept (same discipline as StateWal).
+// crash. Open() replays the log. An append that a crash cut off is truncated and
+// every record before it is kept; a damaged record makes Open fail, also when it
+// is the last one (same discipline as StateWal, see persist/torn_tail.h).
 //
 // On-disk record (little-endian, packed):
 //   record_len u32   total bytes INCLUDING this field and the crc
@@ -13,7 +14,8 @@
 //   crc32      u32   IEEE poly over [n .. last value byte]
 //
 // The log is rewritten from the live map (temp file + fsync + rename) once it
-// exceeds max(compact_min_bytes, 2 x live bytes). An empty path keeps
+// exceeds max(compact_min_bytes, 2 x live bytes). It then ends with a record of
+// no mutations, so that live data is never in the last one. An empty path keeps
 // everything in memory only.
 #pragma once
 
@@ -57,7 +59,7 @@ class OrderedLogStore {
     // Open (create if absent) the log at `path` and replay it. An empty path
     // gives a non-durable in-memory store. Returns nullptr with *err set, and
     // the file untouched, when it cannot be opened, created or read in full,
-    // is in use by another process, or is corrupt before its last record.
+    // is in use by another process, or is damaged.
     static std::unique_ptr<OrderedLogStore> Open(const std::string& path, std::string* err,
                                                  std::size_t compact_min_bytes =
                                                      kDefaultCompactMinBytes);

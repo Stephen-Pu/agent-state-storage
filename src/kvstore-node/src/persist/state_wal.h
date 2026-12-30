@@ -15,9 +15,9 @@
 //   blob       u8[blob_len]
 //   crc32      u32    IEEE poly over [op .. last blob byte]
 //
-// A torn last record is truncated on Open and every record before it is kept.
-// Damage anywhere else makes Open fail: this state cannot be made again, so
-// nothing after the damage is deleted.
+// A last record that a crash cut off is truncated on Open and every record before
+// it is kept. Damage makes Open fail: this state cannot be made again, so nothing
+// is deleted. See torn_tail.h.
 #pragma once
 
 #include <array>
@@ -37,8 +37,7 @@ class StateWal {
    public:
     // Open (create if absent) at `path`, replaying existing records into the
     // in-memory map. Missing file is fine. A torn tail is truncated. A hard
-    // error (cannot open, create or read the file, or it is damaged before its
-    // last record) returns nullptr with *err set; the file is left as it was.
+    // error (cannot open, create or read the file, or it is damaged) returns nullptr with *err set; the file is left as it was.
     static std::unique_ptr<StateWal> Open(const std::string& path, std::string* err);
 
     ~StateWal();
