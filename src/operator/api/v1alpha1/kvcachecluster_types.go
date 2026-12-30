@@ -4,6 +4,7 @@ package v1alpha1
 import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 // KVCacheClusterSpec declares one logical cluster.
@@ -60,6 +61,25 @@ type AgentStateSpec struct {
 	// StorageClass of the volumes. Default: the default class of the
 	// Kubernetes cluster.
 	StorageClassName *string `json:"storageClassName,omitempty"`
+	// Confirms that this cluster may open existing volumes that it did not
+	// create. Without it the nodes are not started on such volumes.
+	Takeover *AgentStateTakeover `json:"takeover,omitempty"`
+}
+
+// AgentStateTakeover names the volumes one by one, so that it covers neither
+// other volumes of the same source nor a later cluster of the same name.
+type AgentStateTakeover struct {
+	// metadata.uid of this KVCacheCluster.
+	ClusterUID types.UID          `json:"clusterUID"`
+	Volumes    []AgentStateVolume `json:"volumes"`
+}
+
+type AgentStateVolume struct {
+	// metadata.uid of the PersistentVolumeClaim.
+	ClaimUID types.UID `json:"claimUID"`
+	// The KVCacheCluster that the claim is recorded for. Empty when the claim
+	// has no such record.
+	FromClusterUID types.UID `json:"fromClusterUID,omitempty"`
 }
 
 // EtcdSpec configures the in-cluster etcd StatefulSet. Only honoured

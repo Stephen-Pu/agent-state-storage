@@ -214,6 +214,7 @@ func TestCrdsListEveryField(t *testing.T) {
 		}
 		type schema struct {
 			Properties map[string]*schema `json:"properties"`
+			Items      *schema            `json:"items"`
 			Preserve   bool               `json:"x-kubernetes-preserve-unknown-fields"`
 		}
 		var crd struct {
@@ -237,6 +238,10 @@ func TestCrdsListEveryField(t *testing.T) {
 			if typ.Kind() == reflect.Pointer {
 				typ = typ.Elem()
 			}
+			if typ.Kind() == reflect.Slice && !s.Preserve {
+				check(at+"[]", typ.Elem(), s.Items)
+				return
+			}
 			if typ.Kind() != reflect.Struct || typ == reflect.TypeOf(metav1.Time{}) || s.Preserve {
 				return
 			}
@@ -253,12 +258,15 @@ func TestCrdsListEveryField(t *testing.T) {
 
 func TestAgentStateSpecIsDeepCopied(t *testing.T) {
 	on, class := true, "fast"
+	volumes := []kvcachev1alpha1.AgentStateVolume{{ClaimUID: "a"}}
 	in := kvcachev1alpha1.KVCacheClusterSpec{
-		AgentState: &kvcachev1alpha1.AgentStateSpec{Enabled: &on, StorageClassName: &class},
+		AgentState: &kvcachev1alpha1.AgentStateSpec{Enabled: &on, StorageClassName: &class,
+			Takeover: &kvcachev1alpha1.AgentStateTakeover{Volumes: volumes}},
 	}
 	out := in.DeepCopy()
 	*out.AgentState.Enabled, *out.AgentState.StorageClassName = false, "slow"
-	if !on || class != "fast" {
+	out.AgentState.Takeover.Volumes[0].ClaimUID = "b"
+	if !on || class != "fast" || volumes[0].ClaimUID != "a" {
 		t.Error("the copy shares memory with the original")
 	}
 }

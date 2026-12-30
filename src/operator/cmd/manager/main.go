@@ -55,9 +55,10 @@ func main() {
 	}
 
 	if err := (&controller.KVCacheClusterReconciler{
-		Client:  mgr.GetClient(),
-		Scheme:  mgr.GetScheme(),
-		Members: &controller.EtcdMemberCounter{},
+		Client:    mgr.GetClient(),
+		Scheme:    mgr.GetScheme(),
+		Members:   &controller.EtcdMemberCounter{},
+		APIReader: mgr.GetAPIReader(),
 	}).SetupWithManager(mgr); err != nil {
 		setupExit("unable to set up KVCacheCluster controller", err)
 	}
