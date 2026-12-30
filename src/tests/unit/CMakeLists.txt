@@ -111,6 +111,10 @@ kvcache_add_test(test_art_wal          prefix/art_wal_test.cpp          ${NODE_P
 kvcache_add_test(test_state_wal        persist/state_wal_test.cpp       ${NODE_PERSIST_SRCS})
 kvcache_add_test(test_ordered_log_store session/ordered_log_store_test.cpp
                  ${KVCACHE_NODE_SRC}/session/ordered_log_store.cpp)
+kvcache_add_test(test_log_read_error   persist/log_read_error_test.cpp
+                 ${NODE_PERSIST_SRCS} ${NODE_PREFIX_SRCS}
+                 ${KVCACHE_NODE_SRC}/session/ordered_log_store.cpp)
+target_link_libraries(test_log_read_error PRIVATE ${CMAKE_DL_LIBS})
 kvcache_add_test(test_blob_store       session/blob_store_test.cpp
                  ${KVCACHE_NODE_SRC}/session/blob_store.cpp)
 kvcache_add_test(test_rocksdb_store    meta/rocksdb_store_test.cpp      ${NODE_META_SRCS})

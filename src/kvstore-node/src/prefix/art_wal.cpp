@@ -15,12 +15,13 @@
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
-#include <fstream>
+#include <string>
 #include <utility>
 #include <vector>
 
 #include "logging.h"
 
+#include "persist/read_file.h"
 #include "prefix/art_snapshot.h"
 
 namespace kvcache::node::prefix {
@@ -224,12 +225,23 @@ std::unique_ptr<ArtWal> ArtWal::Open(const Options& opts, std::string* err) {
     // 2. WAL — replay every record we can verify, then keep the fd open
     //    for the rest of this ArtWal's life.
     if (!opts.wal_path.empty()) {
-        // Read existing contents (may be empty / nonexistent).
-        std::ifstream in(opts.wal_path, std::ios::binary);
+        // Read existing contents (may be empty / nonexistent). A WAL that is
+        // there but unreadable is an error, not an empty one: going on would
+        // truncate records that are intact on disk.
         std::vector<uint8_t> buf;
-        if (in) {
-            buf.assign(std::istreambuf_iterator<char>(in),
-                        std::istreambuf_iterator<char>());
+        std::string read_err;
+        const int rfd = ::open(opts.wal_path.c_str(), O_RDONLY);
+        if (rfd >= 0) {
+            persist::ReadWholeFile(rfd, opts.wal_path, &buf, &read_err);
+            ::close(rfd);
+        } else if (errno != ENOENT) {
+            read_err = "open " + opts.wal_path + ": " + std::strerror(errno);
+        }
+        if (!read_err.empty()) {
+            ::kvcache::log::Get("art_wal").Warn(
+                "WAL not opened, file left as is: " + read_err);
+            if (err) *err = read_err;
+            return nullptr;
         }
         const uint8_t* cur = buf.data();
         const uint8_t* end = buf.data() + buf.size();

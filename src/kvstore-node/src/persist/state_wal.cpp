@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <cstring>
 
+#include "persist/read_file.h"
+
 namespace kvcache::node::persist {
 namespace {
 
@@ -56,11 +58,9 @@ std::unique_ptr<StateWal> StateWal::Open(const std::string& path, std::string* e
     if (rfd >= 0) {
         std::vector<uint8_t> buf;
         // Read the whole file into memory (v0 — bounded-memory replay deferred).
-        uint8_t chunk[65536];
-        ssize_t r;
-        while ((r = ::read(rfd, chunk, sizeof(chunk))) > 0)
-            buf.insert(buf.end(), chunk, chunk + r);
+        const bool read_ok = ReadWholeFile(rfd, path, &buf, err);
         ::close(rfd);
+        if (!read_ok) return nullptr;
 
         std::size_t off = 0;
         std::size_t good_end = 0;  // byte offset past the last fully-valid record
