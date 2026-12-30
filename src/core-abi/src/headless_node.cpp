@@ -4,10 +4,13 @@
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <random>
 
+#include "b3_facade.h"
 #include "kvcache/kv_errors.h"
+#include "locator.h"
 #include "metrics.h"  // kvcache::metrics::Registry + Counter/Gauge
 #include "prefix/art_snapshot.h"
 #include "prefix/art_wal.h"
@@ -106,21 +109,14 @@ inline void BumpPinnedTierGauges(node::tier::TierManager* tm) {
         total > 0 ? in_use / total : 0.0, {});
 }
 
-// Build a DramKey from a Locator's identity (tenant|model|prefix).
-node::tier::DramKey LocatorContentKey(const kv_locator_t& loc) {
-    node::tier::DramKey k{};
-    // Mix the identity into 16 bytes via a simple XOR-fold of the 40 identity
-    // bytes (tenant 16 + model 8 + prefix 16). Replace with BLAKE3-128 once
-    // the hash facade is wired against a real vendored impl.
-    for (int i = 0; i < 16; ++i) {
-        k.bytes[i] = loc.tenant_id[i] ^ loc.prefix_hash[i];
-    }
-    uint64_t m = loc.model_id_hash;
-    for (int i = 0; i < 8; ++i) {
-        k.bytes[i] ^= static_cast<uint8_t>(m & 0xff);
-        m >>= 8;
-    }
-    return k;
+// The key of a Locator's data in memory. The client chooses the prefix hash, so
+// the key must be one that nobody can aim at the data of somebody else.
+node::tier::DramKey LocatorContentKey(kv_locator_t loc) {
+    loc.version = 1;  // these two do not say which data it is
+    loc.flags   = 0;
+    std::array<uint8_t, 64> identity{};
+    SerializeLocator(loc, identity);
+    return {hash::Blake3_128(identity)};
 }
 
 // B-ingest — build a DramKey from a StateIdentity's content_hash (first 16
@@ -997,7 +993,9 @@ void HeadlessNode::OnDramEvict(const node::tier::DramKey& key) {
     if (path.empty()) return;
 
     auto leaf = LeafAt({path.data(), path.size()});
-    if (!leaf || TryEvictNow({path.data(), path.size()}, *leaf)) return;
+    // Another range of the prefix may be there by now, with data of its own.
+    if (!leaf || !(LocatorContentKey(leaf->locator) == key)) return;
+    if (TryEvictNow({path.data(), path.size()}, *leaf)) return;
 
     // Couldn't claim — there are outstanding holders. Queue for the
     // sweeper; record the leaf so the sweeper can recognise "leaf
