@@ -28,7 +28,7 @@ THEMES = {
 # = planned. Two planes that share one node but not one store: session state
 # (irreplaceable, agentstate.v1's own log) and the KV cache (recomputable,
 # tiered). The session tree (M2) is what will span both. Keep the statuses in
-# sync with the README capability matrix.
+# sync with the README capabilities table.
 #
 # Sized for GitHub's README column (~880 px): the 1040 px canvas scales by
 # about 0.85, so no text is set below 13 px.

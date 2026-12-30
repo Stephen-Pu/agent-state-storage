@@ -23,7 +23,7 @@ CI runs on Ubuntu 22.04 (CMake 3.22, GCC 11, OpenSSL 3.0, RocksDB 6.x) and must 
 - Keep each pull request to one change, with tests.
 - Reference the design decision your code implements (the `D-*` / `L*-*` IDs) where one applies.
 - Commit messages follow `type(scope): summary`, for example `fix(ci): ...`.
-- Do not change the capability matrix in the README unless the code and tests in your pull request back the change.
+- Do not change the [capabilities table](README.md#capabilities) in the README unless the code and tests in your pull request back the change.
 
 ## Security issues
 

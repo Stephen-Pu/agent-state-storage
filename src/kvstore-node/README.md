@@ -17,6 +17,12 @@ Data-plane node process. One per GPU host (D-DEPLOY-1, co-located default).
 | `routing/`   | ⑥ HRW + Bloom sketch view               | §4.2   |
 | `obs/`       | ⑫ Prometheus metrics + logs             | §6.2   |
 
+## What the cache keeps
+
+Everything that fits. A [policy](../core/common/value_policy_kv.cpp) can compare the
+cost of fetching an entry with that of computing it again, but it gets no live
+costs yet, so every write is stored.
+
 ## Build
 
 ```bash

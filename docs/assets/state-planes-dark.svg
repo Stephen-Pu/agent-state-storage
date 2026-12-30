@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="572" viewBox="0 0 1160 572" role="img" aria-labelledby="ttl">
+<title id="ttl">What survives a node restart</title>
+<defs><pattern id="dots" width="23" height="23" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r="1" fill="#A4B9CF" opacity="0.35"/></pattern><linearGradient id="sp" x1="0%" y1="0%" x2="100%" y2="0%"><stop stop-color="#60BCFF"/><stop offset=".52" stop-color="#5BF5DB"/><stop offset="1" stop-color="#BFA1FF"/></linearGradient><radialGradient id="a"><stop stop-color="#5BF5DB" stop-opacity=".18"/><stop offset="1" stop-color="#5BF5DB" stop-opacity="0"/></radialGradient><clipPath id="clip"><rect x="0" y="0" width="1160" height="572" rx="18" fill="#FFFFFF" /></clipPath></defs>
+<g clip-path="url(#clip)">
+<rect x="0" y="0" width="1160" height="572" rx="18" fill="#07121F" />
+<text x="42" y="47" font-family="SFMono-Regular, Consolas, Liberation Mono, monospace" font-size="16" font-weight="600" letter-spacing="1.15" fill="#5BF5DB" text-anchor="start">02   /   NODE ARCHITECTURE</text>
+<text x="1118" y="47" font-family="SFMono-Regular, Consolas, Liberation Mono, monospace" font-size="16" font-weight="600" letter-spacing="1.15" fill="#A4B9CF" text-anchor="end">SINGLE NODE</text>
+<path d="M42 73H1118" stroke="#26394C" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+<text x="42" y="122" font-family="Inter, -apple-system, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="34" font-weight="700" letter-spacing="-1" fill="#F2F7FC" text-anchor="start">What survives a restart?</text>
+<text x="1118" y="122" font-family="SFMono-Regular, Consolas, Liberation Mono, monospace" font-size="24" font-weight="500" letter-spacing="0" fill="#A4B9CF" text-anchor="end">kvstore-node</text>
+<rect x="42" y="193" width="1076" height="302" rx="14" fill="#0F2131" stroke="#26394C" stroke-width="1.5"/>
+<path d="M42 344H1118" stroke="#26394C" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+<text x="66" y="175" font-family="SFMono-Regular, Consolas, Liberation Mono, monospace" font-size="17" font-weight="600" letter-spacing="1.15" fill="#A4B9CF" text-anchor="start">CLIENT</text>
+<text x="382" y="175" font-family="SFMono-Regular, Consolas, Liberation Mono, monospace" font-size="17" font-weight="600" letter-spacing="1.15" fill="#A4B9CF" text-anchor="start">gRPC SERVICE</text>
+<text x="826" y="175" font-family="SFMono-Regular, Consolas, Liberation Mono, monospace" font-size="17" font-weight="600" letter-spacing="1.15" fill="#A4B9CF" text-anchor="start">AFTER RESTART</text>
+<text x="66" y="263" font-family="Inter, -apple-system, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="26" font-weight="620" letter-spacing="-0.45" fill="#F2F7FC" text-anchor="start">Agent runtime</text>
+<text x="66" y="299" font-family="Inter, -apple-system, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="20" font-weight="500" letter-spacing="0" fill="#A4B9CF" text-anchor="start">Python SDK or gRPC</text>
+<path d="M295 269H350" stroke="#5BF5DB" stroke-width="2.8" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+<path d="M341 262l9 7 -9 7" stroke="#5BF5DB" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+<text x="382" y="263" font-family="Inter, -apple-system, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="26" font-weight="630" letter-spacing="-0.5" fill="#F2F7FC" text-anchor="start">AgentState</text>
+<text x="382" y="299" font-family="Inter, -apple-system, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="20" font-weight="500" letter-spacing="0" fill="#A4B9CF" text-anchor="start">Items · Records · Blobs</text>
+<path d="M645 269H794" stroke="#5BF5DB" stroke-width="2.8" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+<path d="M785 262l9 7 -9 7" stroke="#5BF5DB" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+<text x="826" y="263" font-family="Inter, -apple-system, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="26" font-weight="660" letter-spacing="-0.45" fill="#5BF5DB" text-anchor="start">Restore</text>
+<text x="826" y="299" font-family="Inter, -apple-system, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="20" font-weight="500" letter-spacing="0" fill="#A4B9CF" text-anchor="start">Local disk · --state-dir</text>
+<circle cx="716" cy="269" r="28" fill="#0F2131" stroke="#5BF5DB" stroke-width="1.6"/>
+<g transform="translate(716 269) scale(0.95)"><path d="M-15 -8L0 -16L15 -8L0 0Z M-15 0L0 8L15 0 M-15 8L0 16L15 8" stroke="#5BF5DB" stroke-width="3.6" fill="none" stroke-linecap="round" stroke-linejoin="round" /></g>
+<text x="66" y="413" font-family="Inter, -apple-system, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="26" font-weight="620" letter-spacing="-0.45" fill="#F2F7FC" text-anchor="start">KV client</text>
+<text x="66" y="449" font-family="Inter, -apple-system, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="20" font-weight="500" letter-spacing="0" fill="#A4B9CF" text-anchor="start">Stream KV bytes</text>
+<path d="M295 419H350" stroke="#BFA1FF" stroke-width="2.8" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+<path d="M341 412l9 7 -9 7" stroke="#BFA1FF" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+<text x="382" y="413" font-family="Inter, -apple-system, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="26" font-weight="630" letter-spacing="-0.5" fill="#F2F7FC" text-anchor="start">NodeData</text>
+<text x="382" y="449" font-family="Inter, -apple-system, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="20" font-weight="500" letter-spacing="0" fill="#A4B9CF" text-anchor="start">Prefix index · DRAM</text>
+<path d="M645 419H794" stroke="#BFA1FF" stroke-width="2.8" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="7 8"/>
+<path d="M785 412l9 7 -9 7" stroke="#BFA1FF" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+<text x="826" y="413" font-family="Inter, -apple-system, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="26" font-weight="660" letter-spacing="-0.45" fill="#BFA1FF" text-anchor="start">Cold cache</text>
+<text x="826" y="449" font-family="Inter, -apple-system, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="20" font-weight="500" letter-spacing="0" fill="#A4B9CF" text-anchor="start">Recompute on miss</text>
+<circle cx="716" cy="419" r="28" fill="#0F2131" stroke="#BFA1FF" stroke-width="1.6" stroke-dasharray="7 8"/>
+<path d="M706 409l20 20m0 -20 -20 20" stroke="#BFA1FF" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+<text x="42" y="542" font-family="Inter, -apple-system, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="21" font-weight="500" letter-spacing="0" fill="#A4B9CF" text-anchor="start">Local persistence covers a process restart, not the loss of the disk.</text>
+</g>
+</svg>
