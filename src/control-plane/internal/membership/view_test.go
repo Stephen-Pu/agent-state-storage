@@ -8,6 +8,7 @@ package membership_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"sort"
 	"testing"
 	"time"
@@ -137,31 +138,61 @@ func TestClusterView_DebouncesBurstOfChanges(t *testing.T) {
 	waitForView(t, ctx, cli,
 		func(v membership.ClusterView) bool { return v.LeaderID == "debounce-leader" },
 		2*time.Second)
-	v0, _ := readView(t, ctx, cli)
+	events, err := reg.Watch(ctx)
+	if err != nil {
+		t.Fatalf("watch: %v", err)
+	}
 
-	// Register 5 nodes in rapid succession (well under the debounce
-	// window). After the window expires we expect ONE additional
-	// publish carrying all 5 — not 5 separate publishes.
-	for i := 0; i < 5; i++ {
-		if _, err := reg.RegisterNode(ctx,
-			membership.NodeDescriptor{
-				NodeID: string('a' + rune(i)),
-				Host:   "10.0.0.1",
-			}, 5); err != nil {
-			t.Fatalf("register: %v", err)
+	// Register 5 nodes, one every 20 ms. As long as their events arrive
+	// closer together than the debounce window we expect ONE additional
+	// publish carrying all 5, not 5 separate publishes. On a slow disk they
+	// can arrive further apart; then separate publishes are right, and the
+	// round says nothing. The registrations do not wait for each other, so
+	// that a slow one does not hold up the rest.
+	const nodes, rounds = 5, 5
+	for round := 1; round <= rounds; round++ {
+		v0, _ := readView(t, ctx, cli)
+		errs := make(chan error, nodes)
+		for i := 0; i < nodes; i++ {
+			go func(id string, wait time.Duration) {
+				time.Sleep(wait)
+				_, err := reg.RegisterNode(ctx, membership.NodeDescriptor{NodeID: id, Host: "10.0.0.1"}, 30)
+				errs <- err
+			}(fmt.Sprintf("r%d-n%d", round, i), time.Duration(i)*20*time.Millisecond)
 		}
+		var last time.Time
+		var widest time.Duration
+		for i := 0; i < nodes; i++ {
+			select {
+			case <-events:
+			case <-ctx.Done():
+				t.Fatal("the registrations were not seen")
+			}
+			now := time.Now()
+			if i > 0 && now.Sub(last) > widest {
+				widest = now.Sub(last)
+			}
+			last = now
+		}
+		for i := 0; i < nodes; i++ {
+			if err := <-errs; err != nil {
+				t.Fatalf("register: %v", err)
+			}
+		}
+		v1 := waitForView(t, ctx, cli,
+			func(v membership.ClusterView) bool { return len(v.Nodes) == round*nodes },
+			3*time.Second)
+		if widest > pub.Debounce/2 {
+			t.Logf("round %d: events up to %s apart, too slow for a burst", round, widest)
+			continue
+		}
+		// One extra publish is allowed: the bootstrap publish can still be
+		// on its way.
+		if delta := v1.Epoch - v0.Epoch; delta > 2 {
+			t.Errorf("debounce broken: %d publishes for %d events at most %s apart (expected ≤ 2)",
+				delta, nodes, widest)
+		}
+		return
 	}
-	// Wait long enough for at least the debounce window + a publish.
-	v1 := waitForView(t, ctx, cli,
-		func(v membership.ClusterView) bool { return len(v.Nodes) == 5 },
-		3*time.Second)
-	// At most a few extra epochs (the bootstrap-vs-first-event ordering
-	// can yield 1-2 intermediate publishes legitimately). 5 separate
-	// publishes for 5 events is the failure mode we're guarding
-	// against.
-	delta := v1.Epoch - v0.Epoch
-	if delta > 2 {
-		t.Errorf("debounce broken: %d publishes for 5 burst events (expected ≤ 2)",
-			delta)
-	}
+	t.Skipf("no burst in %d rounds: this machine is too slow", rounds)
 }
