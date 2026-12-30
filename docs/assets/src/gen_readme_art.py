@@ -247,21 +247,23 @@ def architecture(t):
     p.append(plane_tag(a, rx0 + lw - 140, py0 + 28, "recomputable", a["kv"]))
     p.append(f'<text x="{rx0 + 22}" y="{py0 + 62}" font-size="20" font-weight="750" class="t">NodeData</text>')
     p.append(tile(t, a, rx0 + 20, py0 + 80, lw - 40, 54, "Prefix index", "content identity · lookup · fetch", "shipped"))
-    p.append(tile(t, a, rx0 + 20, py0 + 144, lw - 40, 54, "Keep-or-recompute", "cost-based tiering · priorities", "shipped"))
+    p.append(tile(t, a, rx0 + 20, py0 + 144, lw - 40, 54, "Keep-or-recompute", "policy in place · no cost data yet", "partial"))
     # tiers
     ty = py0 + 210
     tiers = (("DRAM", 104), ("NVMe", 104), ("S3 · Alluxio", 152))
     x = rx0 + 20
     for i, (name, tw_) in enumerate(tiers):
+        dash = ' stroke-dasharray="5 5"' if i else ""  # only DRAM is connected in the node
         p.append(f'<rect x="{x}" y="{ty}" width="{tw_}" height="40" rx="10" fill="{a["tile"]}" '
-                 f'fill-opacity="{a["tile_op"]}" stroke="{t["stroke"]}" stroke-opacity=".8"/>'
+                 f'fill-opacity="{a["tile_op"]}" stroke="{t["stroke"]}" stroke-opacity=".8"{dash}/>'
                  f'<text x="{x + tw_ / 2}" y="{ty + 25}" text-anchor="middle" font-size="14.5" font-weight="650" class="t">{name}</text>')
         if i < len(tiers) - 1:
             ax = x + tw_ + 3
             p.append(f'<path d="M{ax} {ty + 20}h14M{ax + 9} {ty + 15}l5 5-5 5" fill="none" stroke="{t["dim"]}" stroke-width="1.6"/>')
         x += tw_ + 20
-    p.append(f'<rect x="{rx0 + 20}" y="{ty + 50}" width="{x - rx0 - 40}" height="4" rx="2" fill="url(#heat)"/>')
-    p.append(f'<text x="{rx0 + 22}" y="{py1 - 22}" font-size="13" class="s m">cache · a lost entry is recomputed</text>')
+    p.append(f'<rect x="{rx0 + 20}" y="{ty + 50}" width="{tiers[0][1]}" height="4" rx="2" fill="url(#heat)"/>')
+    p.append(f'<text x="{rx0 + 40 + tiers[0][1]}" y="{ty + 58}" font-size="13" class="d m">built · not connected yet</text>')
+    p.append(f'<text x="{rx0 + 22}" y="{py1 - 22}" font-size="13" class="s m">in memory · a lost entry is recomputed</text>')
 
     # ---- the session tree (M2) spans both planes ---------------------------------
     by0 = py1 + 26

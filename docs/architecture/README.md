@@ -2,7 +2,7 @@
 
 Three documents covering the kvcache system architecture.
 
-> These are **design** diagrams: they show the target, not what runs today. For example, tenant quotas are not enforced yet and the vLLM connector has not run with a real engine. The [capability matrix](../../README.md#capability-matrix) says what works.
+> These are **design** diagrams: they show the target, not what runs today. For example, the node caches KV in memory only, tenant quotas are not enforced yet and the vLLM connector has not run with a real engine. The [capability matrix](../../README.md#capability-matrix) says what works.
 
 | Diagram | Audience | Focus |
 |:---|:---|:---|

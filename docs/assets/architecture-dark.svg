@@ -97,14 +97,15 @@
 <rect x="860" y="450" width="115" height="22" rx="11" fill="#22D3EE" fill-opacity=".12" stroke="#22D3EE" stroke-opacity=".6"/><text x="870" y="465.5" font-size="12.5" class="m" fill="#22D3EE">recomputable</text>
 <text x="562" y="498" font-size="20" font-weight="750" class="t">NodeData</text>
 <rect x="560" y="516" width="420" height="54" rx="12" fill="#111A2F" fill-opacity=".92" stroke="#2A3D66" stroke-opacity=".8"/><circle cx="580" cy="536" r="9" fill="#34D399" fill-opacity=".18" stroke="#34D399" stroke-width="1.4"/><path d="M576 536l2.8 2.9 5.2-5.6" fill="none" stroke="#34D399" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><text x="598" y="541" font-size="16" font-weight="650" class="t">Prefix index</text><text x="598" y="557" font-size="13" class="d m">content identity · lookup · fetch</text>
-<rect x="560" y="580" width="420" height="54" rx="12" fill="#111A2F" fill-opacity=".92" stroke="#2A3D66" stroke-opacity=".8"/><circle cx="580" cy="600" r="9" fill="#34D399" fill-opacity=".18" stroke="#34D399" stroke-width="1.4"/><path d="M576 600l2.8 2.9 5.2-5.6" fill="none" stroke="#34D399" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><text x="598" y="605" font-size="16" font-weight="650" class="t">Keep-or-recompute</text><text x="598" y="621" font-size="13" class="d m">cost-based tiering · priorities</text>
+<rect x="560" y="580" width="420" height="54" rx="12" fill="#111A2F" fill-opacity=".92" stroke="#2A3D66" stroke-opacity=".8"/><circle cx="580" cy="600" r="9" fill="none" stroke="#FBBF24" stroke-width="1.4"/><path d="M580 591a9 9 0 0 1 0 18z" fill="#FBBF24"/><text x="598" y="605" font-size="16" font-weight="650" class="t">Keep-or-recompute</text><text x="598" y="621" font-size="13" class="d m">policy in place · no cost data yet</text>
 <rect x="560" y="646" width="104" height="40" rx="10" fill="#111A2F" fill-opacity=".92" stroke="#2A3D66" stroke-opacity=".8"/><text x="612.0" y="671" text-anchor="middle" font-size="14.5" font-weight="650" class="t">DRAM</text>
 <path d="M667 666h14M676 661l5 5-5 5" fill="none" stroke="#61739A" stroke-width="1.6"/>
-<rect x="684" y="646" width="104" height="40" rx="10" fill="#111A2F" fill-opacity=".92" stroke="#2A3D66" stroke-opacity=".8"/><text x="736.0" y="671" text-anchor="middle" font-size="14.5" font-weight="650" class="t">NVMe</text>
+<rect x="684" y="646" width="104" height="40" rx="10" fill="#111A2F" fill-opacity=".92" stroke="#2A3D66" stroke-opacity=".8" stroke-dasharray="5 5"/><text x="736.0" y="671" text-anchor="middle" font-size="14.5" font-weight="650" class="t">NVMe</text>
 <path d="M791 666h14M800 661l5 5-5 5" fill="none" stroke="#61739A" stroke-width="1.6"/>
-<rect x="808" y="646" width="152" height="40" rx="10" fill="#111A2F" fill-opacity=".92" stroke="#2A3D66" stroke-opacity=".8"/><text x="884.0" y="671" text-anchor="middle" font-size="14.5" font-weight="650" class="t">S3 · Alluxio</text>
-<rect x="560" y="696" width="400" height="4" rx="2" fill="url(#heat)"/>
-<text x="562" y="744" font-size="13" class="s m">cache · a lost entry is recomputed</text>
+<rect x="808" y="646" width="152" height="40" rx="10" fill="#111A2F" fill-opacity=".92" stroke="#2A3D66" stroke-opacity=".8" stroke-dasharray="5 5"/><text x="884.0" y="671" text-anchor="middle" font-size="14.5" font-weight="650" class="t">S3 · Alluxio</text>
+<rect x="560" y="696" width="104" height="4" rx="2" fill="url(#heat)"/>
+<text x="684" y="704" font-size="13" class="d m">built · not connected yet</text>
+<text x="562" y="744" font-size="13" class="s m">in memory · a lost entry is recomputed</text>
 <path d="M270.0 792V766" stroke="#A78BFA" stroke-width="2" class="march"/>
 <path d="M770.0 792V766" stroke="#22D3EE" stroke-width="2" class="march"/>
 <rect x="100" y="800" width="840" height="40" rx="20" fill="url(#span)" opacity=".30" filter="url(#bloom)" class="breathe"/>

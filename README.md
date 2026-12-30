@@ -5,14 +5,14 @@
 
 [![CI](https://github.com/Stephen-Pu/agent-state-storage/actions/workflows/ci.yml/badge.svg)](https://github.com/Stephen-Pu/agent-state-storage/actions)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![KV state layer](https://img.shields.io/badge/KV%20state%20layer-shipped-brightgreen)](#what-works-today)
+[![KV state layer](https://img.shields.io/badge/KV%20state%20layer-partial-yellow)](#what-works-today)
 [![Session layer](https://img.shields.io/badge/session%20layer-building-orange)](#roadmap)
 
 **An agent session is more than a chat log.** It is the model's KV cache, the sandbox it works in, the memory it carries and the steps it has already taken. Agent teams need to **fork** that session for sub-agents and tree search, **resume** it after a crash without replaying tool calls, and **erase** a user from it when the law says so.
 
 Every major platform now does a piece of this, inside its own walls. **AgentStateStorage is the open, self-hosted version**: one session tree for every kind of agent state, with compliance built in, on your infrastructure, under any inference engine and any cloud.
 
-> **Status, honestly.** The KV state layer underneath (identity addressing, tiering, the keep-or-recompute brain) is **built and tested**. Quotas, priorities and allowed identities of a tenant can be set, but **nothing enforces them yet**. The first piece of the session layer is **usable today on one node**: a gRPC session API, a Python SDK, and drop-in persistence for the **OpenAI Agents SDK** and **LangGraph** ([try it](#try-it)). The session tree and erase · hold · audit are **what we are building now**. The [capability matrix](#capability-matrix) is the contract.
+> **Status, honestly.** The KV state layer underneath **works in memory on one node** (identity addressing, prefix index, DRAM cache). Its NVMe and object-storage tiers are built and tested as parts, but **the node does not use them yet**. Quotas, priorities and allowed identities of a tenant can be set, but **nothing enforces them yet**. The first piece of the session layer is **usable today on one node**: a gRPC session API, a Python SDK, and drop-in persistence for the **OpenAI Agents SDK** and **LangGraph** ([try it](#try-it)). The session tree and erase · hold · audit are **what we are building now**. The [capability matrix](#capability-matrix) is the contract.
 
 ---
 
@@ -85,13 +85,13 @@ graph = builder.compile(checkpointer=AgentStateSaver(client), store=AgentStateSt
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg">
-  <img alt="System architecture as of M1. Agents (OpenAI Agents SDK, LangGraph, your own loop: shipped; MCP clients: M3) reach the session-state plane through the Python SDK and gRPC, where mTLS supplies the tenant. Inference engines (vLLM: partial, the connector interface has not run with a real engine; SGLang and Dynamo: M4; TensorRT-LLM: later) reach the KV-cache plane through the C ABI and gRPC, where tenant binding is still off. Inside one kvstore-node process: session state, agentstate.v1 with items, records and blobs, fsynced before acknowledgement, one replica on local disk; and the KV cache, NodeData with a content-identity prefix index, keep-or-recompute tiering and DRAM to NVMe to S3 or Alluxio. A planned session tree with erase, hold and audit (M2) spans both planes. Around the node: a control plane (etcd membership, HRW routing, operator and CRD: shipped; tenant quotas: partial, not enforced yet) and peer nodes (lookup forwarding: shipped; cross-node data path: M4)." src="docs/assets/architecture-light.svg" width="100%">
+  <img alt="System architecture as of M1. Agents (OpenAI Agents SDK, LangGraph, your own loop: shipped; MCP clients: M3) reach the session-state plane through the Python SDK and gRPC, where mTLS supplies the tenant. Inference engines (vLLM: partial, the connector interface has not run with a real engine; SGLang and Dynamo: M4; TensorRT-LLM: later) reach the KV-cache plane through the C ABI and gRPC, where tenant binding is still off. Inside one kvstore-node process: session state, agentstate.v1 with items, records and blobs, fsynced before acknowledgement, one replica on local disk; and the KV cache, NodeData with a content-identity prefix index and a DRAM tier; the keep-or-recompute policy gets no cost data yet, and the NVMe and S3 or Alluxio tiers are built but not connected. A planned session tree with erase, hold and audit (M2) spans both planes. Around the node: a control plane (etcd membership, HRW routing, operator and CRD: shipped; tenant quotas: partial, not enforced yet) and peer nodes (lookup forwarding: shipped; cross-node data path: M4)." src="docs/assets/architecture-light.svg" width="100%">
 </picture>
 
 One node process serves two planes, split by one question: *can it be recomputed?*
 
 - **Session state (irreplaceable)**: conversation items, framework checkpoints and stores, and workspace blobs, served by `agentstate.v1`. Governed by durability: every write is fsynced before it is acknowledged. Today that is one replica on the node's local disk (`--state-dir`); replication and an object-storage copy are on the roadmap.
-- **KV cache (recomputable)**: attention KV prefixes, served by `NodeData` to inference engines. Governed by cost: content-identity addressing, a keep-or-recompute brain, and DRAM → NVMe → object storage tiering (S3 API, including an Alluxio multi-cloud UFS). Losing an entry costs a recompute, not data.
+- **KV cache (recomputable)**: attention KV prefixes, served by `NodeData` to inference engines. Content-identity addressing and an in-memory cache work today. The design is governed by cost: a keep-or-recompute brain, and DRAM → NVMe → object storage tiering (S3 API, including an Alluxio multi-cloud UFS). Those tiers are built and tested as parts, but the node does not connect them yet, and the policy stores everything because it gets no cost data. Losing an entry costs a recompute, not data.
 - **The session tree (M2)** spans both. A snapshot references the items, records, blobs and KV prefix together, and lineage lets an erase cascade from a user to everything derived from them while a legal hold keeps the audit log.
 
 Around the node sit a control plane (etcd membership, HRW routing, the Kubernetes operator and `KVCacheTenant` CRD) and peer nodes that forward lookups; the cross-node data path is M4. The operator checks the quotas, priority and allowed identities of a `KVCacheTenant` and publishes them to etcd, but no node reads them yet. On the session API the tenant comes from the mTLS client certificate; on the KV API that binding exists but is not on yet (see [SECURITY.md](SECURITY.md)).
@@ -100,11 +100,13 @@ Around the node sit a control plane (etcd membership, HRW routing, the Kubernete
 
 ## Capability matrix
 
-As of 2026-10. ✅ built and tested · 🟡 partial · 🚧 next (M1–M2) · ⏳ later.
+As of 2026-12. ✅ built and tested · 🟡 partial · 🚧 next (M1–M2) · ⏳ later.
 
 | Capability | Status | Notes |
 |---|:---:|---|
-| KV state: identity addressing, DRAM/NVMe/object tiers, keep-or-recompute brain | ✅ | Single node |
+| KV state: identity addressing, prefix index, DRAM cache | ✅ | Single node. The size is fixed for now: at most 64 MiB, and 4 MiB per entry |
+| KV state on NVMe and object storage | 🟡 | Built and tested as parts; the node does not use them yet |
+| Keep-or-recompute brain | 🟡 | The policy runs, but gets no cost data yet, so it stores everything |
 | Per-tenant quotas, priorities and allowed identities | 🟡 | Settings are checked and published; nothing enforces them yet |
 | KV state across nodes (zero-copy data path, RDMA backends) | ⏳ | Interfaces in place; in-process today |
 | Durable ingest for irreplaceable state (WAL, crash recovery) | 🟡 | Single node; survives a process restart, not a node loss |
@@ -137,14 +139,14 @@ The other adapters under `src/adapters/` are interface shims, not engine integra
 
 ## What works today
 
-- **L1 engine**: BLAKE3 identity hashing, lock-free ART reads, persistent ART with WAL, cross-process pull, transfer scheduler with three priority classes and anti-starvation (C ABI only; the gRPC service does not use the priority of a request yet).
+- **L1 engine**: BLAKE3 identity hashing, lock-free ART reads, cross-process pull, transfer scheduler with three priority classes and anti-starvation (C ABI only; the gRPC service does not use the priority of a request yet).
 - **L2 coordination**: HRW + Bloom routing, etcd membership.
-- **L3 service**: mTLS with rotation, optional fail-closed regulated mode. 3-D quotas exist as a tested library that the node does not use yet.
-- **L4 integration**: vLLM connector interface, gRPC service, OTLP traces, Prometheus metrics.
+- **L3 service**: mTLS with rotation, optional fail-closed regulated mode. 3-D quotas, the NVMe and object-storage tiers and the persistent ART (WAL) exist as tested libraries that the node does not use yet.
+- **L4 integration**: vLLM connector interface, gRPC service, Prometheus metrics. An OTLP trace exporter exists as a tested library; the node does not load it yet.
 - **Kubernetes**: Helm chart, operator, `KVCacheTenant` CRD, kind end-to-end test.
-- **B-plane, first step**: durable single-node ingest (`StatePut` / `StateGet` over a WAL, with DRAM degradation and replay).
+- **B-plane, first step**: durable single-node ingest (`StatePut` / `StateGet` over a WAL, with DRAM degradation and replay), as a tested library. The node keeps durable state through the session API below.
 - **Session API (M1)**: `agentstate.v1` gRPC service in `kvstore-node` (`--state-dir` for durability), Python SDK, OpenAI Agents SDK and LangGraph integrations.
-- **Tests**: 580+ C++ tests (ctest) plus Go and Python suites, including LangGraph's checkpointer conformance suite; CI runs on Ubuntu 22.04, and on 24.04 for the gRPC node and the Python SDK.
+- **Tests**: 720+ C++ tests (ctest) plus Go and Python suites, including LangGraph's checkpointer conformance suite; CI runs on Ubuntu 22.04, and on 24.04 for the gRPC node and the Python SDK.
 
 Security posture and known gaps: [SECURITY.md](SECURITY.md).
 
