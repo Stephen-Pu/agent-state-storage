@@ -5,10 +5,12 @@
 
 #include <cerrno>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 
 #include "persist/append_record.h"
 #include "persist/read_file.h"
+#include "persist/torn_tail.h"
 
 namespace kvcache::node::persist {
 namespace {
@@ -36,6 +38,7 @@ uint32_t Crc32(const uint8_t* p, std::size_t n) {
 constexpr uint8_t  kOpPut     = 1;
 constexpr std::size_t kKeyLen = 16;
 constexpr std::size_t kIdLen  = sizeof(common::StateIdentity);  // 128
+constexpr std::size_t kMinRecord = 4 + 1 + kKeyLen + kIdLen + 4 + 4;  // empty blob
 
 // Little-endian append helpers.
 void PutU32(std::vector<uint8_t>& b, uint32_t v) {
@@ -63,38 +66,42 @@ std::unique_ptr<StateWal> StateWal::Open(const std::string& path, std::string* e
         ::close(rfd);
         if (!read_ok) return nullptr;
 
-        std::size_t off = 0;
-        std::size_t good_end = 0;  // byte offset past the last fully-valid record
-        while (off + 4 <= buf.size()) {
+        std::size_t off = 0;  // past the last fully-valid record
+        while (buf.size() - off >= kMinRecord) {
+            const std::size_t remaining = buf.size() - off;
             const uint32_t rec_len = GetU32(buf.data() + off);
-            if (rec_len < 4 + 1 + kKeyLen + kIdLen + 4 + 4) break;  // impossibly short → torn
-            if (off + rec_len > buf.size()) break;                   // short tail → torn
-            const uint8_t* body     = buf.data() + off + 4;          // [op .. blob]
-            const std::size_t body_len = rec_len - 4 - 4;            // exclude len + crc
-            const uint32_t want_crc = GetU32(buf.data() + off + rec_len - 4);
-            if (Crc32(body, body_len) != want_crc) break;            // corrupt → torn
-
-            const uint8_t op = body[0];
-            if (op == kOpPut) {
-                const uint8_t* kp = body + 1;
-                const uint8_t* bl = kp + kKeyLen + kIdLen;
-                const uint32_t blob_len = GetU32(bl);
-                const uint8_t* blob = bl + 4;
-                // blob_len must exactly account for the rest of the record body;
-                // a mismatch means a corrupt-but-CRC-valid record (or a torn
-                // write that happened to land on a CRC collision) — treat it
-                // the same as a CRC mismatch and stop replay here.
-                if (blob_len != body_len - (1 + kKeyLen + kIdLen + 4)) break;
+            const uint8_t* body    = buf.data() + off + 4;           // [op .. blob]
+            const uint8_t* kp      = body + 1;
+            const uint8_t* blob    = kp + kKeyLen + kIdLen + 4;
+            // The checksum does not cover rec_len, but a PUT has the length of
+            // its blob, so a damaged rec_len does not make it unreadable.
+            const std::size_t want_len =
+                body[0] == kOpPut ? kMinRecord + GetU32(blob - 4) : std::size_t{rec_len};
+            if (want_len < kMinRecord || want_len > remaining ||
+                Crc32(body, want_len - 8) != GetU32(body + want_len - 8)) {
+                if (!IsTornTail(buf, off, rec_len, kMinRecord)) {
+                    if (err) {
+                        *err = path + " is corrupt at offset " + std::to_string(off) +
+                               " with more data after it; refusing to truncate";
+                    }
+                    return nullptr;
+                }
+                break;
+            }
+            if (rec_len != want_len) {
+                std::fprintf(stderr, "%s: the record at offset %zu has a damaged length; its content is intact\n",
+                             path.c_str(), off);
+            }
+            if (body[0] == kOpPut) {
                 tier::DramKey key{};
                 std::memcpy(key.bytes.data(), kp, kKeyLen);
-                self->map_[key].assign(blob, blob + blob_len);
+                self->map_[key].assign(blob, blob + (want_len - kMinRecord));
             }
-            off      += rec_len;
-            good_end  = off;
+            off += want_len;
         }
         // Truncate any torn tail so future appends start from a clean boundary.
-        if (good_end < buf.size()) {
-            if (::truncate(path.c_str(), static_cast<off_t>(good_end)) != 0) {
+        if (off < buf.size()) {
+            if (::truncate(path.c_str(), static_cast<off_t>(off)) != 0) {
                 if (err) *err = std::string("state_wal truncate torn tail: ") + std::strerror(errno);
                 return nullptr;
             }

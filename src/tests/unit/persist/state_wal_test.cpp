@@ -2,6 +2,7 @@
 #include "persist/state_wal.h"
 
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <gtest/gtest.h>
@@ -33,6 +34,29 @@ StateIdentity MakeId(uint8_t seed) {
     id.state_kind = SK_MEMORY;
     id.content_hash[0] = seed;
     return id;
+}
+off_t FileSize(const std::string& path) {
+    struct stat st {};
+    return ::stat(path.c_str(), &st) == 0 ? st.st_size : -1;
+}
+// Write a log with `n` records and return where each one starts, and the end.
+std::vector<off_t> WriteLog(const std::string& path, int n) {
+    std::remove(path.c_str());
+    std::string err;
+    auto wal = StateWal::Open(path, &err);
+    std::vector<off_t> at{0};
+    for (int i = 1; wal && i <= n; ++i) {
+        const std::vector<uint8_t> blob(100, static_cast<uint8_t>(i));
+        EXPECT_TRUE(wal->Append(MakeKey(i), MakeId(i), blob.data(), blob.size(), &err)) << err;
+        at.push_back(FileSize(path));
+    }
+    return at;
+}
+void Overwrite(const std::string& path, off_t at, uint8_t byte) {
+    const int fd = ::open(path.c_str(), O_WRONLY);
+    ASSERT_GE(fd, 0);
+    EXPECT_EQ(::pwrite(fd, &byte, 1, at), 1);
+    ::close(fd);
 }
 }  // namespace
 
@@ -105,5 +129,60 @@ TEST(StateWal, TornTailRecordIsTruncatedOnReplay) {
     std::vector<uint8_t> c(8, 0xCC);
     ASSERT_TRUE(wal2->Append(MakeKey(3), MakeId(3), c.data(), c.size(), &err)) << err;
     ASSERT_TRUE(wal2->Get(MakeKey(3), &out)); EXPECT_EQ(out, c);
+    std::remove(path.c_str());
+}
+
+// Everything after a damaged record was acknowledged and cannot be made again.
+TEST(StateWal, DamageBeforeTheLastRecordRefusesToOpen) {
+    const std::string path = TempWalPath("midcorrupt");
+    const std::vector<off_t> at = WriteLog(path, 3);
+    Overwrite(path, at[2] - 10, 0xEE);  // the blob of the second record
+    std::string err;
+    EXPECT_EQ(StateWal::Open(path, &err), nullptr);
+    EXPECT_NE(err.find("corrupt at offset " + std::to_string(at[1])), std::string::npos) << err;
+    EXPECT_EQ(FileSize(path), at[3]);  // nothing truncated
+    std::remove(path.c_str());
+}
+
+// The content of a record with a damaged length is still whole.
+TEST(StateWal, DamagedLengthLosesNothing) {
+    const std::string path = TempWalPath("badlength");
+    struct { const char* what; off_t offset; uint8_t byte; } const cases[] = {
+        {"points past the end", 3, 0x40},
+        {"points into the next record", 0, 0xFF},
+        {"too short for a record", 1, 0x00},
+    };
+    for (const auto& c : cases) {
+        for (const int damaged : {0, 1, 2}) {
+            SCOPED_TRACE(std::string(c.what) + ", record " + std::to_string(damaged));
+            const std::vector<off_t> at = WriteLog(path, 3);
+            Overwrite(path, at[damaged] + c.offset, c.byte);
+            std::string err;
+            auto wal = StateWal::Open(path, &err);
+            ASSERT_NE(wal, nullptr) << err;
+            EXPECT_EQ(wal->Size(), 3u);
+            EXPECT_EQ(FileSize(path), at[3]);
+        }
+    }
+    std::remove(path.c_str());
+}
+
+// A crash can cut the last record off, or leave some of its bytes unwritten.
+TEST(StateWal, DamagedLastRecordIsDropped) {
+    const std::string path = TempWalPath("lastcorrupt");
+    for (const bool cut : {true, false}) {
+        SCOPED_TRACE(cut ? "cut off" : "blob not written");
+        const std::vector<off_t> at = WriteLog(path, 3);
+        if (cut) {
+            ASSERT_EQ(::truncate(path.c_str(), at[3] - 10), 0);
+        } else {
+            Overwrite(path, at[3] - 10, 0);
+        }
+        std::string err;
+        auto wal = StateWal::Open(path, &err);
+        ASSERT_NE(wal, nullptr) << err;
+        EXPECT_EQ(wal->Size(), 2u);
+        EXPECT_EQ(FileSize(path), at[2]);
+    }
     std::remove(path.c_str());
 }

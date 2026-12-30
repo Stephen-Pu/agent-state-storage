@@ -262,6 +262,41 @@ TEST(OrderedLogStore, CorruptRecordInMiddleRefusesToOpen) {
     std::remove(path.c_str());
 }
 
+// A damaged length can point past the end of the file, like that of a record
+// that was cut off by a crash. The record is still whole, and so are those after
+// it.
+TEST(OrderedLogStore, DamagedLengthLosesNothing) {
+    const std::string path = TempLogPath("badlength");
+    for (const int damaged : {0, 1, 2}) {
+        for (const char high : {'\x40', '\x00'}) {
+            SCOPED_TRACE("record " + std::to_string(damaged) + (high ? " too long" : " too short"));
+            std::remove(path.c_str());
+            std::string err;
+            off_t at[4] = {};
+            {
+                auto s = OrderedLogStore::Open(path, &err);
+                ASSERT_NE(s, nullptr) << err;
+                for (int i = 0; i < 3; ++i) {
+                    ASSERT_TRUE(s->Apply({Put("k" + std::to_string(i), "v")}, &err)) << err;
+                    at[i + 1] = static_cast<off_t>(s->LogBytes());
+                }
+            }
+            const int fd = ::open(path.c_str(), O_RDWR);
+            ASSERT_GE(fd, 0);
+            ASSERT_EQ(::pwrite(fd, &high, 1, at[damaged] + (high ? 3 : 0)), 1);
+            ::close(fd);
+
+            auto s = OrderedLogStore::Open(path, &err);
+            ASSERT_NE(s, nullptr) << err;
+            for (int i = 0; i < 3; ++i) {
+                EXPECT_EQ(s->Get("k" + std::to_string(i)).value_or("?"), "v") << i;
+            }
+            EXPECT_EQ(static_cast<off_t>(s->LogBytes()), at[3]);
+        }
+    }
+    std::remove(path.c_str());
+}
+
 TEST(OrderedLogStore, CorruptLastRecordIsTreatedAsTornTail) {
     const std::string path = TempLogPath("lastcorrupt");
     std::remove(path.c_str());
