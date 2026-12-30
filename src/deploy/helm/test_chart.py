@@ -60,9 +60,9 @@ def volume_at(pod, path):
 
 
 class Cluster(unittest.TestCase):
-    """A node joins the others only if it gets all three flags."""
+    """A node registers only if it gets all three flags."""
 
-    def test_nodes_find_each_other_in_etcd(self):
+    def test_nodes_register_in_etcd(self):
         pod = node_pod()
         etcd = flag(pod, "--etcd-endpoints")
         self.assertEqual(etcd, ",".join(f"rel-etcd-{i}.rel-etcd:2379" for i in range(3)))
@@ -75,6 +75,11 @@ class Cluster(unittest.TestCase):
             self.assertRegex(value or "", r"^\$\(\w+\)$", name)
             source = env[value[2:-1]]["valueFrom"]["fieldRef"]["fieldPath"]
             self.assertEqual(source, field)
+
+    def test_nodes_do_not_forward_cached_kv(self):
+        # Most lookups would go to another node than the write did.
+        env = {e["name"]: e.get("value") for e in node_pod()["containers"][0]["env"]}
+        self.assertEqual(env.get("KVCACHE_KV_FORWARDING"), "off")
 
     def test_nodes_can_resolve_the_names_of_etcd(self):
         # With the network of the host, the default policy skips the cluster's DNS.

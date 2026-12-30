@@ -48,10 +48,12 @@ Clusters created through the operator (`KVCacheCluster`) do get mTLS.
 
 ### etcd
 
-The nodes find each other in etcd, and the control plane finds them there. They
-share cached KV: each entry is written to one node and looked up at that node, so
-the hosts must reach each other on port 7000. Agent sessions are not shared; they
-stay on the node they were written to.
+The nodes register in etcd, and the control plane finds them there.
+
+Each node serves the agent sessions and the cached KV that were written to it, and
+nothing else. So a client must keep to one node. Nodes can also forward calls for
+cached KV to each other, but the chart turns that off (`KVCACHE_KV_FORWARDING`):
+writes and lookups often choose different nodes, and most lookups then miss.
 
 With `etcd.byoEtcd=true`, give each release an etcd of its own. The keys do not
 contain the name of a release, so two releases on one etcd would act as one cluster.
