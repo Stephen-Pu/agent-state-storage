@@ -34,6 +34,7 @@ spec:
                   properties:
                     pinnedBytes:  {type: string}
                     dramBytes:    {type: string}
+                    maxEntryBytes: {type: string}
                     nvmePath:     {type: string}
                     nvmeBytes:    {type: string}
                     enableCold:   {type: boolean}

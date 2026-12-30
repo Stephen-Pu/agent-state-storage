@@ -86,6 +86,20 @@ Phase H-4 landed:
   surface on `KVCacheTenant.status.conditions`. Reading them in
   kvstore-node and the CP is still to do.
 
+## Cached KV
+
+`spec.tier.dramBytes` is the memory of each node for finished entries, and
+`pinnedBytes` the memory for entries that are being written. Each of those takes
+`maxEntryBytes` (default `4Mi`), the largest entry a node accepts. A node does not
+start, and its log says why, if `pinnedBytes` is not a multiple of `maxEntryBytes`,
+or if the two take more than nine tenths of the memory that `nodeResources`, or the
+machine, allows.
+
+Older operators did not pass these sizes on, and the nodes kept at most 64 MiB. So
+when you update the operator, it restarts the nodes one by one, and they then take
+the memory that the `KVCacheCluster` names. If the first one does not start, the
+others go on as they are. Check the sizes before the update.
+
 ## Agent session state
 
 Each `kvstore-node` pod keeps agent session state (`agentstate.v1`) on its own
@@ -238,8 +252,9 @@ spec:
   image: ghcr.io/stephen-pu/kvcache:dev
   nixlBackend: tcp
   tier:
-    pinnedBytes: 32Gi
-    dramBytes:   128Gi
+    pinnedBytes: 8Gi          # entries that are being written
+    dramBytes:   96Gi         # finished entries
+    maxEntryBytes: 64Mi       # the largest entry; pinnedBytes is a multiple of it
     nvmePath:    /var/lib/kvcache/nvme.bin
     nvmeBytes:   1Ti
 YAML

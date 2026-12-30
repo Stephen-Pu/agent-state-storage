@@ -16,6 +16,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"math/big"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -174,6 +175,32 @@ func TestNodesKnowTheNameInTheirCertificate(t *testing.T) {
 	}
 	if err := leaf.VerifyHostname(name); err != nil {
 		t.Error(err)
+	}
+}
+
+// The nodes take the sizes from their environment. They do not read the ConfigMap.
+func TestNodesGetTheCacheSizes(t *testing.T) {
+	cluster := sampleCluster()
+	sizes := func() map[string]string {
+		got := map[string]string{}
+		for _, e := range DesiredStatefulSet(cluster, false).Spec.Template.Spec.Containers[0].Env {
+			if strings.HasPrefix(e.Name, "KVCACHE_TIER_") || e.Name == "KVCACHE_MAX_ENTRY_BYTES" {
+				got[e.Name] = e.Value
+			}
+		}
+		return got
+	}
+	want := map[string]string{
+		"KVCACHE_TIER_PINNED_BYTES": cluster.Spec.Tier.PinnedBytes,
+		"KVCACHE_TIER_DRAM_BYTES":   cluster.Spec.Tier.DramBytes,
+	}
+	if got := sizes(); !reflect.DeepEqual(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+	cluster.Spec.Tier.MaxEntryBytes = "64Mi"
+	want["KVCACHE_MAX_ENTRY_BYTES"] = "64Mi"
+	if got := sizes(); !reflect.DeepEqual(got, want) {
+		t.Errorf("got %v, want %v", got, want)
 	}
 }
 

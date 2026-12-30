@@ -107,6 +107,8 @@ type ControlPlaneSpec struct {
 type TierSpec struct {
 	PinnedBytes  string `json:"pinnedBytes"`            // e.g. "32Gi"
 	DramBytes    string `json:"dramBytes"`              // e.g. "128Gi"
+	// The largest cached entry. PinnedBytes must be a multiple of it. Default: "4Mi".
+	MaxEntryBytes string `json:"maxEntryBytes,omitempty"`
 	NvmePath     string `json:"nvmePath,omitempty"`     // e.g. "/var/lib/kvcache/nvme.bin"
 	NvmeBytes    string `json:"nvmeBytes,omitempty"`    // e.g. "1Ti"
 	EnableCold   bool   `json:"enableCold,omitempty"`
