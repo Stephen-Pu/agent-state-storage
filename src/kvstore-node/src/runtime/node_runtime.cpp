@@ -17,6 +17,7 @@
 #include <string_view>
 
 #include "metrics.h"
+#include "runtime/socket_io.h"
 
 namespace kvcache::node::runtime {
 
@@ -69,6 +70,7 @@ int BindListener(const std::string& host, uint16_t port,
         ::close(fd);
         return -1;
     }
+    ::fcntl(fd, F_SETFL, O_NONBLOCK);  // see AcceptNext
     if (::listen(fd, 32) != 0) {
         if (err) *err = std::string("listen: ") + std::strerror(errno);
         ::close(fd);
@@ -85,28 +87,15 @@ int BindListener(const std::string& host, uint16_t port,
     return fd;
 }
 
-bool WriteAll(int fd, const void* buf, std::size_t n) {
-    auto* p = static_cast<const char*>(buf);
-    while (n > 0) {
-        ssize_t w = ::send(fd, p, n, 0);
-        if (w < 0) {
-            if (errno == EINTR) continue;
-            return false;
-        }
-        if (w == 0) return false;
-        p += w;
-        n -= static_cast<std::size_t>(w);
-    }
-    return true;
-}
-
 // Read up to the first CRLF CRLF (end of HTTP request headers). Returns
-// the request line on success or empty on error/closed.
-std::string ReadRequestLine(int fd) {
+// the request line on success or empty on error/closed. All of it must arrive
+// within `timeout`, or a client that sends one byte at a time holds up others.
+std::string ReadRequestLine(const SocketIo& io, std::chrono::milliseconds timeout) {
+    const auto  deadline = SocketIo::Clock::now() + timeout;
     std::string buf;
     char b[1024];
     while (buf.find("\r\n\r\n") == std::string::npos && buf.size() < 8192) {
-        ssize_t r = ::recv(fd, b, sizeof(b), 0);
+        const ssize_t r = io.ReadSome(b, sizeof(b), deadline);
         if (r <= 0) return {};
         buf.append(b, static_cast<std::size_t>(r));
     }
@@ -115,7 +104,7 @@ std::string ReadRequestLine(int fd) {
     return buf.substr(0, end);
 }
 
-void WriteHttpResponse(int fd, int status, std::string_view content_type,
+void WriteHttpResponse(const SocketIo& io, int status, std::string_view content_type,
                         std::string_view body) {
     std::string head;
     head.reserve(128);
@@ -129,8 +118,7 @@ void WriteHttpResponse(int fd, int status, std::string_view content_type,
     head += std::to_string(body.size());
     head += "\r\n";
     head += "Connection: close\r\n\r\n";
-    WriteAll(fd, head.data(), head.size());
-    WriteAll(fd, body.data(), body.size());
+    if (io.WriteAll(head.data(), head.size())) io.WriteAll(body.data(), body.size());
 }
 
 }  // namespace
@@ -207,20 +195,13 @@ void NodeRuntime::Stop() {
     if (!stop_.compare_exchange_strong(expected, true)) {
         // Already stopping; just join if a Wait()er is still around.
     }
-    // Shutdown both listeners so accept() returns. Close after shutdown
-    // so an in-flight client connection doesn't dangle.
-    if (grpc_fd_ >= 0) {
-        ::shutdown(grpc_fd_, SHUT_RDWR);
-        ::close(grpc_fd_);
-        grpc_fd_ = -1;
-    }
-    if (metrics_fd_ >= 0) {
-        ::shutdown(metrics_fd_, SHUT_RDWR);
-        ::close(metrics_fd_);
-        metrics_fd_ = -1;
-    }
+    // The threads see stop_ within kStopCheck. Close only then: they use the
+    // descriptors, and the number of a closed one is soon given to a new file.
     if (grpc_thread_.joinable())    grpc_thread_.join();
     if (metrics_thread_.joinable()) metrics_thread_.join();
+    if (grpc_fd_ >= 0)    ::close(grpc_fd_);
+    if (metrics_fd_ >= 0) ::close(metrics_fd_);
+    grpc_fd_ = metrics_fd_ = -1;
 
     {
         std::lock_guard<std::mutex> lk(wait_mu_);
@@ -233,13 +214,7 @@ void NodeRuntime::Stop() {
 }
 
 void NodeRuntime::GrpcAcceptLoop() {
-    while (!stop_.load(std::memory_order_acquire) && grpc_fd_ >= 0) {
-        int conn = ::accept(grpc_fd_, nullptr, nullptr);
-        if (conn < 0) {
-            if (stop_.load(std::memory_order_acquire)) return;
-            if (errno == EINTR) continue;
-            return;
-        }
+    for (int conn; (conn = AcceptNext(grpc_fd_, stop_)) >= 0;) {
         // Phase L-1 just keeps the port alive for the readiness probe.
         // The TCPSocket check the operator sets only needs accept() to
         // succeed; the body never matters. Close immediately so we don't
@@ -249,42 +224,37 @@ void NodeRuntime::GrpcAcceptLoop() {
 }
 
 void NodeRuntime::MetricsAcceptLoop() {
-    while (!stop_.load(std::memory_order_acquire) && metrics_fd_ >= 0) {
-        int conn = ::accept(metrics_fd_, nullptr, nullptr);
-        if (conn < 0) {
-            if (stop_.load(std::memory_order_acquire)) return;
-            if (errno == EINTR) continue;
-            return;
-        }
+    for (int conn; (conn = AcceptNext(metrics_fd_, stop_)) >= 0;) {
         HandleMetricsConnection(conn);
         ::close(conn);
     }
 }
 
 void NodeRuntime::HandleMetricsConnection(int fd) {
-    const auto req = ReadRequestLine(fd);
+    const SocketIo io(fd, opts_.metrics_client_timeout, &stop_);
+    const auto req = ReadRequestLine(io, opts_.metrics_client_timeout);
     if (req.empty()) return;
 
     // Parse "GET /path HTTP/1.1" — we only care about the path.
     auto sp1 = req.find(' ');
     auto sp2 = (sp1 != std::string::npos) ? req.find(' ', sp1 + 1) : std::string::npos;
     if (sp1 == std::string::npos || sp2 == std::string::npos) {
-        WriteHttpResponse(fd, 404, "text/plain", "bad request\n");
+        WriteHttpResponse(io, 404, "text/plain", "bad request\n");
         return;
     }
     const std::string path = req.substr(sp1 + 1, sp2 - sp1 - 1);
 
     if (path == "/healthz" || path == "/readyz") {
-        WriteHttpResponse(fd, 200, "text/plain", "ok\n");
+        WriteHttpResponse(io, 200, "text/plain", "ok\n");
         return;
     }
     if (path == "/metrics") {
         std::string body;
         kvcache::metrics::Registry::Default().Scrape(body);
-        WriteHttpResponse(fd, 200, "text/plain; version=0.0.4", body);
+        WriteHttpResponse(io, 200, "text/plain; version=0.0.4", body);
         return;
     }
-    WriteHttpResponse(fd, 404, "text/plain", "not found\n");
+    WriteHttpResponse(io, 404, "text/plain", "not found\n");
 }
 
 }  // namespace kvcache::node::runtime

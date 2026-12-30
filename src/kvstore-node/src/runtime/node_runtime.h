@@ -28,6 +28,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
@@ -50,6 +51,9 @@ class NodeRuntime {
         // claims it with a real grpc::Server instead. NodeRuntime
         // still owns the metrics port + signal handling regardless.
         bool        skip_grpc_listener = false;
+        // How long a client of the metrics port may take to send its request,
+        // and then to accept some of the answer. They are served one by one.
+        std::chrono::milliseconds metrics_client_timeout{2000};
 
         // Regulated Mode (A10). When .enabled is true, NodeRuntime refuses to
         // bind (Ok()==false, error() names the offending sink) if any configured

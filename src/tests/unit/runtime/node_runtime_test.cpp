@@ -12,19 +12,28 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "metrics.h"
 
 using kvcache::node::runtime::NodeRuntime;
 
 namespace {
+
+#ifdef MSG_NOSIGNAL
+constexpr int kNoSignal = MSG_NOSIGNAL;
+#else
+constexpr int kNoSignal = 0;
+#endif
 
 // Sync TCP connect on 127.0.0.1:port. Returns the connected fd or
 // -1 if the dial failed.
@@ -39,6 +48,10 @@ int Dial(uint16_t port) {
         ::close(fd);
         return -1;
     }
+#ifdef SO_NOSIGPIPE
+    const int yes = 1;
+    ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes));
+#endif
     return fd;
 }
 
@@ -129,6 +142,93 @@ TEST(NodeRuntimeTest, HealthzEndpointReturnsOk) {
     auto [head, body] = SplitHttp(resp);
     EXPECT_NE(head.find("HTTP/1.1 200"), std::string::npos);
     EXPECT_EQ(body, "ok\n");
+}
+
+// Writing to a connection that the client has reset raises SIGPIPE, which ends
+// the process unless it is suppressed.
+TEST(NodeRuntimeTest, ClientThatHangsUpDoesNotEndTheProcess) {
+    NodeRuntime rt(EphemeralOpts());
+    ASSERT_TRUE(rt.Ok());
+    rt.Start();
+    for (int i = 0; i < 300; ++i) {
+        const int fd = Dial(rt.MetricsPort());
+        ASSERT_GE(fd, 0);
+        const std::string req = "GET /metrics HTTP/1.1\r\n\r\n";
+        ::send(fd, req.data(), req.size(), 0);
+        const linger reset{1, 0};
+        ::setsockopt(fd, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset));
+        std::this_thread::sleep_for(std::chrono::microseconds(i % 5 * 100));
+        ::close(fd);
+    }
+    EXPECT_NE(HttpExchange(rt.MetricsPort(), "/healthz").find("200 OK"), std::string::npos);
+}
+
+TEST(NodeRuntimeTest, SlowClientsDoNotBlockTheOthersForLong) {
+    auto o = EphemeralOpts();
+    o.metrics_client_timeout = std::chrono::milliseconds(300);
+    NodeRuntime rt(o);
+    ASSERT_TRUE(rt.Ok());
+    rt.Start();
+    const int silent = Dial(rt.MetricsPort());
+    const int slow   = Dial(rt.MetricsPort());
+    std::atomic<bool> stop{false};
+    std::thread drip([&] {  // always something new, never a whole request
+        for (int i = 0; i < 100 && !stop; ++i) {
+            if (::send(slow, "x", 1, kNoSignal) != 1) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+    });
+    const auto start = std::chrono::steady_clock::now();
+    EXPECT_NE(HttpExchange(rt.MetricsPort(), "/healthz").find("200 OK"), std::string::npos);
+    EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(3));
+    stop = true;
+    drip.join();
+    ::close(silent);
+    ::close(slow);
+}
+
+// While no descriptor is left nobody can be served, but afterwards they must be.
+TEST(NodeRuntimeTest, ServesAgainAfterDescriptorsRanOut) {
+    NodeRuntime rt(EphemeralOpts());
+    ASSERT_TRUE(rt.Ok());
+    rt.Start();
+    rlimit old{};
+    ASSERT_EQ(::getrlimit(RLIMIT_NOFILE, &old), 0);
+    const rlimit few{64, old.rlim_max};
+    ASSERT_EQ(::setrlimit(RLIMIT_NOFILE, &few), 0);
+    std::vector<int> all;
+    const int client = ::socket(AF_INET, SOCK_STREAM, 0);
+    for (int fd; (fd = ::dup(client)) >= 0;) all.push_back(fd);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port   = htons(rt.MetricsPort());
+    ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    EXPECT_EQ(::connect(client, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    for (int fd : all) ::close(fd);
+    ::close(client);
+    ::setrlimit(RLIMIT_NOFILE, &old);
+    EXPECT_NE(HttpExchange(rt.MetricsPort(), "/healthz").find("200 OK"), std::string::npos);
+}
+
+TEST(NodeRuntimeTest, StopDoesNotWaitForAClient) {
+    auto o = EphemeralOpts();
+    o.metrics_client_timeout = std::chrono::seconds(20);
+    NodeRuntime rt(o);
+    ASSERT_TRUE(rt.Ok());
+    rt.Start();
+    const int silent = Dial(rt.MetricsPort());
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    // Without this the test would never end if Stop waits.
+    std::thread hang_up([&] {
+        std::this_thread::sleep_for(std::chrono::seconds(5));
+        ::shutdown(silent, SHUT_RDWR);
+    });
+    const auto start = std::chrono::steady_clock::now();
+    rt.Stop();
+    EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(2));
+    hang_up.join();
+    ::close(silent);
 }
 
 TEST(NodeRuntimeTest, UnknownPathReturns404) {
