@@ -448,16 +448,30 @@ class KVCacheVllmConnector(KVConnectorBase_V1, SupportsHMA):  # type: ignore[mis
         synchronous in this phase; an async-aware path (real
         ``is_async=True`` on the matching ``get_num_new_matched_tokens``)
         is Phase P-3.2.
+
+        Raises if the metadata of this step lists a hit that was not
+        loaded here: the scheduler has already taken those tokens off the
+        computation, so to go on would be to compute with empty KV.
         """
+        loaded = self._load_requests(forward_context, kwargs)
+        meta = getattr(self, "_connector_metadata", None)
+        hits = getattr(meta, "reported_tokens_by_request", None) or {}
+        missing = [rid for rid, n in hits.items() if n > 0 and rid not in loaded]
+        if missing:
+            raise RuntimeError(
+                f"the scheduler counts on cached KV for {missing}, "
+                "but this worker cannot load it")
+
+    def _load_requests(self, forward_context, kwargs) -> Set[str]:
+        """Stage what can be loaded, and return the ids of these requests."""
+        loaded: Set[str] = set()
         request_ids = kwargs.get("request_ids")
         layer_destinations = kwargs.get("layer_destinations") or {}
         if not request_ids and forward_context is not None:
             request_ids = getattr(forward_context, "request_ids", None) or []
             layer_destinations = (
                 getattr(forward_context, "layer_destinations", {}) or {})
-        if not request_ids:
-            return
-        for rid in request_ids:
+        for rid in request_ids or ():
             dests = layer_destinations.get(rid, {})
             # P-3.2 async path: a pre-fetched staging buffer is already
             # in-flight (or done) from get_num_new_matched_tokens. The
@@ -468,6 +482,7 @@ class KVCacheVllmConnector(KVConnectorBase_V1, SupportsHMA):  # type: ignore[mis
                 staged = self._async_driver.pop_staging(rid)
                 if staged is not None:
                     self._splitter.stage_load(rid, staged, dests)
+                    loaded.add(rid)
                     continue
             # Sync path (P-3.1): drive the inner Fetch + wait inline.
             entry = self._inner._reqs.get(rid)
@@ -480,6 +495,8 @@ class KVCacheVllmConnector(KVConnectorBase_V1, SupportsHMA):  # type: ignore[mis
             cid = self._inner.start_load_kv(rid, staging)
             self._inner.wait_for_layer_load(rid, cid)
             self._splitter.stage_load(rid, bytes(staging), dests)
+            loaded.add(rid)
+        return loaded
 
     def wait_for_layer_load(self, layer_name: str) -> None:
         """Phase P-3.1: slice this layer's bytes from each staged blob
@@ -505,11 +522,9 @@ class KVCacheVllmConnector(KVConnectorBase_V1, SupportsHMA):  # type: ignore[mis
           * ``token_ids_by_request`` — ``{rid: Sequence[int]}`` with the
             token sequence the eventual Save will Seal under
 
-        The bytes-per-request slicing is uniform: ``len(layer_bytes)``
-        is divided evenly across ``request_ids``. The single-request
-        case (the dominant prefill shape) is exact; mixed-batch sizing
-        is the engine's job to thread, and a future P-3.1 wires
-        per-request bounds through ``attn_metadata.seq_lens``.
+        The layer holds the requests one after the other, each with the
+        same number of bytes per token. If its length does not fit, the
+        batch is not saved.
         """
         rid_to_tokens = self._extract_save_targets(attn_metadata, kwargs)
         if not rid_to_tokens:
@@ -517,13 +532,20 @@ class KVCacheVllmConnector(KVConnectorBase_V1, SupportsHMA):  # type: ignore[mis
         layer_bytes = self._to_bytes(kv_layer)
         if not layer_bytes:
             return
-        nreq = len(rid_to_tokens)
-        per = len(layer_bytes) // nreq
-        for i, (rid, tokens) in enumerate(rid_to_tokens.items()):
-            chunk = layer_bytes[i * per : (i + 1) * per]
-            self._accum.accumulate(rid, layer_name, chunk)
-            if tokens:
-                self._accum.bind_request(rid, tokens)
+        per_token, rest = divmod(
+            len(layer_bytes), sum(len(t) for t in rid_to_tokens.values()))
+        if rest:
+            _log.warning(
+                "vllm_bridge: layer %r of requests %s not saved: %d bytes "
+                "cannot be divided among their tokens",
+                layer_name, list(rid_to_tokens), len(layer_bytes))
+            return
+        start = 0
+        for rid, tokens in rid_to_tokens.items():
+            end = start + len(tokens) * per_token
+            self._accum.accumulate(rid, layer_name, layer_bytes[start:end])
+            self._accum.bind_request(rid, tokens)
+            start = end
 
     def wait_for_save(self) -> None:
         """Commit every buffered per-layer save through the P-1 inner
