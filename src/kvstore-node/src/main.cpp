@@ -83,9 +83,7 @@ int main(int argc, char** argv) {
     std::string metrics_port_s = "9090";
     // mTLS paths — the operator-emitted StatefulSet passes the trio
     // because Phase H-3 wired a self-signed Secret into the pod spec.
-    // The kvstore-node binary records the paths for diagnostics today;
-    // actual TLS termination is a future phase (a follow-up will pass
-    // these into the grpc::ServerCredentials at server start).
+    // All three or none: GrpcServer refuses an incomplete set.
     std::string tls_ca, tls_cert, tls_key;
     // Phase Q-1 — cluster identity / discovery flags. Empty values
     // mean "single-node mode" (no etcd registration, no fan-out); the
@@ -132,7 +130,7 @@ int main(int argc, char** argv) {
         Usage(argv[0]);
         return 2;
     }
-    if (!tls_ca.empty() || !tls_cert.empty() || !tls_key.empty()) {
+    if (!tls_ca.empty() && !tls_cert.empty() && !tls_key.empty()) {
         std::fprintf(stderr,
             "kvstore-node: mTLS configured (ca=%s cert=%s key=%s)\n",
             tls_ca.c_str(), tls_cert.c_str(), tls_key.c_str());

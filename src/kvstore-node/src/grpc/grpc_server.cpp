@@ -27,8 +27,7 @@ std::string ReadFile(const std::string& path, std::string* err) {
     return ss.str();
 }
 
-// True iff all three TLS paths are set. We require the full trio so a
-// half-configured server doesn't silently fall back to insecure.
+// True iff all three TLS paths are set.
 bool AllTlsPathsPresent(const GrpcServer::Options& o) {
     return !o.tls_ca_pem_path.empty()   &&
            !o.tls_cert_pem_path.empty() &&
@@ -38,7 +37,17 @@ bool AllTlsPathsPresent(const GrpcServer::Options& o) {
 std::shared_ptr<::grpc::ServerCredentials>
 BuildCredentials(const GrpcServer::Options& opts, std::string* err) {
     if (!AllTlsPathsPresent(opts)) {
-        return ::grpc::InsecureServerCredentials();
+        std::string missing;
+        if (opts.tls_ca_pem_path.empty()) missing += " --tls-ca";
+        if (opts.tls_cert_pem_path.empty()) missing += " --tls-cert";
+        if (opts.tls_key_pem_path.empty()) missing += " --tls-key";
+        if (opts.tls_ca_pem_path.empty() && opts.tls_cert_pem_path.empty() &&
+            opts.tls_key_pem_path.empty()) {
+            return ::grpc::InsecureServerCredentials();
+        }
+        // Whoever set part of it expects encryption: do not start without.
+        *err = "tls: incomplete configuration, missing" + missing;
+        return nullptr;
     }
     std::string ca   = ReadFile(opts.tls_ca_pem_path,   err);
     if (!err->empty()) return nullptr;

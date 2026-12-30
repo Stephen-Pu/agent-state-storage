@@ -167,6 +167,37 @@ class GrpcTlsFixture : public ::testing::Test {
 
 }  // namespace
 
+// A listener that was given some TLS material but not all of it must not come
+// up in plaintext: whoever configured it expects encryption.
+TEST(GrpcServerTls, RefusesIncompleteTlsMaterial) {
+    kv_ctx_config_t cfg{};
+    cfg.abi_version = KVCACHE_ABI_VERSION;
+    cfg.tenant_id   = "tls-tenant";
+    cfg.model_id    = "tls-model";
+    kv_ctx_t* ctx   = nullptr;
+    ASSERT_EQ(kv_ctx_open(&cfg, &ctx), KV_OK);
+    NodeDataServiceImpl svc(ctx);
+    for (int given = 1; given < 7; ++given) {  // every subset but none and all
+        const bool ca = given & 1, cert = given & 2, key = given & 4;
+        SCOPED_TRACE(std::string("given:") + (ca ? " ca" : "") + (cert ? " cert" : "") +
+                     (key ? " key" : ""));
+        GrpcServer::Options opts;
+        opts.bind_host = "127.0.0.1";
+        opts.port      = 0;
+        if (ca) opts.tls_ca_pem_path = "ca.crt";
+        if (cert) opts.tls_cert_pem_path = "tls.crt";
+        if (key) opts.tls_key_pem_path = "tls.key";
+        GrpcServer server(opts, &svc);
+        EXPECT_FALSE(server.Ok());
+        EXPECT_EQ(server.BoundPort(), 0);
+        // The message names what is missing, and only that.
+        EXPECT_EQ(server.error().find("--tls-ca") != std::string::npos, !ca) << server.error();
+        EXPECT_EQ(server.error().find("--tls-cert") != std::string::npos, !cert) << server.error();
+        EXPECT_EQ(server.error().find("--tls-key") != std::string::npos, !key) << server.error();
+    }
+    kv_ctx_close(ctx);
+}
+
 TEST_F(GrpcTlsFixture, MatchingClientSucceeds) {
     auto stub = StubWithMtls();
     ::grpc::ClientContext ctx;
