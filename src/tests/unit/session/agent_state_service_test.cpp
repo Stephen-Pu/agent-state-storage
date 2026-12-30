@@ -2,7 +2,6 @@
 #include "session/agent_state_service.h"
 
 #include <gtest/gtest.h>
-#include <openssl/crypto.h>
 #include <grpcpp/grpcpp.h>
 #include <grpcpp/security/credentials.h>
 
@@ -27,12 +26,6 @@ using kvcache::node::session::BlobStore;
 using kvcache::node::session::OrderedLogStore;
 
 namespace {
-
-// gRPC's background threads can still be exiting (and running OpenSSL's
-// per-thread cleanup) when exit() runs OpenSSL's global atexit cleanup; the
-// two race and the process can crash after every test has passed. Skip the
-// global cleanup: the process is ending and the OS reclaims the memory.
-const bool kNoOpensslAtexit = OPENSSL_init_crypto(OPENSSL_INIT_NO_ATEXIT, nullptr) == 1;
 
 class AgentStateServiceTest : public ::testing::Test {
    protected:
