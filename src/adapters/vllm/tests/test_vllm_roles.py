@@ -118,6 +118,29 @@ def test_batch_that_cannot_be_divided_is_not_saved(make, caplog):
     assert c.get_num_new_matched_tokens(request("s", b), 0) == (0, False)
 
 
+# The value is one layer after the other. To cut its end off would put the last tokens
+# of the first layer where the second begins, with the right length and no error.
+@pytest.mark.parametrize("lengths", [(40,), (40, 64), (64, 40), (40, 40)])
+def test_prompt_that_does_not_fill_its_last_chunk(make, lengths):
+    c = make("WORKER")
+    batch = {f"w{i}": list(range(1000 * i, 1000 * i + n)) for i, n in enumerate(lengths)}
+
+    def rows(i, n):  # every token of every request and layer has a byte of its own
+        return [b"".join(bytes([first + 100 * i + t]) * 32 for t in range(n))
+                for first in (0, 50)]
+
+    for layer, name in enumerate(LAYERS):
+        c.save_kv_layer(name, b"".join(rows(i, n)[layer] for i, n in enumerate(lengths)),
+                        request_ids=list(batch), token_ids_by_request=batch)
+    c.wait_for_save()
+    for i, (rid, toks) in enumerate(batch.items()):
+        n = len(toks)
+        hit, _ = c.get_num_new_matched_tokens(request("r" + rid, toks), 0)
+        assert hit == (n if n % 16 == 0 else 0)
+        if hit:
+            assert load(c, "r" + rid, n) == rows(i, n)
+
+
 def metadata(scheduler, *requests):
     """What reaches the worker."""
     output = types.SimpleNamespace(scheduled_new_reqs=list(requests))
