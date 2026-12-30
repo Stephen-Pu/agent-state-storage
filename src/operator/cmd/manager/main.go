@@ -55,10 +55,11 @@ func main() {
 	}
 
 	if err := (&controller.KVCacheClusterReconciler{
-		Client:    mgr.GetClient(),
-		Scheme:    mgr.GetScheme(),
-		Members:   &controller.EtcdMemberCounter{},
-		APIReader: mgr.GetAPIReader(),
+		Client:     mgr.GetClient(),
+		Scheme:     mgr.GetScheme(),
+		Members:    &controller.EtcdMemberCounter{K8s: mgr.GetClient()},
+		APIReader:  mgr.GetAPIReader(),
+		EtcdAccess: controller.EtcdUsers{},
 	}).SetupWithManager(mgr); err != nil {
 		setupExit("unable to set up KVCacheCluster controller", err)
 	}
@@ -69,8 +70,8 @@ func main() {
 		// Production etcd publishers: validated quota (H-4) + the mTLS
 		// identity allow-list (B8.4). Both dial the per-cluster etcd
 		// discovered from the parent KVCacheCluster.
-		Publisher:         &controller.EtcdTenantPublisher{},
-		IdentityPublisher: &controller.EtcdIdentityPublisher{},
+		Publisher:         &controller.EtcdTenantPublisher{K8s: mgr.GetClient()},
+		IdentityPublisher: &controller.EtcdIdentityPublisher{K8s: mgr.GetClient()},
 	}).SetupWithManager(mgr); err != nil {
 		setupExit("unable to set up KVCacheTenant controller", err)
 	}

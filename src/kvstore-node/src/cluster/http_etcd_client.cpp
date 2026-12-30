@@ -8,6 +8,10 @@
 // Several endpoints: a request goes to the one that worked last. If that one
 // is down or has no leader, it goes to the next.
 //
+// Authentication: when etcd asks for a user, the client logs in, and sends the
+// request again with the token it got. etcd forgets its tokens when it restarts,
+// and turns them down after a change of its users; then it asks again.
+//
 // Failure model:
 //   * Network / transport errors → return false / nullopt with `*err` set
 //     to the libcurl error string.
@@ -25,11 +29,15 @@
 #include <cctype>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <iterator>
 #include <mutex>
 #include <sstream>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace kvcache::node::cluster {
@@ -121,6 +129,7 @@ struct HttpEtcdClient::Impl {
     std::vector<std::string> endpoints;    // URLs without a final slash
     std::size_t              current = 0;  // guarded by curl_mu
     CURL*                    curl    = nullptr;
+    std::string              token;        // of the last login; guarded by curl_mu
     mutable std::mutex       curl_mu;  // serialises easy-handle access
 
     // Watcher state. Each WatchPrefix call registers a record; a single
@@ -205,6 +214,9 @@ PostResult PostOnce(HttpEtcdClient::Impl& impl, const std::string& endpoint,
     }
     struct curl_slist* hdrs = nullptr;
     hdrs = curl_slist_append(hdrs, "Content-Type: application/json");
+    if (!impl.token.empty()) {
+        hdrs = curl_slist_append(hdrs, ("Authorization: " + impl.token).c_str());
+    }
     curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdrs);
 
     const CURLcode rc = curl_easy_perform(c);
@@ -230,6 +242,45 @@ PostResult PostOnce(HttpEtcdClient::Impl& impl, const std::string& endpoint,
     return PostResult::kOk;
 }
 
+// Whether etcd turned a request down for a reason that a login may cure.
+bool AsksForLogin(const std::string& problem) {
+    for (const char* reason : {"user name is empty", "invalid auth token",
+                               "revision of auth store is old"}) {
+        if (problem.find(reason) != std::string::npos) return true;
+    }
+    return false;
+}
+
+PostResult Login(HttpEtcdClient::Impl& impl, const std::string& endpoint, std::string* err) {
+    impl.token.clear();
+    std::ifstream in(impl.opts.password_file);
+    std::string   password((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    while (!password.empty() && (password.back() == '\n' || password.back() == '\r')) {
+        password.pop_back();
+    }
+    if (password.empty()) {
+        *err = "etcd: no password in " + impl.opts.password_file;
+        return PostResult::kRefused;
+    }
+    json       resp;
+    const json body{{"name", impl.opts.username}, {"password", password}};
+    const PostResult r = PostOnce(impl, endpoint, "/v3/auth/authenticate", body.dump(), &resp, err);
+    if (r == PostResult::kOk) impl.token = resp.value("token", "");
+    // Nothing depends on whether a failed login took effect.
+    return r == PostResult::kUnclear ? PostResult::kNotSent : r;
+}
+
+bool StaysOnThisMachine(const std::string& url) {
+    const std::string rest = url.substr(url.find("://") + 3);
+    if (rest.find('@') != std::string::npos) return false;
+    for (const std::string host : {"127.0.0.1", "localhost", "[::1]"}) {
+        if (rest == host || rest.rfind(host + ":", 0) == 0 || rest.rfind(host + "/", 0) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Sets `*err` only if it returns false.
 bool PostJson(HttpEtcdClient::Impl& impl, const std::string& path,
               const json& body, json* out_response, std::string* err) {
@@ -242,8 +293,15 @@ bool PostJson(HttpEtcdClient::Impl& impl, const std::string& path,
 
     std::lock_guard<std::mutex> lk(impl.curl_mu);
     for (std::size_t i = 0; i < impl.endpoints.size(); ++i) {
-        const PostResult r = PostOnce(impl, impl.endpoints[impl.current], path, body_str,
-                                      out_response, &problem);
+        const std::string& endpoint = impl.endpoints[impl.current];
+        PostResult r = PostOnce(impl, endpoint, path, body_str, out_response, &problem);
+        if (r == PostResult::kRefused && !impl.opts.username.empty() && AsksForLogin(problem)) {
+            r = Login(impl, endpoint, &problem);
+            // Also a write: etcd has turned the first one down.
+            if (r == PostResult::kOk) {
+                r = PostOnce(impl, endpoint, path, body_str, out_response, &problem);
+            }
+        }
         if (r == PostResult::kOk) return true;
         if (r == PostResult::kRefused) break;
         impl.current = (impl.current + 1) % impl.endpoints.size();
@@ -294,11 +352,24 @@ std::string PrefixRangeEnd(const std::string& prefix) {
 // HttpEtcdClient
 // ===========================================================================
 
+void HttpEtcdClient::Options::UseEnvironment() {
+    for (const auto& [name, value] : {std::pair{"KVCACHE_ETCD_CA", &ca_pem_path},
+                                      std::pair{"KVCACHE_ETCD_USER", &username},
+                                      std::pair{"KVCACHE_ETCD_PASSWORD_FILE", &password_file}}) {
+        if (const char* v = std::getenv(name)) *value = v;
+    }
+}
+
 std::unique_ptr<HttpEtcdClient>
 HttpEtcdClient::Create(const Options& opts, std::string* err) {
     auto endpoints = SplitEndpoints(opts.endpoint);
     if (endpoints.empty()) {
         if (err) *err = "HttpEtcdClient: endpoint required";
+        return nullptr;
+    }
+    for (const std::string& e : endpoints) {
+        if (opts.username.empty() || e.rfind("https://", 0) == 0 || StaysOnThisMachine(e)) continue;
+        if (err) *err = "HttpEtcdClient: a password may only be sent over https, not to " + e;
         return nullptr;
     }
     CurlGlobalInit();
@@ -312,10 +383,8 @@ HttpEtcdClient::Create(const Options& opts, std::string* err) {
         return nullptr;
     }
     if (!opts.require_reply) return self;
-    // Smoke-test the endpoint with a benign Range (empty key, empty
-    // range_end). On success, etcd returns a header-only response. This
-    // gives Create() a clear failure mode if etcd is unreachable.
-    json req{{"key", B64Encode(std::string("\0", 1))}};
+    // Reads a key that every user may read. Whether it is there does not matter.
+    json req{{"key", B64Encode("/kvcache/cluster/view")}};
     json resp;
     if (!PostJson(*self->impl_, "/v3/kv/range", req, &resp, err)) {
         return nullptr;

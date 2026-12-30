@@ -184,7 +184,7 @@ func TestNodesGetTheCacheSizes(t *testing.T) {
 	cluster := sampleCluster()
 	sizes := func() map[string]string {
 		got := map[string]string{}
-		for _, e := range DesiredStatefulSet(cluster, false).Spec.Template.Spec.Containers[0].Env {
+		for _, e := range DesiredStatefulSet(cluster, false, false).Spec.Template.Spec.Containers[0].Env {
 			if strings.HasPrefix(e.Name, "KVCACHE_TIER_") || e.Name == "KVCACHE_MAX_ENTRY_BYTES" {
 				got[e.Name] = e.Value
 			}
@@ -211,7 +211,7 @@ func TestNodesGetTheTransport(t *testing.T) {
 	for _, want := range []string{"tcp", "loopback", ""} {
 		cluster.Spec.NixlBackend = want
 		got, set := "", false
-		for _, e := range DesiredStatefulSet(cluster, false).Spec.Template.Spec.Containers[0].Env {
+		for _, e := range DesiredStatefulSet(cluster, false, false).Spec.Template.Spec.Containers[0].Env {
 			if e.Name == "KVCACHE_NIXL_BACKEND" {
 				got, set = e.Value, true
 			}

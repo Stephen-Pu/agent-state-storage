@@ -22,6 +22,7 @@ Each `KVCacheCluster` drives a four-resource desired-state tree:
 | `StatefulSet` | `<cluster>-nodes` | `kvstore-node` replicas; per-pod PVC for agent session state, and one more when the NVMe tier is configured |
 | `Service` (headless) | `<cluster>-etcd` | etcd client + peer ports — emitted unless `byoEtcd: true` |
 | `StatefulSet` | `<cluster>-etcd` | 3-replica in-cluster etcd peer group; per-pod PVC for `/var/lib/etcd` |
+| `Secret` | `<cluster>-etcd-access` | certificates of etcd and the passwords of its users; see [Access control in etcd](#access-control-in-etcd) |
 | `Service` (headless) | `<cluster>-cp` | control-plane gRPC (7101) and HTTP (7100: `/readyz`, `/metrics`) ports |
 | `StatefulSet` | `<cluster>-cp` | 3-replica control-plane, leader-elected through etcd; only with `spec.controlPlane.image` |
 | `Secret` (kubernetes.io/tls) | `<cluster>-mtls` | self-signed CA + leaf cert; mounted at `/etc/kvcache/tls/` on every pod, except the CA key, which only the operator reads |
@@ -99,6 +100,75 @@ Older operators did not pass these sizes on, and the nodes kept at most 64 MiB. 
 when you update the operator, it restarts the nodes one by one, and they then take
 the memory that the `KVCacheCluster` names. If the first one does not start, the
 others go on as they are. Check the sizes before the update.
+
+## Access control in etcd
+
+etcd holds the tenants, their identities and the list of nodes. A new etcd takes
+connections over TLS only, and each client logs in as a user that can write its own
+keys only:
+
+| User | Reads | Writes |
+|---|---|---|
+| `node` | `/kvcache/` | `/kvcache/nodes/`, `/kvcache/sketches/` |
+| `control-plane` | `/kvcache/`, `/cp/leader/` | `/kvcache/nodes/`, `/kvcache/cluster/`, `/cp/leader/` |
+| `kvctl` | `/kvcache/` | `/kvcache/drain/` |
+| `agent` (for `kvagent`) | `/kvcache/cluster/` | nothing |
+| `root` (the operator) | everything | everything, so it alone writes tenants and identities |
+
+The passwords and the certificates are in the Secret `<cluster>-etcd-access`. A pod
+gets its own password and the CA certificate, not the rest. Whoever can read Secrets
+in the namespace has all of them.
+
+The condition `EtcdAccessControl` says how far it is:
+
+| Status, reason | Meaning |
+|---|---|
+| `True`, `Enforced` | on; the users and their rights were checked |
+| `Unknown`, `NotVerified` | etcd is not ready, or the message says why the operator could not check it |
+| `False`, `NotEnabled` | an etcd of an earlier operator, see below |
+| `False`, `Replacing` | the etcd is being exchanged for an empty one |
+| `False`, `NotOwned` | the etcd or the Secret belongs to another owner |
+| `False`, `Disabled` or `ExternalEtcd` | off in the spec, or `byoEtcd: true` |
+
+An etcd starts without users, so for some seconds anyone who can reach it can write.
+The operator turns authentication on and then drops everything that was written before.
+Nodes and control plane register again by themselves. An operator that runs outside the
+cluster cannot reach etcd and never gets this far: the condition stays `NotVerified`.
+
+To use `kvctl` from your machine:
+
+```bash
+get() { kubectl -n <namespace> get secret <cluster>-etcd-access -o "jsonpath={.data.$1}" | base64 -d; }
+(umask 077; get 'ca\.crt' > ca.crt; get 'kvctl\.password' > password)
+kubectl -n <namespace> port-forward svc/<cluster>-etcd 2379 &
+kvctl --etcd-endpoints https://localhost:2379 --etcd-ca ca.crt \
+      --etcd-user kvctl --etcd-password-file password members
+```
+
+### Clusters of an earlier operator
+
+Their etcd stays as it is when you update the operator, and nothing restarts. To give
+it access control:
+
+1. Update the images of the nodes and the control plane. Older ones cannot log in.
+2. Set `spec.etcd.accessControl: Enabled`.
+3. Wait: `kubectl wait --for=condition=EtcdAccessControl kvcachecluster/<cluster> --timeout=10m`
+
+Do this when a restart is acceptable. The operator deletes the etcd StatefulSet and
+creates one with empty volumes; the nodes and the control plane restart. Cached KV is
+lost, as with any restart of a node. Agent sessions on a volume stay. The nodes do not
+see each other until etcd is back, and then register again. The operator writes the
+tenants again. Marks of `kvctl drain` are lost: set them again.
+
+The old volumes `etcd-data-<cluster>-etcd-*` stay. Delete them when the condition is
+`True`. `accessControl: Disabled` goes the other way, with the same consequences.
+
+### If etcd refuses the password of root
+
+Then the volumes of etcd are from another cluster, or someone changed the Secret.
+Everything in this etcd can be written again, so start with an empty one: delete the
+StatefulSet `<cluster>-etcd` and the claims `etcd-data-tls-<cluster>-etcd-*`. From
+Kubernetes 1.27 on, the claims go with the StatefulSet.
 
 ## Agent session state
 
@@ -238,6 +308,7 @@ make e2e-operator-workload  # full path; needs docker + kind
 kubectl apply -f config/crd/
 
 # 2. Start the operator outside the cluster. The Helm chart runs it inside.
+#    From outside it cannot reach etcd: no access control, no tenants.
 go run ./cmd/manager
 
 # 3. Create a cluster CR.

@@ -25,10 +25,14 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"sort"
@@ -53,15 +57,24 @@ const (
 // ---- shared flags ---------------------------------------------------------
 
 type globalFlags struct {
-	etcdEndpoints string
-	timeout       time.Duration
-	jsonOut       bool
+	etcdEndpoints    string
+	etcdCA           string
+	etcdUser         string
+	etcdPasswordFile string
+	timeout          time.Duration
+	jsonOut          bool
 }
 
 func (g *globalFlags) register(cmd *cobra.Command) {
 	cmd.PersistentFlags().StringVar(&g.etcdEndpoints, "etcd-endpoints",
 		envOr("KVCACHE_ETCD_ENDPOINTS", defaultEtcdEndpoints),
 		"comma-separated list of etcd endpoints")
+	cmd.PersistentFlags().StringVar(&g.etcdCA, "etcd-ca", envOr("KVCACHE_ETCD_CA", ""),
+		"CA certificate of etcd, for https endpoints")
+	cmd.PersistentFlags().StringVar(&g.etcdUser, "etcd-user", envOr("KVCACHE_ETCD_USER", ""),
+		"etcd user, if etcd has access control")
+	cmd.PersistentFlags().StringVar(&g.etcdPasswordFile, "etcd-password-file", envOr("KVCACHE_ETCD_PASSWORD_FILE", ""),
+		"file with the password of --etcd-user")
 	cmd.PersistentFlags().DurationVar(&g.timeout, "timeout", 5*time.Second,
 		"per-call deadline")
 	cmd.PersistentFlags().BoolVar(&g.jsonOut, "json", false,
@@ -69,10 +82,53 @@ func (g *globalFlags) register(cmd *cobra.Command) {
 }
 
 func (g *globalFlags) etcd() (*clientv3.Client, error) {
-	return clientv3.New(clientv3.Config{
+	cfg, err := g.etcdConfig()
+	if err != nil {
+		return nil, err
+	}
+	return clientv3.New(cfg)
+}
+
+func (g *globalFlags) etcdConfig() (clientv3.Config, error) {
+	cfg := clientv3.Config{
 		Endpoints:   strings.Split(g.etcdEndpoints, ","),
 		DialTimeout: g.timeout,
-	})
+		Username:    g.etcdUser,
+	}
+	if g.etcdCA != "" {
+		ca, err := os.ReadFile(g.etcdCA)
+		if err != nil {
+			return cfg, err
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(ca) {
+			return cfg, fmt.Errorf("no certificate in %s", g.etcdCA)
+		}
+		cfg.TLS = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
+	}
+	switch {
+	case g.etcdUser == "" && g.etcdPasswordFile == "":
+		return cfg, nil
+	case g.etcdUser == "":
+		return cfg, errors.New("--etcd-password-file needs --etcd-user")
+	case g.etcdPasswordFile == "":
+		return cfg, errors.New("--etcd-user needs --etcd-password-file")
+	}
+	for _, e := range cfg.Endpoints {
+		host, _, err := net.SplitHostPort(strings.TrimPrefix(e, "http://"))
+		local := err == nil && (host == "localhost" || net.ParseIP(host).IsLoopback())
+		if !strings.HasPrefix(e, "https://") && !local {
+			return cfg, fmt.Errorf("the password would go to %s in the clear; use https://", e)
+		}
+	}
+	password, err := os.ReadFile(g.etcdPasswordFile)
+	if err != nil {
+		return cfg, err
+	}
+	if cfg.Password = strings.TrimRight(string(password), "\r\n"); cfg.Password == "" {
+		return cfg, fmt.Errorf("%s is empty", g.etcdPasswordFile)
+	}
+	return cfg, nil
 }
 
 func envOr(name, fallback string) string {

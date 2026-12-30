@@ -34,6 +34,7 @@ import (
 	"time"
 
 	clientv3 "go.etcd.io/etcd/client/v3"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kvcachev1alpha1 "github.com/Stephen-Pu/kvcache/operator/api/v1alpha1"
 )
@@ -133,6 +134,7 @@ func desiredEntries(cluster *kvcachev1alpha1.KVCacheCluster,
 // EtcdIdentityPublisher dials the cluster's etcd (same endpoint discovery as
 // EtcdTenantPublisher) and reconciles this tenant's identity subtree.
 type EtcdIdentityPublisher struct {
+	K8s         client.Reader
 	DialTimeout time.Duration
 }
 
@@ -146,21 +148,9 @@ func (p *EtcdIdentityPublisher) PublishIdentities(ctx context.Context,
 	if timeout <= 0 {
 		timeout = 3 * time.Second
 	}
-	endpoints := EtcdEndpointsFor(cluster)
-	if len(endpoints) == 0 {
-		return fmt.Errorf("etcd endpoints unavailable for cluster %q", cluster.Name)
-	}
-	bare := make([]string, 0, len(endpoints))
-	for _, e := range endpoints {
-		bare = append(bare, stripScheme(e))
-	}
-
-	cli, err := clientv3.New(clientv3.Config{
-		Endpoints:   bare,
-		DialTimeout: timeout,
-	})
+	cli, err := dialClusterEtcd(ctx, p.K8s, cluster, timeout)
 	if err != nil {
-		return fmt.Errorf("etcd dial: %w", err)
+		return err
 	}
 	defer cli.Close()
 

@@ -23,6 +23,7 @@ import (
 	"time"
 
 	clientv3 "go.etcd.io/etcd/client/v3"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kvcachev1alpha1 "github.com/Stephen-Pu/kvcache/operator/api/v1alpha1"
 )
@@ -50,6 +51,7 @@ type MemberCounter interface {
 // (or the user-provided EtcdEndpoints under BYO etcd) and counts the
 // number of keys under `/nodes/`.
 type EtcdMemberCounter struct {
+	K8s client.Reader
 	// DialTimeout is the per-call timeout for both dial and the range
 	// read. Kept tight so a flaky etcd never blocks the reconcile loop.
 	DialTimeout time.Duration
@@ -66,19 +68,7 @@ func (e *EtcdMemberCounter) Count(ctx context.Context,
 	if timeout <= 0 {
 		timeout = 3 * time.Second
 	}
-	endpoints := EtcdEndpointsFor(cluster)
-	if len(endpoints) == 0 {
-		return MemberCounts{}, nil
-	}
-	// Strip the http:// scheme — clientv3 takes host:port.
-	bare := make([]string, 0, len(endpoints))
-	for _, e := range endpoints {
-		bare = append(bare, stripScheme(e))
-	}
-	cli, err := clientv3.New(clientv3.Config{
-		Endpoints:   bare,
-		DialTimeout: timeout,
-	})
+	cli, err := dialClusterEtcd(ctx, e.K8s, cluster, timeout)
 	if err != nil {
 		return MemberCounts{}, nil  // best effort; reconciler falls back to STS counts
 	}

@@ -53,6 +53,9 @@ func main() {
 	caPath := flag.String("etcd-ca", env("KVCACHE_ETCD_CA", ""), "path to etcd CA cert")
 	certPath := flag.String("etcd-cert", env("KVCACHE_ETCD_CERT", ""), "client cert")
 	keyPath := flag.String("etcd-key", env("KVCACHE_ETCD_KEY", ""), "client key")
+	user := flag.String("etcd-user", env("KVCACHE_ETCD_USER", ""), "etcd user, if etcd has access control")
+	passwordFile := flag.String("etcd-password-file", env("KVCACHE_ETCD_PASSWORD_FILE", ""),
+		"file with the password of --etcd-user")
 	leaderElectionPath := flag.String("election", "/cp/leader", "etcd path for leader election")
 	leaseTTL := flag.Int("lease-ttl", 10, "leader-election lease TTL in seconds")
 	listenAddr := flag.String("listen", env("KVCACHE_CP_LISTEN", ":7100"),
@@ -83,7 +86,14 @@ func main() {
 	}()
 
 	// Retry until etcd answers or we're asked to shut down.
-	cli, err := dialEtcdWithRetry(ctx, *endpoints, *caPath, *certPath, *keyPath)
+	cli, err := dialEtcdWithRetry(ctx, myetcd.Config{
+		Endpoints:      strings.Split(*endpoints, ","),
+		CAPath:         *caPath,
+		ClientCertPath: *certPath,
+		ClientKeyPath:  *keyPath,
+		Username:       *user,
+		PasswordFile:   *passwordFile,
+	})
 	if err != nil {
 		log.Printf("control-plane: shutting down before etcd was reachable: %v", err)
 		return
@@ -173,14 +183,8 @@ func startHttpServer(addr string) (*http.Server, error) {
 
 // dialEtcdWithRetry returns a client once etcd has answered it, or an error when
 // `ctx` is done. In-cluster etcd can take a while to come up.
-func dialEtcdWithRetry(ctx context.Context, endpoints, caPath, certPath, keyPath string) (*myetcd.Client, error) {
-	cfg := myetcd.Config{
-		Endpoints:      strings.Split(endpoints, ","),
-		DialTimeout:    5 * time.Second,
-		CAPath:         caPath,
-		ClientCertPath: certPath,
-		ClientKeyPath:  keyPath,
-	}
+func dialEtcdWithRetry(ctx context.Context, cfg myetcd.Config) (*myetcd.Client, error) {
+	cfg.DialTimeout = 5 * time.Second
 	backoff := 500 * time.Millisecond
 	for ctx.Err() == nil {
 		cli, err := myetcd.New(cfg)

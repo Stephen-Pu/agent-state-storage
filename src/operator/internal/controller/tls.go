@@ -25,6 +25,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"math/big"
+	"net"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -139,8 +140,7 @@ func PlanMtlsSecret(cluster *kvcachev1alpha1.KVCacheCluster,
 		}, nil
 	}
 
-	remaining := time.Until(notAfter)
-	if remaining > time.Duration(float64(mtlsLeafValidity)*mtlsRotationFraction) {
+	if !needsRotation(notAfter) {
 		// Plenty of headroom; do nothing this reconcile.
 		return MtlsDecision{Action: MtlsNoop, LeafNotAfter: notAfter}, nil
 	}
@@ -159,6 +159,11 @@ func PlanMtlsSecret(cluster *kvcachev1alpha1.KVCacheCluster,
 		Desired:      rotated,
 		LeafNotAfter: newNotAfter,
 	}, nil
+}
+
+// needsRotation is for a leaf that ends at `notAfter`.
+func needsRotation(notAfter time.Time) bool {
+	return time.Until(notAfter) <= time.Duration(float64(mtlsLeafValidity)*mtlsRotationFraction)
 }
 
 func buildSecret(cluster *kvcachev1alpha1.KVCacheCluster,
@@ -207,23 +212,23 @@ func mtlsSecretComplete(s *corev1.Secret) bool {
 // Wildcards keep the per-pod hostnames (`<sts>-<ordinal>...`) inside the
 // same cert; one cert covers the whole cluster.
 func dnsNamesFor(cluster *kvcachev1alpha1.KVCacheCluster) []string {
-	ns := cluster.Namespace
-	svcs := []string{
-		childName(cluster.Name, "nodes"),
-		childName(cluster.Name, "etcd"),
-		childName(cluster.Name, "cp"),
-	}
 	var out []string
-	for _, svc := range svcs {
-		out = append(out,
-			svc,
-			fmt.Sprintf("%s.%s", svc, ns),
-			fmt.Sprintf("%s.%s.svc", svc, ns),
-			fmt.Sprintf("%s.%s.svc.cluster.local", svc, ns),
-			fmt.Sprintf("*.%s.%s.svc.cluster.local", svc, ns),
-		)
+	for _, child := range []string{"nodes", "etcd", "cp"} {
+		out = append(out, dnsNamesOf(cluster, child)...)
 	}
 	return out
+}
+
+// dnsNamesOf returns the names of one Service and of its pods.
+func dnsNamesOf(cluster *kvcachev1alpha1.KVCacheCluster, child string) []string {
+	ns, svc := cluster.Namespace, childName(cluster.Name, child)
+	return []string{
+		svc,
+		fmt.Sprintf("%s.%s", svc, ns),
+		fmt.Sprintf("%s.%s.svc", svc, ns),
+		fmt.Sprintf("%s.%s.svc.cluster.local", svc, ns),
+		fmt.Sprintf("*.%s.%s.svc.cluster.local", svc, ns),
+	}
 }
 
 func generateCA(clusterName string) ([]byte, []byte, error) {
@@ -259,6 +264,13 @@ func generateCA(clusterName string) ([]byte, []byte, error) {
 
 func generateLeaf(cluster *kvcachev1alpha1.KVCacheCluster,
 	caCertPEM, caKeyPEM []byte) ([]byte, []byte, time.Time, error) {
+	return issueLeaf(fmt.Sprintf("kvcache-%s", cluster.Name), dnsNamesFor(cluster),
+		caCertPEM, caKeyPEM, mtlsLeafValidity)
+}
+
+// issueLeaf makes a certificate for these DNS names and IP addresses.
+func issueLeaf(commonName string, names []string, caCertPEM, caKeyPEM []byte,
+	validity time.Duration) ([]byte, []byte, time.Time, error) {
 	caBlock, _ := pem.Decode(caCertPEM)
 	if caBlock == nil {
 		return nil, nil, time.Time{}, fmt.Errorf("ca cert: PEM decode failed")
@@ -284,17 +296,23 @@ func generateLeaf(cluster *kvcachev1alpha1.KVCacheCluster,
 	if err != nil {
 		return nil, nil, time.Time{}, err
 	}
-	notAfter := time.Now().Add(mtlsLeafValidity)
+	notAfter := time.Now().Add(validity)
 	tpl := &x509.Certificate{
 		SerialNumber: serial,
 		Subject: pkix.Name{
-			CommonName: fmt.Sprintf("kvcache-%s", cluster.Name),
+			CommonName: commonName,
 		},
 		NotBefore:   time.Now().Add(-1 * time.Minute),
 		NotAfter:    notAfter,
 		KeyUsage:    x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
 		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
-		DNSNames:    dnsNamesFor(cluster),
+	}
+	for _, name := range names {
+		if ip := net.ParseIP(name); ip != nil {
+			tpl.IPAddresses = append(tpl.IPAddresses, ip)
+		} else {
+			tpl.DNSNames = append(tpl.DNSNames, name)
+		}
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tpl, caCert, &leafKey.PublicKey, caKey)
 	if err != nil {

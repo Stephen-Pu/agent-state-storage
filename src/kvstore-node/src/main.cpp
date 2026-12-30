@@ -68,6 +68,9 @@ void Usage(const char* argv0) {
         "       nodes (default: the address they advertise)\n"
         "       KVCACHE_KV_FORWARDING=off: register with etcd, but serve cached KV\n"
         "       from this node only (default: on)\n"
+        "       KVCACHE_ETCD_CA: the CA of an https etcd (default: those of the system)\n"
+        "       KVCACHE_ETCD_USER, KVCACHE_ETCD_PASSWORD_FILE: for an etcd with\n"
+        "       authentication on\n"
         "       KVCACHE_TIER_DRAM_BYTES: memory for cached KV (default: 64Mi)\n"
         "       KVCACHE_TIER_PINNED_BYTES: memory for cached KV that is being written\n"
         "       (default: 32Mi)\n"
@@ -356,6 +359,7 @@ int Run(int argc, char** argv) {
     if (!node_id.empty() && !etcd_endpoints.empty() && !advertise_host.empty()) {
         kvcache::node::cluster::HttpEtcdClient::Options eo;
         eo.endpoint = etcd_endpoints;
+        eo.UseEnvironment();
         // The in-cluster etcd StatefulSet may still be pulling its image when
         // this pod starts. Serve meanwhile; the registrar, the directory and
         // the publisher each keep trying until etcd is there.

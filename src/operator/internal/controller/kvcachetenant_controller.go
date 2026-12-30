@@ -34,7 +34,12 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	kvcachev1alpha1 "github.com/Stephen-Pu/kvcache/operator/api/v1alpha1"
 )
@@ -161,9 +166,48 @@ func (r *KVCacheTenantReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	return ctrl.Result{}, nil
 }
 
+// etcdAccessChanged passes on a cluster whose etcd is being replaced or has just
+// been set up: it is empty then, and the tenants have to be written again.
+var etcdAccessChanged = predicate.Funcs{
+	CreateFunc: func(event.CreateEvent) bool { return false },
+	DeleteFunc: func(event.DeleteEvent) bool { return false },
+	UpdateFunc: func(e event.UpdateEvent) bool {
+		reason := func(o client.Object) string {
+			c, _ := o.(*kvcachev1alpha1.KVCacheCluster)
+			if c == nil {
+				return ""
+			}
+			if access := meta.FindStatusCondition(c.Status.Conditions, conditionEtcdAccess); access != nil {
+				return access.Reason
+			}
+			return ""
+		}
+		return reason(e.ObjectOld) != reason(e.ObjectNew)
+	},
+}
+
+// tenantsOf returns the tenants of a cluster.
+func (r *KVCacheTenantReconciler) tenantsOf(ctx context.Context, cluster client.Object) []ctrl.Request {
+	var all kvcachev1alpha1.KVCacheTenantList
+	if err := r.List(ctx, &all, client.InNamespace(cluster.GetNamespace())); err != nil {
+		log.FromContext(ctx).Error(err, "cannot list the tenants; they are not written to the new etcd",
+			"cluster", cluster.GetName())
+		return nil
+	}
+	var out []ctrl.Request
+	for i := range all.Items {
+		if all.Items[i].Spec.ClusterRef == cluster.GetName() {
+			out = append(out, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(&all.Items[i])})
+		}
+	}
+	return out
+}
+
 func (r *KVCacheTenantReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&kvcachev1alpha1.KVCacheTenant{}).
+		Watches(&kvcachev1alpha1.KVCacheCluster{}, handler.EnqueueRequestsFromMapFunc(r.tenantsOf),
+			builder.WithPredicates(etcdAccessChanged)).
 		Complete(r)
 }
 

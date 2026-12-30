@@ -12,7 +12,9 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"net"
 	"os"
+	"strings"
 	"time"
 
 	clientv3 "go.etcd.io/etcd/client/v3"
@@ -21,11 +23,17 @@ import (
 
 // Config is the minimum needed to dial a real etcd cluster.
 type Config struct {
-	Endpoints       []string
-	DialTimeout     time.Duration
-	CAPath          string
-	ClientCertPath  string
-	ClientKeyPath   string
+	Endpoints   []string
+	DialTimeout time.Duration
+	// CAPath is for https. The certificate and key are for an etcd that asks
+	// its clients for one.
+	CAPath         string
+	ClientCertPath string
+	ClientKeyPath  string
+	// Username and the file with its password are for an etcd with access
+	// control. With one that has none, they do nothing.
+	Username     string
+	PasswordFile string
 	// Optional gRPC dial options (interceptors, etc.).
 	DialOptions []grpc.DialOption
 }
@@ -36,23 +44,67 @@ type Client struct {
 }
 
 func New(cfg Config) (*Client, error) {
-	if len(cfg.Endpoints) == 0 {
-		return nil, errors.New("etcd: at least one endpoint required")
-	}
-	tlsCfg, err := buildTLSConfig(cfg)
+	clientCfg, err := clientConfig(cfg)
 	if err != nil {
 		return nil, err
 	}
-	c, err := clientv3.New(clientv3.Config{
-		Endpoints:   cfg.Endpoints,
-		DialTimeout: defaultDialTimeout(cfg.DialTimeout),
-		TLS:         tlsCfg,
-		DialOptions: cfg.DialOptions,
-	})
+	c, err := clientv3.New(clientCfg)
 	if err != nil {
 		return nil, fmt.Errorf("etcd: dial: %w", err)
 	}
 	return &Client{cli: c}, nil
+}
+
+func clientConfig(cfg Config) (clientv3.Config, error) {
+	if len(cfg.Endpoints) == 0 {
+		return clientv3.Config{}, errors.New("etcd: at least one endpoint required")
+	}
+	tlsCfg, err := buildTLSConfig(cfg)
+	if err != nil {
+		return clientv3.Config{}, err
+	}
+	password, err := readPassword(cfg)
+	if err != nil {
+		return clientv3.Config{}, err
+	}
+	return clientv3.Config{
+		Endpoints:   cfg.Endpoints,
+		DialTimeout: defaultDialTimeout(cfg.DialTimeout),
+		TLS:         tlsCfg,
+		DialOptions: cfg.DialOptions,
+		Username:    cfg.Username,
+		Password:    password,
+	}, nil
+}
+
+func readPassword(cfg Config) (string, error) {
+	switch {
+	case cfg.Username == "" && cfg.PasswordFile == "":
+		return "", nil
+	case cfg.Username == "":
+		return "", errors.New("etcd: a password file, but no user")
+	case cfg.PasswordFile == "":
+		return "", fmt.Errorf("etcd: no password file for user %s", cfg.Username)
+	}
+	for _, e := range cfg.Endpoints {
+		if !strings.HasPrefix(e, "https://") && !onThisMachine(e) {
+			return "", fmt.Errorf("etcd: the password would go to %s in the clear; use https://", e)
+		}
+	}
+	data, err := os.ReadFile(cfg.PasswordFile)
+	if err != nil {
+		return "", fmt.Errorf("etcd: %w", err)
+	}
+	password := strings.TrimRight(string(data), "\r\n")
+	if password == "" {
+		return "", fmt.Errorf("etcd: %s is empty", cfg.PasswordFile)
+	}
+	return password, nil
+}
+
+func onThisMachine(endpoint string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimPrefix(endpoint, "http://"))
+	return err == nil && (host == "localhost" || net.ParseIP(host).IsLoopback())
 }
 
 func defaultDialTimeout(d time.Duration) time.Duration {
@@ -64,31 +116,33 @@ func defaultDialTimeout(d time.Duration) time.Duration {
 
 func buildTLSConfig(cfg Config) (*tls.Config, error) {
 	// Insecure if no material supplied — useful for dev and embedded-etcd
-	// integration tests. Production CP always supplies mTLS material per
-	// LLD §5.2.
+	// integration tests.
 	if cfg.CAPath == "" && cfg.ClientCertPath == "" && cfg.ClientKeyPath == "" {
 		return nil, nil
 	}
-	if cfg.CAPath == "" || cfg.ClientCertPath == "" || cfg.ClientKeyPath == "" {
-		return nil, errors.New("etcd: TLS material must include CA + cert + key")
+	if cfg.CAPath == "" {
+		return nil, errors.New("etcd: a client certificate without the CA of etcd")
+	}
+	if (cfg.ClientCertPath == "") != (cfg.ClientKeyPath == "") {
+		return nil, errors.New("etcd: a client certificate needs its key, and the other way round")
 	}
 	caPEM, err := os.ReadFile(cfg.CAPath)
 	if err != nil {
 		return nil, fmt.Errorf("etcd: read CA: %w", err)
 	}
-	cert, err := tls.LoadX509KeyPair(cfg.ClientCertPath, cfg.ClientKeyPath)
-	if err != nil {
-		return nil, fmt.Errorf("etcd: load client cert: %w", err)
-	}
 	pool := x509.NewCertPool()
 	if ok := pool.AppendCertsFromPEM(caPEM); !ok {
 		return nil, errors.New("etcd: CA PEM had no certs")
 	}
-	return &tls.Config{
-		RootCAs:      pool,
-		Certificates: []tls.Certificate{cert},
-		MinVersion:   tls.VersionTLS12,
-	}, nil
+	out := &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
+	if cfg.ClientCertPath != "" {
+		cert, err := tls.LoadX509KeyPair(cfg.ClientCertPath, cfg.ClientKeyPath)
+		if err != nil {
+			return nil, fmt.Errorf("etcd: load client cert: %w", err)
+		}
+		out.Certificates = []tls.Certificate{cert}
+	}
+	return out, nil
 }
 
 // Close releases the underlying etcd client.

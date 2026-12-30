@@ -5,6 +5,8 @@ package main
 import (
 	"context"
 	"net/url"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -23,7 +25,7 @@ func TestConnectsOnceEtcdComesUp(t *testing.T) {
 	addr := closedPort(t)
 	done := make(chan error, 1)
 	go func() {
-		cli, err := dialEtcdWithRetry(ctx, addr, "", "", "")
+		cli, err := dialEtcdWithRetry(ctx, myetcd.Config{Endpoints: []string{addr}})
 		if err == nil {
 			cli.Close()
 		}
@@ -43,10 +45,15 @@ func TestConnectsOnceEtcdComesUp(t *testing.T) {
 
 func startEtcd(t *testing.T, addr string) {
 	t.Helper()
+	t.Cleanup(startEtcdIn(t, addr, t.TempDir()).Close)
+}
+
+func startEtcdIn(t *testing.T, addr, dir string) *embed.Etcd {
+	t.Helper()
 	client := url.URL{Scheme: "http", Host: addr}
 	peer := url.URL{Scheme: "http", Host: "127.0.0.1:0"}
 	cfg := embed.NewConfig()
-	cfg.Dir = t.TempDir()
+	cfg.Dir = dir
 	cfg.ListenClientUrls, cfg.AdvertiseClientUrls = []url.URL{client}, []url.URL{client}
 	cfg.ListenPeerUrls, cfg.AdvertisePeerUrls = []url.URL{peer}, []url.URL{peer}
 	cfg.InitialCluster = "default=" + peer.String()
@@ -55,8 +62,8 @@ func startEtcd(t *testing.T, addr string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(e.Close)
 	<-e.Server.ReadyNotify()
+	return e
 }
 
 // connect returns a connection to etcd that is closed with the test.
@@ -89,14 +96,15 @@ func elect(t *testing.T, cli *myetcd.Client) {
 	})
 }
 
-func waitForView(t *testing.T, cli *myetcd.Client) {
+// waitForView returns when a view is published, with this in it.
+func waitForView(t *testing.T, cli *myetcd.Client, with ...string) {
 	t.Helper()
 	for end := time.Now().Add(15 * time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
-		if v, err := cli.Get(context.Background(), membership.ViewKey); err == nil && v != nil {
+		if v, err := cli.Get(context.Background(), membership.ViewKey); err == nil && v != nil && (len(with) == 0 || strings.Contains(string(v), with[0])) {
 			return
 		}
 	}
-	t.Fatal("nobody publishes the view")
+	t.Fatalf("nobody publishes the view %v", with)
 }
 
 func revokeAllLeases(t *testing.T, cli *myetcd.Client) {
@@ -164,4 +172,73 @@ func follow(t *testing.T) (admin *myetcd.Client) {
 		n = got.Count
 	}
 	return admin
+}
+
+// The operator does this while the control plane is at work already: see
+// etcd_access.go there.
+func TestGoesOnWhenAccessControlIsTurnedOn(t *testing.T) {
+	t.Parallel()
+	addr, dir, ctx := closedPort(t), t.TempDir(), context.Background()
+	etcd := startEtcdIn(t, addr, dir)
+	defer func() { etcd.Close() }()
+
+	password := t.TempDir() + "/password"
+	if err := os.WriteFile(password, []byte("secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cli, err := dialEtcdWithRetry(ctx, myetcd.Config{Endpoints: []string{addr},
+		Username: "control-plane", PasswordFile: password})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	elect(t, cli)
+	root, err := clientv3.New(clientv3.Config{Endpoints: []string{addr}, DialTimeout: 5 * time.Second,
+		Username: "root", Password: "root"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	do := func(_ any, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	admin := connect(t, addr)
+	waitForView(t, admin)
+
+	for user, pw := range map[string]string{"root": "root", "control-plane": "secret"} {
+		do(root.RoleAdd(ctx, user))
+		do(root.UserAdd(ctx, user, pw))
+		do(root.UserGrantRole(ctx, user, user))
+	}
+	for prefix, kind := range map[string]clientv3.PermissionType{
+		"/kvcache/":         clientv3.PermissionType(clientv3.PermRead),
+		"/kvcache/nodes/":   clientv3.PermissionType(clientv3.PermReadWrite),
+		"/kvcache/cluster/": clientv3.PermissionType(clientv3.PermReadWrite),
+		"/cp/leader/":       clientv3.PermissionType(clientv3.PermReadWrite),
+	} {
+		do(root.RoleGrantPermission(ctx, "control-plane", prefix, clientv3.GetPrefixRangeEnd(prefix), kind))
+	}
+	do(root.AuthEnable(ctx))
+	if _, err := admin.Get(ctx, membership.ViewKey); err == nil {
+		t.Fatal("anyone can still read")
+	}
+	do(root.Put(ctx, "/kvcache/nodes/n1", `{"node_id":"n1"}`))
+	waitForView(t, cli, `"n1"`)
+	leases, err := root.Leases(ctx)
+	do(leases, err)
+	for _, l := range leases.Leases {
+		do(root.Revoke(ctx, l.ID))
+	}
+	do(root.Delete(ctx, "\x00", clientv3.WithFromKey()))
+	do(root.Put(ctx, "/kvcache/nodes/n2", `{"node_id":"n2"}`))
+	waitForView(t, cli, `"n2"`)
+
+	// etcd forgets who has logged in.
+	etcd.Close()
+	etcd = startEtcdIn(t, addr, dir)
+	do(root.Put(ctx, "/kvcache/nodes/n3", `{"node_id":"n3"}`))
+	waitForView(t, cli, `"n3"`)
 }

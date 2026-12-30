@@ -436,7 +436,7 @@ func (c *staleClusterClient) Get(ctx context.Context, key client.ObjectKey, obj 
 func TestStatefulSetOfAnotherClusterIsLeftAlone(t *testing.T) {
 	a := clusterB(1)
 	a.UID = "uid-a"
-	left := DesiredStatefulSet(a, true)
+	left := DesiredStatefulSet(a, true, false)
 	b := clusterB(3)
 	r, cli := newReconciler(t, b, left)
 	reconcileOnce(t, r, b)
