@@ -201,8 +201,8 @@ func TestUnchangedStatusIsNotWritten(t *testing.T) {
 	}
 }
 
-// The API server silently drops fields that the CRD does not list, so a setting
-// missing there has no effect and gives no error.
+// The API server drops fields that the CRD does not list. kubectl refuses them by
+// default; other clients may lose the setting without an error.
 func TestCrdsListEveryField(t *testing.T) {
 	for path, kind := range map[string]struct{ spec, status any }{
 		"../../config/crd/kvcacheclusters.kvcache.io.yaml": {
