@@ -214,6 +214,19 @@ TEST(HttpEtcdClientTest, UsesTheNextEndpointWhenOneIsDown) {
     }
 }
 
+TEST(HttpEtcdClientTest, CanBeCreatedBeforeEtcdIsThere) {
+    HttpEtcdClient::Options o;
+    o.endpoint      = kNowhere;
+    o.require_reply = false;
+    std::string err;
+    auto        client = HttpEtcdClient::Create(o, &err);
+    ASSERT_NE(client, nullptr) << err;
+    EXPECT_EQ(client->LeaseGrant(10, &err), kNoLease);
+    EXPECT_FALSE(err.empty());
+    o.endpoint = ",";
+    EXPECT_EQ(HttpEtcdClient::Create(o, &err), nullptr);
+}
+
 TEST(HttpEtcdClientTest, MovesOnWhenItsEndpointStops) {
     auto        first = std::make_unique<CannedEtcd>(
         Answers{{kKeepAlive, kRenewed}});

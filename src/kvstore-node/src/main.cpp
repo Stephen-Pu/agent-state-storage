@@ -320,23 +320,15 @@ int Run(int argc, char** argv) {
         !advertise_host.empty()) {
         kvcache::node::cluster::HttpEtcdClient::Options eo;
         eo.endpoint = etcd_endpoints;
+        // The in-cluster etcd StatefulSet may still be pulling its image when
+        // this pod starts. Serve meanwhile; the registrar, the directory and
+        // the publisher below each keep trying until etcd is there.
+        eo.require_reply = false;
         std::string eerr;
-        // Phase Q-3 — retry etcd dial up to ~30 s before giving up.
-        // The in-cluster etcd StatefulSet may still be pulling its image
-        // when the kvstore-node pod gets scheduled; without this retry
-        // the registrar permanently falls back to single-node mode and
-        // the whole fan-out story is silently broken on cold starts.
-        for (int attempt = 0; attempt < 15 && !etcd; ++attempt) {
-            etcd = kvcache::node::cluster::HttpEtcdClient::Create(eo, &eerr);
-            if (etcd) break;
-            std::fprintf(stderr,
-                "kvstore-node: etcd dial attempt %d failed (%s); "
-                "retrying in 2s\n", attempt + 1, eerr.c_str());
-            std::this_thread::sleep_for(std::chrono::seconds(2));
-        }
+        etcd = kvcache::node::cluster::HttpEtcdClient::Create(eo, &eerr);
         if (!etcd) {
-            std::fprintf(stderr,
-                "kvstore-node: etcd dial exhausted; running single-node\n");
+            std::fprintf(stderr, "kvstore-node: --etcd-endpoints: %s; running single-node\n",
+                         eerr.c_str());
         } else {
             ring      = std::make_unique<kvcache::node::routing::HrwRing>();
             directory = std::make_unique<
@@ -358,7 +350,7 @@ int Run(int argc, char** argv) {
                 std::fprintf(stderr,
                     "kvstore-node: node registrar failed: %s\n", rerr.c_str());
                 registrar.reset();
-            } else {
+            } else if (registrar->Lease() != kvcache::node::cluster::kNoLease) {
                 std::fprintf(stderr,
                     "kvstore-node: registered as '%s' at %s:%u\n",
                     node_id.c_str(), advertise_host.c_str(),

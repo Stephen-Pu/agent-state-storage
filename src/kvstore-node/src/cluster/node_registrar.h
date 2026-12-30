@@ -53,7 +53,9 @@ class NodeRegistrar {
     NodeRegistrar& operator=(const NodeRegistrar&) = delete;
 
     // Grants a lease, PUTs the registration key, and starts the
-    // keepalive thread. Returns true on success; sets `err` otherwise.
+    // keepalive thread. If etcd is not there yet, that thread registers the
+    // node later; until then Lease() is kNoLease. Returns false only if the
+    // options are incomplete.
     // Calling Start() twice (without an intervening Stop) returns true
     // but is a no-op.
     bool Start(std::string* err);
@@ -72,7 +74,8 @@ class NodeRegistrar {
    private:
     // Writes the key with a new lease.
     bool Register(std::string* err);
-    // Renews the lease. When that fails it registers again, until it succeeds:
+    // Renews the lease. When that fails, or if the node is not registered yet,
+    // it registers (again), until it succeeds:
     // etcd deletes the key with the lease, and nothing else would bring it back.
     void KeepaliveLoop();
 

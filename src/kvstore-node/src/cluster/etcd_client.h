@@ -211,6 +211,9 @@ class HttpEtcdClient final : public IEtcdClient {
         std::string endpoint;
         std::chrono::milliseconds dial_timeout{5000};
         std::chrono::milliseconds watch_poll_interval{500};
+        // Create() fails if etcd does not answer. Without it a client can be
+        // created before etcd is there; its calls fail until then.
+        bool require_reply = true;
         // Optional mTLS material (libcurl). Empty = http://... insecure.
         std::string ca_pem_path;
         std::string client_cert_pem_path;

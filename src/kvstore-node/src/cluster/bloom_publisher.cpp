@@ -1,6 +1,7 @@
 // Phase K-5 — BloomPublisher implementation.
 #include "cluster/bloom_publisher.h"
 
+#include <algorithm>
 #include <cstring>
 
 namespace kvcache::node::cluster {
@@ -61,10 +62,8 @@ bool BloomPublisher::Start(std::string* err) {
     }
     // First publish synchronously so a peer's seed-GetPrefix sees a
     // non-empty sketch from this node as soon as Start returns.
-    if (!PublishNow(err)) {
-        running_.store(false);
-        return false;
-    }
+    std::string ignore;
+    (void)PublishNow(&ignore);
     stop_.store(false);
     thread_ = std::thread([this] { PublishLoop(); });
     return true;
@@ -93,6 +92,7 @@ bool BloomPublisher::PublishNow(std::string* err) {
         return false;
     }
     if (!etcd_->Put(key_, value, lease, nullptr, err)) return false;
+    published_with_ = lease;
     publish_count_.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
@@ -115,18 +115,21 @@ std::vector<uint8_t> BloomPublisher::EncodeSnapshot() const {
 }
 
 void BloomPublisher::PublishLoop() {
-    while (!stop_.load()) {
+    using Clock = std::chrono::steady_clock;
+    bool       ok   = publish_count_ > 0;
+    auto       last = Clock::now();
+    const auto step = std::min(opts_.publish_period, opts_.retry_period);
+    for (;;) {
         {
             std::unique_lock lk(cv_mu_);
-            if (cv_.wait_for(lk, opts_.publish_period,
-                             [&] { return stop_.load(); })) {
-                return;
-            }
+            if (cv_.wait_for(lk, step, [&] { return stop_.load(); })) return;
         }
+        const bool new_lease = opts_.lease && opts_.lease() != published_with_;
+        if (ok && !new_lease && Clock::now() - last < opts_.publish_period) continue;
+        // Non-fatal: peers just see a change a little later.
         std::string ignore;
-        // Non-fatal: a single failed PUT just delays peers by one
-        // period. Next tick retries with a fresh snapshot.
-        (void)PublishNow(&ignore);
+        ok   = PublishNow(&ignore);
+        last = Clock::now();
     }
 }
 
