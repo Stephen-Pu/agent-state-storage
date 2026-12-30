@@ -10,22 +10,62 @@ Components installed:
 - `kvcache-operator` (Deployment; manages `KVCacheCluster` / `KVCacheTenant` CRDs)
 - ServiceMonitors, Grafana dashboards (5 panels per LLD §6.2)
 
+## Install
+
+```bash
+helm install kvcache src/deploy/helm/kvcache --set node.allowPlaintext=true
+```
+
+### Transport security
+
+This chart cannot set up mTLS yet. The nodes serve gRPC in plaintext on every
+network of their hosts, port 7000, and trust the tenant each request names:
+anyone who can reach the port can read or erase any tenant's sessions. The
+install therefore stops until you accept this with `node.allowPlaintext=true`.
+Do so only on an isolated network. `mtls.enabled=true` stops the install too,
+instead of being ignored.
+
+Clusters created through the operator (`KVCacheCluster`) do get mTLS, but they
+keep agent session state in memory only.
+
+### RDMA
+
+`node.nixlBackend` is `tcp` by default. `ucx` needs a node image built with
+`-DKVCACHE_ENABLE_UCX=ON`; the image from `Dockerfile.kvstore-node` does not
+have it, and a node started with `ucx` exits.
+
 ## Agent session state
 
-Each `kvstore-node` pod keeps agent session state (`agentstate.v1`) in
-`node.state.hostPath` on its host, `/var/lib/kvcache-state` by default.
+Each `kvstore-node` pod keeps agent session state (`agentstate.v1`) on its
+host, in `<node.state.hostPath>/<namespace>/<release>`, by default under
+`/var/lib/kvcache-state`.
 
 - It survives pod restarts, `helm upgrade` and `helm uninstall`. To erase it,
   delete the directory on each host.
+- An install with the same namespace and release name on the same host opens the
+  existing data, also when it belongs to another Kubernetes cluster. Nothing
+  checks the owner yet: erase the directory before you give a host away.
 - It is not replicated. A client must keep talking to the node that holds its
   session, and losing the host's disk loses the sessions on it.
 - When the disk is full, session writes fail; data already acknowledged stays.
 - `node.state.enabled=false` keeps it in memory only: a pod restart erases it.
-- Upgrading from a chart without `node.state`: use `--reset-then-reuse-values`
-  (Helm 3.14+). `--reuse-values` drops the new defaults and the upgrade fails.
+- Upgrading from an older chart: use `--reset-then-reuse-values` (Helm 3.14+)
+  together with `--set node.allowPlaintext=true`. `--reuse-values` drops the new
+  defaults and the upgrade fails.
+
+If you installed the chart while it stored state directly in `node.state.hostPath`
+(there is a `records.log` in that directory), the new version does not find it
+and starts empty. Move it first, on each host:
+
+1. Stop the clients, then `helm uninstall` so that no node writes.
+2. Copy `records.log` and `blobs/` into `<hostPath>/<namespace>/<release>/`.
+   Keep the originals.
+3. Install the new version and read back one old session and one of its blobs.
+4. If something is missing, uninstall and go back to the old version; the
+   originals are unchanged. Otherwise delete them.
 
 TODO(stephen):
 - `Chart.yaml`, `values.yaml`
 - templates: `cp-sts.yaml`, `etcd-sts.yaml`, `node-ds.yaml`, `operator-dep.yaml`
-- mTLS material via cert-manager `Certificate` resources
+- mTLS material via cert-manager `Certificate` resources (see Transport security)
 - 5 default `PrometheusRule` alerts (LLD §6.2)

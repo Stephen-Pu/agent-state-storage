@@ -28,3 +28,17 @@ helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
 {{- end -}}
 {{- end -}}
 {{- end }}
+
+{{/*
+Stops the render unless the user has chosen how node traffic is protected.
+Missing keys count as "not chosen": `helm upgrade --reuse-values` keeps the
+values of an older chart.
+*/}}
+{{- define "kvcache.checkTransport" -}}
+{{- if (.Values.mtls | default dict).enabled -}}
+{{- fail "mtls.enabled=true, but this chart cannot give the nodes certificates yet, so they would serve plaintext. Leave mtls.enabled=false; see \"Transport security\" in the chart README." -}}
+{{- end -}}
+{{- if not .Values.node.allowPlaintext -}}
+{{- fail "The nodes would serve gRPC in plaintext on every network of their hosts: anyone who can reach port 7000 can read or erase any tenant's sessions. This chart cannot set up mTLS yet. Set node.allowPlaintext=true to accept this on an isolated network; see \"Transport security\" in the chart README." -}}
+{{- end -}}
+{{- end }}

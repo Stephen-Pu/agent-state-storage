@@ -41,6 +41,11 @@ node:
   # Schedule only on nodes with this label set (GPU nodes by default).
   nodeSelector:
     nvidia.com/gpu: "true"
+  # The nodes serve gRPC on the host network, and this chart cannot set up mTLS
+  # yet. In plaintext, anyone who can reach port 7000 can read or erase any
+  # tenant's sessions. The chart does not install until you accept that here;
+  # do so only on an isolated network.
+  allowPlaintext: false
   # Agent session state (agentstate.v1): conversation items, checkpoints, blobs.
   # It cannot be rebuilt, so it is kept in a directory on the host and survives
   # pod restarts and upgrades. It is not replicated: each node keeps only what
@@ -48,6 +53,7 @@ node:
   # the pod restarts.
   state:
     enabled: true
+    # Each install uses its own subdirectory, <hostPath>/<namespace>/<release>.
     # Use a disk with room to spare: when it is full, session writes fail.
     hostPath: "/var/lib/kvcache-state"
   tier:
@@ -60,7 +66,9 @@ node:
       bytes: "1Ti"
     cold:
       enabled: false
-  nixlBackend: "ucx"     # ucx | gdr | gds | tcp | nvlink | loopback
+  # tcp | ucx | loopback. "ucx" (RDMA) needs a node image built with
+  # -DKVCACHE_ENABLE_UCX=ON; the standard image exits with it.
+  nixlBackend: "tcp"
   resources:
     requests: { cpu: "4",   memory: "150Gi" }
     limits:   { cpu: "8",   memory: "300Gi" }
@@ -94,14 +102,10 @@ observability:
     dashboards:
       enabled: true
 
-# ---- mTLS (cert-manager) ----
+# ---- mTLS ----
+# Not supported by this chart yet; true stops the install.
 mtls:
-  # When enabled, the chart issues a self-signed Issuer + Certificate per
-  # component. For production, override `issuerRef` with your CA Issuer.
-  enabled: true
-  issuerRef:
-    name: ""
-    kind: "Issuer"
+  enabled: false
 
 # ---- Multi-tenancy ----
 tenants:
