@@ -214,10 +214,20 @@ class HttpEtcdClient final : public IEtcdClient {
         // Create() fails if etcd does not answer. Without it a client can be
         // created before etcd is there; its calls fail until then.
         bool require_reply = true;
-        // Optional mTLS material (libcurl). Empty = http://... insecure.
+        // The CA of an https endpoint. Without it, the ones the system trusts.
         std::string ca_pem_path;
+        // etcd does not take the user from a certificate at this interface: with
+        // authentication on, it refuses certificates that have a common name.
         std::string client_cert_pem_path;
         std::string client_key_pem_path;
+        // For an etcd with authentication on. The file is read at every login.
+        // The endpoints must be https, or on this machine.
+        std::string username;
+        std::string password_file;
+
+        // Takes KVCACHE_ETCD_CA, KVCACHE_ETCD_USER and
+        // KVCACHE_ETCD_PASSWORD_FILE where they are set.
+        void UseEnvironment();
     };
 
     static std::unique_ptr<HttpEtcdClient> Create(const Options& opts,

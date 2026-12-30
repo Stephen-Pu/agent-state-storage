@@ -197,6 +197,7 @@ int main(int argc, char** argv) {
     if (const char* endpoints = std::getenv("KVCACHE_ETCD_ENDPOINTS")) {
         kvcache::node::cluster::HttpEtcdClient::Options eo;
         eo.endpoint = endpoints;
+        eo.UseEnvironment();
         std::string err;
         etcd_client = kvcache::node::cluster::HttpEtcdClient::Create(eo, &err);
         if (etcd_client) {

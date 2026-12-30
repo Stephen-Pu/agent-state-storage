@@ -62,7 +62,10 @@ go-test: go-proto
 	cd src/kvctl         && go test -short -count=1 ./...
 
 go-it:
-	cd src/control-plane && go test -tags=integration -count=1 -timeout 2m ./internal/membership/...
+	cd src/control-plane && go test -tags=integration -count=1 -timeout 4m ./...
+	mkdir -p $(BUILD_DIR)
+	cd src/control-plane && go build -o $(CURDIR)/$(BUILD_DIR)/test-etcd ./internal/testetcd
+	cd src/operator && KVCACHE_TEST_ETCD=$(CURDIR)/$(BUILD_DIR)/test-etcd go test -count=1 -run '^TestRealEtcd' ./internal/controller
 
 py-test: build
 	@command -v pytest >/dev/null 2>&1 || { echo "pytest not installed; pip install cffi pytest"; exit 1; }

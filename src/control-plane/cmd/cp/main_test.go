@@ -5,6 +5,8 @@ import (
 	"net"
 	"testing"
 	"time"
+
+	myetcd "github.com/Stephen-Pu/kvcache/control-plane/internal/etcd"
 )
 
 // closedPort returns an address on which nothing listens.
@@ -22,7 +24,7 @@ func closedPort(t *testing.T) string {
 func TestAnEtcdThatDoesNotAnswerIsNotConnected(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	cli, err := dialEtcdWithRetry(ctx, closedPort(t), "", "", "")
+	cli, err := dialEtcdWithRetry(ctx, myetcd.Config{Endpoints: []string{closedPort(t)}})
 	if err == nil {
 		cli.Close()
 		t.Fatal("connected to an etcd that is not there")

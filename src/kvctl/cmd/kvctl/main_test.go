@@ -8,6 +8,13 @@ package main
 
 import (
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/pem"
+	"math/big"
+	"os"
 	"strings"
 	"testing"
 
@@ -180,5 +187,57 @@ func TestTraceRequiresNodeAndTenant(t *testing.T) {
 	c3.SetOut(&e3)
 	if err := c3.Execute(); err == nil {
 		t.Fatal("trace with non-hex tenant must error")
+	}
+}
+
+// An etcd made by the operator wants https and a user with a password.
+func TestEtcdLogin(t *testing.T) {
+	dir := t.TempDir()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert := &x509.Certificate{SerialNumber: big.NewInt(1)}
+	der, err := x509.CreateCertificate(rand.Reader, cert, cert, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range map[string][]byte{
+		"/ca": pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), "/password": []byte("secret\n"),
+		"/empty": nil,
+	} {
+		if err := os.WriteFile(dir+name, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct{ endpoints, ca, user, password, fails string }{
+		{"127.0.0.1:2379", "", "", "", ""},
+		{"http://etcd.example:2379", "", "", "", ""},
+		{"https://localhost:2379", dir + "/ca", "kvctl", dir + "/password", ""},
+		{"http://localhost:2379", "", "kvctl", dir + "/password", ""},
+		{"http://[::1]:2379", "", "kvctl", dir + "/password", ""},
+		{"https://a:1,http://etcd.example:2379", dir + "/ca", "kvctl", dir + "/password", "in the clear"},
+		{"etcd.example:2379", dir + "/ca", "kvctl", dir + "/password", "in the clear"},
+		{"https://localhost:2379", dir + "/none", "", "", "no such file"},
+		{"https://localhost:2379", dir + "/password", "", "", "no certificate"},
+		{"https://localhost:2379", "", "kvctl", "", "--etcd-password-file"},
+		{"https://localhost:2379", "", "", dir + "/password", "--etcd-user"},
+		{"https://localhost:2379", "", "kvctl", dir + "/empty", "empty"},
+	} {
+		g := globalFlags{etcdEndpoints: tc.endpoints, etcdCA: tc.ca, etcdUser: tc.user, etcdPasswordFile: tc.password}
+		cfg, err := g.etcdConfig()
+		if tc.fails != "" {
+			if err == nil || !strings.Contains(err.Error(), tc.fails) {
+				t.Errorf("%+v: %v", tc, err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%+v: %v", tc, err)
+			continue
+		}
+		if (cfg.TLS != nil) != (tc.ca != "") || cfg.Username != tc.user || (cfg.Password == "secret") != (tc.user != "") {
+			t.Errorf("%+v: TLS %v, user %q", tc, cfg.TLS != nil, cfg.Username)
+		}
 	}
 }

@@ -145,8 +145,17 @@ jobs:
         with:
           go-version: "1.22"
           cache-dependency-path: src/control-plane/go.sum
+      - name: Install protoc + Go plugins
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler
+          go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.34.1
+          go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.5.1
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - name: Generate pb stubs
+        run: make proto
       - name: test (integration)
-        run: go test -tags=integration -count=1 -timeout 2m ./internal/membership/...
+        run: go test -tags=integration -count=1 -timeout 4m ./...
 
   # ---------------------------------------------------------------------------
   # Go operator + kvctl
@@ -165,7 +174,13 @@ jobs:
           cache-dependency-path: src/operator/go.sum
       - run: go vet ./...
       - run: go build ./...
-      - run: go test ./...
+      - name: vet (kind tests, which do not run here)
+        run: go vet -tags e2e ./test/e2e/
+      - name: Build an etcd for the tests
+        working-directory: src/control-plane
+        run: go build -o "$RUNNER_TEMP/etcd" ./internal/testetcd
+      - name: test
+        run: KVCACHE_TEST_ETCD="$RUNNER_TEMP/etcd" go test ./...
 
   go-kvctl:
     name: Go kvctl
@@ -276,6 +291,31 @@ jobs:
         env:
           KVSTORE_NODE_BIN: ${{ github.workspace }}/build/kvstore-node/kvstore-node
         run: pytest src/sdk/python/tests -v
+
+      # This job has the node binary, so the test of a node, a control plane and
+      # an etcd with access control runs here.
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+          cache-dependency-path: |
+            src/control-plane/go.sum
+            src/operator/go.sum
+      - name: Build the control plane and an etcd
+        working-directory: src/control-plane
+        run: |
+          go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.34.1
+          go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.5.1
+          PATH="$PATH:$(go env GOPATH)/bin" make proto
+          go build -o "$RUNNER_TEMP/cp" ./cmd/cp
+          go build -o "$RUNNER_TEMP/etcd" ./internal/testetcd
+      - name: Node and control plane log in to etcd
+        working-directory: src/operator
+        env:
+          KVSTORE_NODE_BIN: ${{ github.workspace }}/build/kvstore-node/kvstore-node
+        run: |
+          KVCACHE_CP_BIN="$RUNNER_TEMP/cp" KVCACHE_TEST_ETCD="$RUNNER_TEMP/etcd" \
+            go test -count=1 -v -run '^TestRealEtcdNodeAndControlPlaneRegister$' ./internal/controller | tee log
+          grep -q '^--- PASS: TestRealEtcdNodeAndControlPlaneRegister' log
 
   # ---------------------------------------------------------------------------
   # Phase S-7 — scheduler fairness + P0-starvation regression gate.

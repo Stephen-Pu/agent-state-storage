@@ -50,6 +50,11 @@ Clusters created through the operator (`KVCacheCluster`) do get mTLS.
 
 The nodes register in etcd, and the control plane finds them there.
 
+This etcd has no TLS and no users: whoever can connect to it can change what it
+holds. An etcd that the operator creates for a `KVCacheCluster` has both. For an
+external one that has them, set `KVCACHE_ETCD_CA`, `KVCACHE_ETCD_USER` and
+`KVCACHE_ETCD_PASSWORD_FILE` in the pods; the chart has no values for them.
+
 Each node serves the agent sessions and the cached KV that were written to it, and
 nothing else. So a client must keep to one node. Nodes can also forward calls for
 cached KV to each other, but the chart turns that off (`KVCACHE_KV_FORWARDING`):

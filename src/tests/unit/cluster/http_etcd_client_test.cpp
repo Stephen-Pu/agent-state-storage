@@ -24,10 +24,14 @@
 #include <unistd.h>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -78,16 +82,28 @@ TEST(HttpEtcdClientTest, BackendNameIsStable) {
 
 using Answers = std::map<std::string, std::string>;  // path to body
 
-// Serves fixed answers, one connection at a time. "{}" if there is none for a path.
-// With status 0 it reads the request and closes the connection.
+struct Reply {
+    int         status = 200;
+    std::string body   = "{}";
+};
+using Handler = std::function<Reply(const std::string& request)>;
+
+// Answers one connection at a time. With status 0 it reads the request and
+// closes the connection.
 class CannedEtcd {
    public:
     std::atomic<int> requests{0};
 
+    // Serves fixed answers. "{}" if there is none for a path.
     explicit CannedEtcd(Answers answers = {}, int status = 200)
-        : answers_(std::move(answers)),
-          status_(status),
-          fd_(::socket(AF_INET, SOCK_STREAM, 0)) {
+        : CannedEtcd([answers = std::move(answers), status](const std::string& request) {
+              for (const auto& [path, answer] : answers) {
+                  if (request.rfind("POST " + path + " ", 0) == 0) return Reply{status, answer};
+              }
+              return Reply{};
+          }) {}
+    explicit CannedEtcd(Handler handler)
+        : handler_(std::move(handler)), fd_(::socket(AF_INET, SOCK_STREAM, 0)) {
         sockaddr_in a{};
         a.sin_family      = AF_INET;
         a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -132,13 +148,7 @@ class CannedEtcd {
                 return;
             }
             ++requests;
-            std::string body   = "{}";
-            int         status = 200;
-            for (const auto& [path, answer] : answers_) {
-                if (in.rfind("POST " + path + " ", 0) != 0) continue;
-                body   = answer;
-                status = status_;
-            }
+            const auto [status, body] = handler_(in);
             if (status == 0) {
                 ::close(c);
                 continue;
@@ -152,8 +162,7 @@ class CannedEtcd {
         }
     }
 
-    Answers answers_;
-    int                                status_;
+    Handler                            handler_;
     int                                fd_;
     uint16_t                           port_ = 0;
     std::atomic<bool>                  stop_{false};
@@ -336,6 +345,186 @@ TEST(HttpEtcdClientTest, SendsAWriteToTheNextEndpointIfThereWasNoConnection) {
         EXPECT_TRUE(write.send(*client, &err)) << err;
         EXPECT_EQ(good.requests, 1);
     }
+}
+
+// ---- an etcd that wants a user --------------------------------------------
+
+// Has one user, and answers like etcd 3.5 and 3.6 with authentication on.
+class EtcdWithUsers {
+   public:
+    std::atomic<int> logins{0};
+    CannedEtcd       server{[this](const std::string& r) { return Answer(r); }};
+
+    void SetPassword(std::string p) { Set(&password_, std::move(p)); }
+    // Like a restart, which forgets the tokens.
+    void ForgetTokens() { Set(&token_, "gone"); }
+    void AnswerOnce(Reply reply) {
+        std::lock_guard<std::mutex> lk(mu_);
+        once_ = std::move(reply);
+    }
+
+   private:
+    void Set(std::string* what, std::string value) {
+        std::lock_guard<std::mutex> lk(mu_);
+        *what = std::move(value);
+    }
+    Reply Answer(const std::string& r) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (r.rfind("POST /v3/auth/authenticate ", 0) == 0) {
+            ++logins;
+            if (r.find(R"("name":"node")") == std::string::npos ||
+                r.find(R"("password":")" + password_ + '"') == std::string::npos) {
+                return {400, R"({"code":3,"message":"etcdserver: authentication failed, invalid user ID or password"})"};
+            }
+            token_ = "token." + std::to_string(logins);
+            return {200, R"({"header":{},"token":")" + token_ + R"("})"};
+        }
+        if (once_) {
+            const Reply reply = *once_;
+            once_.reset();
+            return reply;
+        }
+        if (r.find("\r\nAuthorization: ") == std::string::npos) {
+            return {400, R"({"code":3,"message":"etcdserver: user name is empty"})"};
+        }
+        if (r.find("\r\nAuthorization: " + token_ + "\r\n") == std::string::npos) {
+            return {401, R"({"code":16,"message":"etcdserver: invalid auth token"})"};
+        }
+        return {200, R"({"succeeded":true,"deleted":"1","header":{"revision":"7"}})"};
+    }
+
+    std::mutex           mu_;
+    std::string          password_ = "first";
+    std::string          token_    = "none";
+    std::optional<Reply> once_;
+};
+
+class HttpEtcdLoginTest : public ::testing::Test {
+   protected:
+    void SetUp() override {
+        file_ = ::testing::TempDir() + "etcd-password-" + std::to_string(::getpid());
+        WritePassword("first\n");
+    }
+    void TearDown() override { std::remove(file_.c_str()); }
+    void WritePassword(const std::string& p) { std::ofstream(file_, std::ios::trunc) << p; }
+
+    HttpEtcdClient::Options WithUser(const std::string& endpoint) {
+        HttpEtcdClient::Options o;
+        o.endpoint      = endpoint;
+        o.dial_timeout  = std::chrono::milliseconds(2000);
+        o.username      = "node";
+        o.password_file = file_;
+        return o;
+    }
+
+    std::string file_;
+    std::string err_;
+};
+
+TEST_F(HttpEtcdLoginTest, LogsInWhenAskedAndKeepsTheToken) {
+    EtcdWithUsers etcd;
+    auto          client = HttpEtcdClient::Create(WithUser(etcd.server.Endpoint()), &err_);
+    ASSERT_NE(client, nullptr) << err_;
+    for (const Request& write : Writes()) EXPECT_TRUE(write.send(*client, &err_)) << err_;
+    EXPECT_EQ(etcd.logins, 1);
+}
+
+// etcd turned these requests down, so nothing was written, and they may be sent
+// again. The password may have changed as well.
+TEST_F(HttpEtcdLoginTest, LogsInAgainWhenTheTokenIsNoLongerGood) {
+    for (const Request& write : Writes()) {
+        SCOPED_TRACE(write.path);
+        EtcdWithUsers etcd;
+        WritePassword("first");
+        auto client = HttpEtcdClient::Create(WithUser(etcd.server.Endpoint()), &err_);
+        ASSERT_NE(client, nullptr) << err_;
+
+        etcd.ForgetTokens();
+        etcd.SetPassword("second");
+        WritePassword("second");
+        EXPECT_TRUE(write.send(*client, &err_)) << err_;
+        EXPECT_EQ(etcd.logins, 2);
+
+        etcd.AnswerOnce({400, R"({"code":3,"message":"etcdserver: revision of auth store is old"})"});
+        EXPECT_TRUE(write.send(*client, &err_)) << err_;
+        EXPECT_EQ(etcd.logins, 3);
+    }
+}
+
+TEST_F(HttpEtcdLoginTest, ReportsAWrongPasswordWithoutShowingIt) {
+    EtcdWithUsers etcd;
+    etcd.SetPassword("another");
+    EXPECT_EQ(HttpEtcdClient::Create(WithUser(etcd.server.Endpoint()), &err_), nullptr);
+    EXPECT_NE(err_.find("authentication failed"), std::string::npos) << err_;
+    EXPECT_EQ(err_.find("first"), std::string::npos) << err_;
+    EXPECT_EQ(etcd.logins, 1);
+}
+
+TEST_F(HttpEtcdLoginTest, ReportsAPasswordFileThatIsNotThere) {
+    EtcdWithUsers etcd;
+    auto          o = WithUser(etcd.server.Endpoint());
+    o.password_file = file_ + ".missing";
+    EXPECT_EQ(HttpEtcdClient::Create(o, &err_), nullptr);
+    EXPECT_NE(err_.find(o.password_file), std::string::npos) << err_;
+    EXPECT_EQ(etcd.logins, 0);
+}
+
+TEST_F(HttpEtcdLoginTest, DoesNotLogInIfNotAsked) {
+    EtcdWithUsers with_users;
+    auto          no_user = WithUser(with_users.server.Endpoint());
+    no_user.username.clear();
+    EXPECT_EQ(HttpEtcdClient::Create(no_user, &err_), nullptr);
+    EXPECT_NE(err_.find("user name is empty"), std::string::npos) << err_;
+    EXPECT_EQ(with_users.logins, 0);
+
+    // Before the operator has turned authentication on.
+    CannedEtcd open;
+    EXPECT_NE(HttpEtcdClient::Create(WithUser(open.Endpoint()), &err_), nullptr) << err_;
+    EXPECT_EQ(open.requests, 1);
+}
+
+TEST_F(HttpEtcdLoginTest, LogsInAtTheEndpointThatItMovesTo) {
+    EtcdWithUsers etcd;
+    auto client = HttpEtcdClient::Create(
+        WithUser(std::string(kNowhere) + "," + etcd.server.Endpoint()), &err_);
+    ASSERT_NE(client, nullptr) << err_;
+    EXPECT_TRUE(client->Put("k", "v", kNoLease, nullptr, &err_)) << err_;
+}
+
+// Whoever reads the password can write to etcd.
+TEST_F(HttpEtcdLoginTest, SendsNoPasswordInTheClear) {
+    auto accepts = [&](const std::string& endpoint) {
+        auto o          = WithUser(endpoint);
+        o.require_reply = false;
+        err_.clear();
+        return HttpEtcdClient::Create(o, &err_) != nullptr;
+    };
+    for (const char* bad : {"http://etcd.example:2379", "etcd.example:2379", "10.0.0.1:2379",
+                            "https://etcd.example:2379,http://10.0.0.1:2379",
+                            "http://127.0.0.1.example:2379", "http://localhost@10.0.0.1:2379"}) {
+        EXPECT_FALSE(accepts(bad)) << bad;
+        EXPECT_NE(err_.find("https"), std::string::npos) << err_;
+    }
+    for (const char* good : {"https://etcd.example:2379", "http://127.0.0.1:2379",
+                             "localhost:2379", "http://[::1]:2379"}) {
+        EXPECT_TRUE(accepts(good)) << good << ": " << err_;
+    }
+}
+
+TEST_F(HttpEtcdLoginTest, TakesTheCredentialsFromTheEnvironment) {
+    HttpEtcdClient::Options o;
+    o.UseEnvironment();
+    EXPECT_EQ(o.username + o.password_file + o.ca_pem_path, "");
+    ::setenv("KVCACHE_ETCD_CA", "/ca", 1);
+    ::setenv("KVCACHE_ETCD_USER", "node", 1);
+    ::setenv("KVCACHE_ETCD_PASSWORD_FILE", "/password", 1);
+    o.UseEnvironment();
+    for (const char* name : {"KVCACHE_ETCD_CA", "KVCACHE_ETCD_USER", "KVCACHE_ETCD_PASSWORD_FILE"}) {
+        ::unsetenv(name);
+    }
+    EXPECT_EQ(o.ca_pem_path, "/ca");
+    EXPECT_EQ(o.username, "node");
+    EXPECT_EQ(o.password_file, "/password");
 }
 
 TEST(HttpEtcdClientTest, FailsWhenNoEndpointAnswers) {

@@ -94,6 +94,12 @@ type EtcdSpec struct {
 	Replicas int32 `json:"replicas,omitempty"`
 	// Per-replica storage size (e.g. "10Gi"). Default: "10Gi".
 	StorageBytes string `json:"storageBytes,omitempty"`
+	// AccessControl makes etcd accept only the cluster's own components, each
+	// with rights for its own keys. Without a value a new etcd has it, and one
+	// that is already there stays as it is. Changing it replaces etcd by an
+	// empty one.
+	// +kubebuilder:validation:Enum=Enabled;Disabled
+	AccessControl string `json:"accessControl,omitempty"`
 }
 
 // ControlPlaneSpec configures the in-cluster control-plane StatefulSet.

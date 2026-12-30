@@ -23,7 +23,7 @@ import (
 	"fmt"
 	"time"
 
-	clientv3 "go.etcd.io/etcd/client/v3"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kvcachev1alpha1 "github.com/Stephen-Pu/kvcache/operator/api/v1alpha1"
 )
@@ -67,6 +67,7 @@ func TenantEtcdKey(clusterName, tenantID string) string {
 // EtcdTenantPublisher dials the cluster's etcd headless Service (same
 // endpoint discovery as EtcdMemberCounter) and writes the tenant key.
 type EtcdTenantPublisher struct {
+	K8s client.Reader
 	// DialTimeout is the per-call timeout for dial + put. Kept tight
 	// so a flaky etcd never blocks the reconcile loop.
 	DialTimeout time.Duration
@@ -82,22 +83,9 @@ func (p *EtcdTenantPublisher) Publish(ctx context.Context,
 	if timeout <= 0 {
 		timeout = 3 * time.Second
 	}
-	endpoints := EtcdEndpointsFor(cluster)
-	if len(endpoints) == 0 {
-		return fmt.Errorf("etcd endpoints unavailable for cluster %q",
-			cluster.Name)
-	}
-	bare := make([]string, 0, len(endpoints))
-	for _, e := range endpoints {
-		bare = append(bare, stripScheme(e))
-	}
-
-	cli, err := clientv3.New(clientv3.Config{
-		Endpoints:   bare,
-		DialTimeout: timeout,
-	})
+	cli, err := dialClusterEtcd(ctx, p.K8s, cluster, timeout)
 	if err != nil {
-		return fmt.Errorf("etcd dial: %w", err)
+		return err
 	}
 	defer cli.Close()
 

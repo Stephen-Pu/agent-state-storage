@@ -53,6 +53,9 @@ func main() {
 	caPath := flag.String("etcd-ca", env("KVCACHE_ETCD_CA", ""), "path to etcd CA cert")
 	certPath := flag.String("etcd-cert", env("KVCACHE_ETCD_CERT", ""), "client cert")
 	keyPath := flag.String("etcd-key", env("KVCACHE_ETCD_KEY", ""), "client key")
+	user := flag.String("etcd-user", env("KVCACHE_ETCD_USER", ""), "etcd user, if etcd has access control")
+	passwordFile := flag.String("etcd-password-file", env("KVCACHE_ETCD_PASSWORD_FILE", ""),
+		"file with the password of --etcd-user")
 	leaderElectionPath := flag.String("election", "/cp/leader", "etcd path for leader election")
 	leaseTTL := flag.Int("lease-ttl", 10, "leader-election lease TTL in seconds")
 	listenAddr := flag.String("listen", env("KVCACHE_CP_LISTEN", ":7100"),
@@ -83,7 +86,14 @@ func main() {
 	}()
 
 	// Retry until etcd answers or we're asked to shut down.
-	cli, err := dialEtcdWithRetry(ctx, *endpoints, *caPath, *certPath, *keyPath)
+	cli, err := dialEtcdWithRetry(ctx, myetcd.Config{
+		Endpoints:      strings.Split(*endpoints, ","),
+		CAPath:         *caPath,
+		ClientCertPath: *certPath,
+		ClientKeyPath:  *keyPath,
+		Username:       *user,
+		PasswordFile:   *passwordFile,
+	})
 	if err != nil {
 		log.Printf("control-plane: shutting down before etcd was reachable: %v", err)
 		return
@@ -173,14 +183,8 @@ func startHttpServer(addr string) (*http.Server, error) {
 
 // dialEtcdWithRetry returns a client once etcd has answered it, or an error when
 // `ctx` is done. In-cluster etcd can take a while to come up.
-func dialEtcdWithRetry(ctx context.Context, endpoints, caPath, certPath, keyPath string) (*myetcd.Client, error) {
-	cfg := myetcd.Config{
-		Endpoints:      strings.Split(endpoints, ","),
-		DialTimeout:    5 * time.Second,
-		CAPath:         caPath,
-		ClientCertPath: certPath,
-		ClientKeyPath:  keyPath,
-	}
+func dialEtcdWithRetry(ctx context.Context, cfg myetcd.Config) (*myetcd.Client, error) {
+	cfg.DialTimeout = 5 * time.Second
 	backoff := 500 * time.Millisecond
 	for ctx.Err() == nil {
 		cli, err := myetcd.New(cfg)
@@ -217,26 +221,54 @@ func env(name, fallback string) string {
 func runElection(ctx context.Context, cli *clientv3.Client, electionPath string,
 	leaseTTL int64, registry *membership.Registry) {
 	for ctx.Err() == nil {
-		sess, err := concurrency.NewSession(cli, concurrency.WithTTL(int(leaseTTL)))
-		if err != nil {
-			log.Printf("control-plane: election session: %v", err)
-			time.Sleep(time.Second)
-			continue
+		if err := lead(ctx, cli, electionPath, leaseTTL, registry); err != nil && ctx.Err() == nil {
+			log.Printf("control-plane: %v; trying again", err)
+			select {
+			case <-ctx.Done():
+			case <-time.After(time.Second):
+			}
 		}
-		e := concurrency.NewElection(sess, electionPath)
-		hostname, _ := os.Hostname()
-		ident := fmt.Sprintf("cp-%s-%d", hostname, time.Now().UnixNano())
-		log.Printf("control-plane: campaigning for leadership as %s", ident)
-		if err := e.Campaign(ctx, ident); err != nil {
-			log.Printf("control-plane: campaign failed: %v", err)
-			sess.Close()
-			continue
-		}
-		log.Printf("control-plane: ELECTED leader as %s", ident)
-		runLeaderDuties(ctx, registry, ident, sess.Lease())
-		_ = e.Resign(context.Background())
-		sess.Close()
 	}
+}
+
+// lead waits until this process is the leader and does the work of one until it
+// is not. It ends with the lease: another leader can be there from then on, and
+// etcd refuses what is written with the old lease.
+func lead(ctx context.Context, cli *clientv3.Client, electionPath string,
+	leaseTTL int64, registry *membership.Registry) error {
+	sess, err := concurrency.NewSession(cli, concurrency.WithTTL(int(leaseTTL)))
+	if err != nil {
+		return fmt.Errorf("election session: %w", err)
+	}
+	defer sess.Close()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		select {
+		case <-sess.Done():
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+
+	e := concurrency.NewElection(sess, electionPath)
+	hostname, _ := os.Hostname()
+	ident := fmt.Sprintf("cp-%s-%d", hostname, time.Now().UnixNano())
+	log.Printf("control-plane: campaigning for leadership as %s", ident)
+	if err := e.Campaign(ctx, ident); err != nil {
+		return fmt.Errorf("campaign: %w", err)
+	}
+	log.Printf("control-plane: ELECTED leader as %s", ident)
+	runLeaderDuties(ctx, registry, ident, sess.Lease())
+	select {
+	case <-sess.Done():
+		return errors.New("lost the lease of the leader")
+	default:
+	}
+	resign, stop := context.WithTimeout(context.Background(), 3*time.Second)
+	defer stop()
+	_ = e.Resign(resign)
+	return nil
 }
 
 // runLeaderDuties is the work loop that only the leader executes.

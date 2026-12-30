@@ -564,6 +564,9 @@ func TestCascadeDeleteRemovesChildren(t *testing.T) {
 // already ships etcdctl, so we get a one-shot RPC for free. A real
 // Go port-forwarder would mean linking spdy + a long-lived stream
 // just to do one List, which is overkill for an e2e probe.
+//
+// No user is needed: the operator runs outside the cluster here, so it cannot
+// reach etcd to turn authentication on.
 func queryEtcdNodes(t *testing.T, ns string) []string {
 	t.Helper()
 	kubeconfig := os.Getenv("KUBECONFIG")
@@ -576,7 +579,7 @@ func queryEtcdNodes(t *testing.T, ns string) []string {
 		"-n", ns,
 		"exec", "e2e-etcd-0", "--",
 		"etcdctl",
-		"--endpoints=http://localhost:2379",
+		"--endpoints=https://localhost:2379", "--cacert=/etc/kvcache/etcd/ca.crt",
 		"get", "/kvcache/nodes/", "--prefix", "--keys-only")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -623,7 +626,9 @@ func TestIdentityPublishRoundTrip(t *testing.T) {
 	// need the kvstore-node workload here, so this runs without E2E_IMAGE.
 	cluster := sampleCluster(ns)
 	cluster.Spec.NodeReplicas = 1
-	cluster.Spec.Etcd = &kvcachev1alpha1.EtcdSpec{Replicas: 1}
+	// The publisher reaches it as an etcd that the operator did not make. With
+	// access control: see etcd_access_real_test.go.
+	cluster.Spec.Etcd = &kvcachev1alpha1.EtcdSpec{Replicas: 1, AccessControl: "Disabled"}
 	if err := c.Create(ctx, cluster); err != nil {
 		t.Fatalf("create cluster: %v", err)
 	}

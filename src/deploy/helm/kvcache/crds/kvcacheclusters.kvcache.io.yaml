@@ -52,6 +52,7 @@ spec:
                     image:        {type: string}
                     replicas:     {type: integer, minimum: 1}
                     storageBytes: {type: string}
+                    accessControl: {type: string, enum: [Enabled, Disabled]}
                 controlPlane:
                   type: object
                   properties:

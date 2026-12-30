@@ -51,6 +51,10 @@ type KVCacheClusterReconciler struct {
 	// StatefulSet-only status path.
 	Members MemberCounter
 
+	// EtcdAccess sets up the users of an etcd with access control. Nil never
+	// does; unit tests have no etcd.
+	EtcdAccess EtcdAccess
+
 	// APIReader checks claims, pods and takeover requests past the cache.
 	// Nil falls back to Client.
 	APIReader client.Reader
@@ -88,8 +92,22 @@ func (r *KVCacheClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return ctrl.Result{}, err
 	}
 
+	// 1c. The kind of etcd, which the nodes and the control plane have to
+	// know, and the Secret with its certificates and passwords.
+	liveEtcd, err := r.liveStatefulSet(ctx, &cluster, "etcd")
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	etcd := planEtcd(&cluster, liveEtcd)
+	var etcdSecret *corev1.Secret
+	if etcd.secured {
+		if etcdSecret, err = r.ensureEtcdAccessSecret(ctx, &cluster); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+
 	// 2. ConfigMap
-	cm := DesiredConfigMap(&cluster)
+	cm := DesiredConfigMap(&cluster, etcd.secured)
 	if err := r.ensureOwned(ctx, &cluster, cm, mergeConfigMap); err != nil {
 		return ctrl.Result{}, err
 	}
@@ -106,11 +124,8 @@ func (r *KVCacheClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}
 
 	// 4. StatefulSet (kvstore-node)
-	live := &appsv1.StatefulSet{}
-	err = r.Get(ctx, client.ObjectKey{Namespace: cluster.Namespace, Name: childName(cluster.Name, "nodes")}, live)
-	if apierrors.IsNotFound(err) {
-		live = nil
-	} else if err != nil {
+	live, err := r.liveStatefulSet(ctx, &cluster, "nodes")
+	if err != nil {
 		return ctrl.Result{}, err
 	}
 	agentState := []metav1.Condition{planAgentState(&cluster, live)}
@@ -128,7 +143,7 @@ func (r *KVCacheClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		held = owned.Status != metav1.ConditionTrue
 		agentState = append(agentState, owned)
 	}
-	sts := DesiredStatefulSet(&cluster, onVolume)
+	sts := DesiredStatefulSet(&cluster, onVolume, etcd.secured)
 	if held {
 		err = r.shrinkNodes(ctx, &cluster, live)
 	} else {
@@ -139,15 +154,9 @@ func (r *KVCacheClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}
 
 	// 5. In-cluster etcd peer group, unless the user opted into BYO.
-	if etcdSvc := DesiredEtcdService(&cluster); etcdSvc != nil {
-		if err := r.ensureOwned(ctx, &cluster, etcdSvc, mergeService); err != nil {
-			return ctrl.Result{}, err
-		}
-	}
-	if etcdSts := DesiredEtcdStatefulSet(&cluster); etcdSts != nil {
-		if err := r.ensureOwned(ctx, &cluster, etcdSts, mergeStatefulSet); err != nil {
-			return ctrl.Result{}, err
-		}
+	etcdAccess, err := r.ensureEtcd(ctx, &cluster, liveEtcd, etcd, etcdSecret)
+	if err != nil {
+		return ctrl.Result{}, err
 	}
 
 	// 6. Control-plane StatefulSet + headless Service.
@@ -160,11 +169,11 @@ func (r *KVCacheClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		if err := r.ensureOwned(ctx, &cluster, DesiredControlPlaneService(&cluster), mergeService); err != nil {
 			return ctrl.Result{}, err
 		}
-		if err := r.ensureOwned(ctx, &cluster, DesiredControlPlaneStatefulSet(&cluster, image), mergeStatefulSet); err != nil {
+		if err := r.ensureOwned(ctx, &cluster, DesiredControlPlaneStatefulSet(&cluster, image, etcd.secured), mergeStatefulSet); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
-	conditions := append(agentState, controlPlaneCondition(&cluster, liveCp))
+	conditions := append(agentState, controlPlaneCondition(&cluster, liveCp), etcdAccess)
 
 	// 7. Status — StatefulSet ReadyReplicas + etcd-backed counts when
 	//    available + the mTLS leaf NotAfter from step 1b.
@@ -176,10 +185,24 @@ func (r *KVCacheClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	// even when nothing else on the cluster changes. The interval is
 	// far below the leaf validity so we wake up many times before the
 	// rotation window opens.
-	if held || notOurs {
+	if etcd.replace || etcdAccess.Status == metav1.ConditionUnknown {
+		return ctrl.Result{RequeueAfter: etcdRetryInterval}, nil
+	}
+	if held || notOurs || etcdAccess.Reason == "NotOwned" {
 		return ctrl.Result{RequeueAfter: heldRequeueInterval}, nil
 	}
 	return ctrl.Result{RequeueAfter: mtlsRotationCheckInterval}, nil
+}
+
+// liveStatefulSet returns nil if there is none.
+func (r *KVCacheClusterReconciler) liveStatefulSet(ctx context.Context,
+	cluster *kvcachev1alpha1.KVCacheCluster, child string) (*appsv1.StatefulSet, error) {
+	sts := &appsv1.StatefulSet{}
+	err := r.Get(ctx, client.ObjectKey{Namespace: cluster.Namespace, Name: childName(cluster.Name, child)}, sts)
+	if apierrors.IsNotFound(err) {
+		return nil, nil
+	}
+	return sts, err
 }
 
 // hasUnlabelledNodes reports whether node pods made by an earlier operator still
@@ -231,7 +254,7 @@ func controlPlaneCondition(cluster *kvcachev1alpha1.KVCacheCluster, live *appsv1
 		c.Message = "There is no control plane. Set spec.controlPlane.image; the node image does not contain one."
 		return c
 	}
-	want := *DesiredControlPlaneStatefulSet(cluster, image).Spec.Replicas
+	want := *DesiredControlPlaneStatefulSet(cluster, image, false).Spec.Replicas
 	c.Reason = "BelowReplicaTarget"
 	if live.Status.ReadyReplicas == want {
 		c.Status, c.Reason = metav1.ConditionTrue, "AllReplicasReady"

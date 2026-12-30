@@ -16,6 +16,11 @@ Subcommands (Phase A2):
 
 Global flags:
 - `--etcd-endpoints` (env `KVCACHE_ETCD_ENDPOINTS`, default `127.0.0.1:2379`)
+- `--etcd-ca` (env `KVCACHE_ETCD_CA`): the CA of an `https://` etcd
+- `--etcd-user`, `--etcd-password-file` (env `KVCACHE_ETCD_USER`,
+  `KVCACHE_ETCD_PASSWORD_FILE`): for an etcd with access control, which is what
+  the operator creates. Its README says
+  [where to get them](../operator/README.md#access-control-in-etcd).
 - `--timeout` (default `5s`)
 - `--json` (emit JSON for scripting; tables otherwise)
 

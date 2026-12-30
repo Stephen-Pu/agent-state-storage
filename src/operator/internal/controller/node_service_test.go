@@ -54,7 +54,7 @@ func TestNodeServiceKeepsOldPodsUntilTheyAreReplaced(t *testing.T) {
 	ctx, cluster := context.Background(), sampleCluster()
 	old := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
 		Name: "demo-nodes-0", Namespace: cluster.Namespace, Labels: labelsFor(cluster)}}
-	sts := DesiredStatefulSet(cluster, false)
+	sts := DesiredStatefulSet(cluster, false, false)
 	sts.Spec.Template.Labels = labelsFor(cluster)
 	r, cli := newReconciler(t, cluster, old, sts)
 	reconcileOnce(t, r, cluster)

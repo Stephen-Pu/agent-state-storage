@@ -104,9 +104,9 @@ func DesiredServiceAccount(cluster *kvcachev1alpha1.KVCacheCluster) *corev1.Serv
 // EtcdEndpointsFor returns the etcd client URLs the kvstore-node and
 // control-plane pods should dial. When `ByoEtcd: true` the user-provided
 // list wins; otherwise the operator-emitted headless etcd Service DNS
-// is used. The list is stable so ConfigMap diffs don't churn on each
-// reconcile.
-func EtcdEndpointsFor(cluster *kvcachev1alpha1.KVCacheCluster) []string {
+// is used, over https if it has access control. The list is stable so
+// ConfigMap diffs don't churn on each reconcile.
+func EtcdEndpointsFor(cluster *kvcachev1alpha1.KVCacheCluster, secured bool) []string {
 	if cluster.Spec.ByoEtcd && len(cluster.Spec.EtcdEndpoints) > 0 {
 		out := make([]string, len(cluster.Spec.EtcdEndpoints))
 		copy(out, cluster.Spec.EtcdEndpoints)
@@ -121,18 +121,25 @@ func EtcdEndpointsFor(cluster *kvcachev1alpha1.KVCacheCluster) []string {
 	}
 	out := make([]string, 0, replicas)
 	for i := int32(0); i < replicas; i++ {
-		out = append(out, fmt.Sprintf("http://%s-%d.%s.%s.svc.cluster.local:%d",
-			svc, i, svc, cluster.Namespace, etcdClientPort))
+		out = append(out, fmt.Sprintf("%s://%s-%d.%s.%s.svc.cluster.local:%d",
+			etcdScheme(secured), svc, i, svc, cluster.Namespace, etcdClientPort))
 	}
 	return out
+}
+
+func etcdScheme(secured bool) string {
+	if secured {
+		return "https"
+	}
+	return "http"
 }
 
 // DesiredConfigMap — node-local config rendered as YAML under the key
 // ``kvcache-node.yaml``. Holds cluster identity, NIXL backend selection,
 // tier capacities, and the etcd endpoints (either BYO or the in-cluster
 // etcd StatefulSet).
-func DesiredConfigMap(cluster *kvcachev1alpha1.KVCacheCluster) *corev1.ConfigMap {
-	etcd := EtcdEndpointsFor(cluster)
+func DesiredConfigMap(cluster *kvcachev1alpha1.KVCacheCluster, securedEtcd bool) *corev1.ConfigMap {
+	etcd := EtcdEndpointsFor(cluster, securedEtcd)
 	cfg := fmt.Sprintf(
 		"cluster_name: %s\nnixl_backend: %s\ntier:\n  pinned_bytes: %s\n  dram_bytes: %s\n  nvme_path: %s\n  nvme_bytes: %s\n  enable_cold: %t\netcd_endpoints:\n",
 		cluster.Name,
@@ -188,7 +195,7 @@ func DesiredHeadlessService(cluster *kvcachev1alpha1.KVCacheCluster) *corev1.Ser
 // the NVMe tier is configured) a per-pod PVC at the NVMe path.
 // agentStateOnVolume adds a per-pod PVC for agent session state; without it
 // the node keeps that state in memory.
-func DesiredStatefulSet(cluster *kvcachev1alpha1.KVCacheCluster, agentStateOnVolume bool) *appsv1.StatefulSet {
+func DesiredStatefulSet(cluster *kvcachev1alpha1.KVCacheCluster, agentStateOnVolume, securedEtcd bool) *appsv1.StatefulSet {
 	labels := labelsFor(cluster)
 	replicas := cluster.Spec.NodeReplicas
 
@@ -252,7 +259,7 @@ func DesiredStatefulSet(cluster *kvcachev1alpha1.KVCacheCluster, agentStateOnVol
 	// KVCACHE_POD_IP already are above). The kvstore-node binary
 	// only flips on fan-out when all three flags are present, so
 	// passing them unconditionally is safe.
-	etcdEndpoints := EtcdEndpointsFor(cluster)
+	etcdEndpoints := EtcdEndpointsFor(cluster, securedEtcd)
 	if len(etcdEndpoints) > 0 {
 		container.Args = append(container.Args,
 			"--node-id", "$(KVCACHE_NODE_NAME)",
@@ -299,7 +306,7 @@ func DesiredStatefulSet(cluster *kvcachev1alpha1.KVCacheCluster, agentStateOnVol
 		volumeClaimTemplates = append(volumeClaimTemplates, agentStateClaim(cluster))
 	}
 
-	return &appsv1.StatefulSet{
+	sts := &appsv1.StatefulSet{
 		ObjectMeta: childObjectMeta(cluster, "nodes"),
 		Spec: appsv1.StatefulSetSpec{
 			Replicas:    &replicas,
@@ -319,6 +326,10 @@ func DesiredStatefulSet(cluster *kvcachev1alpha1.KVCacheCluster, agentStateOnVol
 			PodManagementPolicy:  appsv1.ParallelPodManagement,
 		},
 	}
+	if securedEtcd {
+		addEtcdUser(cluster, &sts.Spec.Template.Spec, "node")
+	}
+	return sts
 }
 
 // wantsAgentStateVolume — on unless the user turned it off.
@@ -410,8 +421,9 @@ func DesiredEtcdService(cluster *kvcachev1alpha1.KVCacheCluster) *corev1.Service
 // DesiredEtcdStatefulSet — the in-cluster 3-replica etcd peer group.
 // Returns nil under BYO etcd. The initial-cluster string is built from
 // the headless Service's stable per-pod DNS so a fresh cluster can
-// bootstrap without external orchestration.
-func DesiredEtcdStatefulSet(cluster *kvcachev1alpha1.KVCacheCluster) *appsv1.StatefulSet {
+// bootstrap without external orchestration. For `secured`, see
+// etcd_access.go.
+func DesiredEtcdStatefulSet(cluster *kvcachev1alpha1.KVCacheCluster, secured bool) *appsv1.StatefulSet {
 	if cluster.Spec.ByoEtcd {
 		return nil
 	}
@@ -432,6 +444,7 @@ func DesiredEtcdStatefulSet(cluster *kvcachev1alpha1.KVCacheCluster) *appsv1.Sta
 	labels := childLabelsFor(cluster, "etcd")
 	svcName := childName(cluster.Name, "etcd")
 
+	scheme := etcdScheme(secured)
 	// Initial cluster wiring — etcd needs to know every peer's name +
 	// peer URL up front for the static bootstrap path.
 	var initialCluster strings.Builder
@@ -439,12 +452,16 @@ func DesiredEtcdStatefulSet(cluster *kvcachev1alpha1.KVCacheCluster) *appsv1.Sta
 		if i > 0 {
 			initialCluster.WriteString(",")
 		}
-		fmt.Fprintf(&initialCluster, "%s-%d=http://%s-%d.%s.%s.svc.cluster.local:%d",
-			svcName, i, svcName, i, svcName, cluster.Namespace, etcdPeerPort)
+		fmt.Fprintf(&initialCluster, "%s-%d=%s://%s-%d.%s.%s.svc.cluster.local:%d",
+			svcName, i, scheme, svcName, i, svcName, cluster.Namespace, etcdPeerPort)
 	}
 
 	storageQty := resource.MustParse(storage)
-	mtlsVol, mtlsMount := MtlsVolume(cluster)
+	dataVolume := etcdDataVolume
+	if secured {
+		dataVolume = etcdSecuredDataVolume
+	}
+	var retention *appsv1.StatefulSetPersistentVolumeClaimRetentionPolicy
 	container := corev1.Container{
 		Name:            etcdContainerName,
 		Image:           image,
@@ -453,21 +470,15 @@ func DesiredEtcdStatefulSet(cluster *kvcachev1alpha1.KVCacheCluster) *appsv1.Sta
 		Args: []string{
 			"--name=$(POD_NAME)",
 			"--data-dir=" + etcdDataPath,
-			"--listen-client-urls=http://0.0.0.0:" + portStr(etcdClientPort),
-			"--advertise-client-urls=http://$(POD_NAME)." + svcName + "." + cluster.Namespace +
+			"--listen-client-urls=" + scheme + "://0.0.0.0:" + portStr(etcdClientPort),
+			"--advertise-client-urls=" + scheme + "://$(POD_NAME)." + svcName + "." + cluster.Namespace +
 				".svc.cluster.local:" + portStr(etcdClientPort),
-			"--listen-peer-urls=http://0.0.0.0:" + portStr(etcdPeerPort),
-			"--initial-advertise-peer-urls=http://$(POD_NAME)." + svcName + "." + cluster.Namespace +
+			"--listen-peer-urls=" + scheme + "://0.0.0.0:" + portStr(etcdPeerPort),
+			"--initial-advertise-peer-urls=" + scheme + "://$(POD_NAME)." + svcName + "." + cluster.Namespace +
 				".svc.cluster.local:" + portStr(etcdPeerPort),
 			"--initial-cluster=" + initialCluster.String(),
 			"--initial-cluster-state=new",
 			"--initial-cluster-token=" + cluster.Name + "-etcd",
-			// mTLS material is mounted but etcd 3.5 still runs with the
-			// HTTP-listen flags above so the in-cluster control-plane
-			// (which doesn't speak TLS yet) keeps working. Phase H-4
-			// flips this to --listen-client-urls=https://... once every
-			// caller is mTLS-aware.
-			"--peer-trusted-ca-file=" + mtlsMountPath + "/" + mtlsKeyCACert,
 		},
 		Env: []corev1.EnvVar{
 			{Name: "POD_NAME", ValueFrom: &corev1.EnvVarSource{
@@ -479,8 +490,7 @@ func DesiredEtcdStatefulSet(cluster *kvcachev1alpha1.KVCacheCluster) *appsv1.Sta
 			{Name: etcdPeerPortName, ContainerPort: etcdPeerPort, Protocol: corev1.ProtocolTCP},
 		},
 		VolumeMounts: []corev1.VolumeMount{
-			{Name: etcdDataVolume, MountPath: etcdDataPath},
-			mtlsMount,
+			{Name: dataVolume, MountPath: etcdDataPath},
 		},
 		ReadinessProbe: &corev1.Probe{
 			ProbeHandler: corev1.ProbeHandler{
@@ -491,6 +501,41 @@ func DesiredEtcdStatefulSet(cluster *kvcachev1alpha1.KVCacheCluster) *appsv1.Sta
 			FailureThreshold: 6,
 		},
 	}
+
+	var volume corev1.Volume
+	var mount corev1.VolumeMount
+	if secured {
+		volume, mount = etcdAccessVolumeFor(cluster,
+			corev1.KeyToPath{Key: mtlsKeyCACert, Path: mtlsKeyCACert},
+			corev1.KeyToPath{Key: mtlsKeyTLSCert, Path: mtlsKeyTLSCert},
+			corev1.KeyToPath{Key: mtlsKeyTLSKey, Path: mtlsKeyTLSKey})
+		cert, key := mount.MountPath+"/"+mtlsKeyTLSCert, mount.MountPath+"/"+mtlsKeyTLSKey
+		// No --client-cert-auth: it would take users from certificates.
+		container.Args = append(container.Args,
+			"--cert-file="+cert,
+			"--key-file="+key,
+			"--peer-client-cert-auth",
+			"--peer-trusted-ca-file="+mount.MountPath+"/"+mtlsKeyCACert,
+			"--peer-cert-file="+cert,
+			"--peer-key-file="+key)
+		// 200 once the members have a leader. No user is needed for it.
+		container.ReadinessProbe.ProbeHandler = corev1.ProbeHandler{
+			HTTPGet: &corev1.HTTPGetAction{Path: "/health", Port: intstr.FromString(etcdClientPortName),
+				Scheme: corev1.URISchemeHTTPS},
+		}
+		// What is in it can be written again, and the password is in a Secret
+		// that goes with the cluster: the next one of this name could not use it.
+		retention = &appsv1.StatefulSetPersistentVolumeClaimRetentionPolicy{
+			WhenDeleted: appsv1.DeletePersistentVolumeClaimRetentionPolicyType,
+			WhenScaled:  appsv1.RetainPersistentVolumeClaimRetentionPolicyType,
+		}
+	} else {
+		// This etcd does not use TLS. The arguments stay as they are, because
+		// a change restarts it.
+		volume, mount = MtlsVolume(cluster)
+		container.Args = append(container.Args, "--peer-trusted-ca-file="+mtlsMountPath+"/"+mtlsKeyCACert)
+	}
+	container.VolumeMounts = append(container.VolumeMounts, mount)
 
 	return &appsv1.StatefulSet{
 		ObjectMeta: metav1.ObjectMeta{
@@ -506,11 +551,12 @@ func DesiredEtcdStatefulSet(cluster *kvcachev1alpha1.KVCacheCluster) *appsv1.Sta
 				ObjectMeta: metav1.ObjectMeta{Labels: labels},
 				Spec: corev1.PodSpec{
 					Containers: []corev1.Container{container},
-					Volumes:    []corev1.Volume{mtlsVol},
+					Volumes:    []corev1.Volume{volume},
 				},
 			},
+			PersistentVolumeClaimRetentionPolicy: retention,
 			VolumeClaimTemplates: []corev1.PersistentVolumeClaim{{
-				ObjectMeta: metav1.ObjectMeta{Name: etcdDataVolume},
+				ObjectMeta: metav1.ObjectMeta{Name: dataVolume},
 				Spec: corev1.PersistentVolumeClaimSpec{
 					AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
 					Resources: corev1.VolumeResourceRequirements{
@@ -560,14 +606,14 @@ func DesiredControlPlaneService(cluster *kvcachev1alpha1.KVCacheCluster) *corev1
 // DesiredControlPlaneStatefulSet — the control-plane process. Defaults
 // to 3 replicas, leader-elected through etcd. The node image has no
 // control plane, so the caller chooses the image; see controlPlaneImage.
-func DesiredControlPlaneStatefulSet(cluster *kvcachev1alpha1.KVCacheCluster, image string) *appsv1.StatefulSet {
+func DesiredControlPlaneStatefulSet(cluster *kvcachev1alpha1.KVCacheCluster, image string, securedEtcd bool) *appsv1.StatefulSet {
 	replicas := defaultCpReplicas
 	if cluster.Spec.ControlPlane != nil && cluster.Spec.ControlPlane.Replicas > 0 {
 		replicas = cluster.Spec.ControlPlane.Replicas
 	}
 	labels := childLabelsFor(cluster, "control-plane")
 	cpName := childName(cluster.Name, "cp")
-	endpoints := strings.Join(EtcdEndpointsFor(cluster), ",")
+	endpoints := strings.Join(EtcdEndpointsFor(cluster, securedEtcd), ",")
 
 	mtlsVol, mtlsMount := MtlsVolume(cluster)
 	container := corev1.Container{
@@ -612,7 +658,7 @@ func DesiredControlPlaneStatefulSet(cluster *kvcachev1alpha1.KVCacheCluster, ima
 		},
 	}
 
-	return &appsv1.StatefulSet{
+	sts := &appsv1.StatefulSet{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      cpName,
 			Namespace: cluster.Namespace,
@@ -633,6 +679,10 @@ func DesiredControlPlaneStatefulSet(cluster *kvcachev1alpha1.KVCacheCluster, ima
 			PodManagementPolicy: appsv1.ParallelPodManagement,
 		},
 	}
+	if securedEtcd {
+		addEtcdUser(cluster, &sts.Spec.Template.Spec, "control-plane")
+	}
+	return sts
 }
 
 func portStr(p int32) string {

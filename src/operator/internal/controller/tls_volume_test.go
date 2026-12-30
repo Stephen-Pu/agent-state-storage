@@ -14,6 +14,8 @@ import (
 // operator needs it, so no pod gets it.
 func TestPodsDoNotGetTheCAKey(t *testing.T) {
 	cluster := sampleCluster()
+	// Otherwise etcd has its own CA: see TestNewClusterHasEtcdWithAccessControl.
+	cluster.Spec.Etcd = &kvcachev1alpha1.EtcdSpec{AccessControl: "Disabled"}
 	r, cli := newReconciler(t, cluster)
 	reconcileOnce(t, r, cluster)
 
@@ -50,6 +52,7 @@ func TestPodsDoNotGetTheCAKey(t *testing.T) {
 // the pod changes.
 func TestUpgradeTakesTheCAKeyAway(t *testing.T) {
 	ctx, cluster := context.Background(), sampleCluster()
+	cluster.Spec.Etcd = &kvcachev1alpha1.EtcdSpec{AccessControl: "Disabled"}
 	r, cli := newReconciler(t, cluster)
 	reconcileOnce(t, r, cluster)
 
