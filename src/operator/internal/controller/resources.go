@@ -33,6 +33,11 @@ const (
 	pvcDataVolume     = "data"
 	configFileName    = "kvcache-node.yaml"
 
+	// Agent session state (agentstate.v1)
+	agentStateVolume    = "agent-state"
+	agentStatePath      = "/var/lib/kvcache-state"
+	defaultAgentStorage = "10Gi"
+
 	// etcd defaults (Phase H-2)
 	etcdContainerName   = "etcd"
 	etcdClientPortName  = "client"
@@ -176,7 +181,9 @@ func DesiredHeadlessService(cluster *kvcachev1alpha1.KVCacheCluster) *corev1.Ser
 // the CR spec; per-pod identity is taken care of by the headless
 // Service above. Pods mount the ConfigMap at /etc/kvcache and (when
 // the NVMe tier is configured) a per-pod PVC at the NVMe path.
-func DesiredStatefulSet(cluster *kvcachev1alpha1.KVCacheCluster) *appsv1.StatefulSet {
+// agentStateOnVolume adds a per-pod PVC for agent session state; without it
+// the node keeps that state in memory.
+func DesiredStatefulSet(cluster *kvcachev1alpha1.KVCacheCluster, agentStateOnVolume bool) *appsv1.StatefulSet {
 	labels := labelsFor(cluster)
 	replicas := cluster.Spec.NodeReplicas
 
@@ -267,6 +274,12 @@ func DesiredStatefulSet(cluster *kvcachev1alpha1.KVCacheCluster) *appsv1.Statefu
 			},
 		}}
 	}
+	if agentStateOnVolume {
+		container.Args = append(container.Args, "--state-dir", agentStatePath)
+		container.VolumeMounts = append(container.VolumeMounts,
+			corev1.VolumeMount{Name: agentStateVolume, MountPath: agentStatePath})
+		volumeClaimTemplates = append(volumeClaimTemplates, agentStateClaim(cluster))
+	}
 
 	return &appsv1.StatefulSet{
 		ObjectMeta: childObjectMeta(cluster, "nodes"),
@@ -286,6 +299,42 @@ func DesiredStatefulSet(cluster *kvcachev1alpha1.KVCacheCluster) *appsv1.Statefu
 			PodManagementPolicy:  appsv1.ParallelPodManagement,
 		},
 	}
+}
+
+// wantsAgentStateVolume — on unless the user turned it off.
+func wantsAgentStateVolume(cluster *kvcachev1alpha1.KVCacheCluster) bool {
+	s := cluster.Spec.AgentState
+	return s == nil || s.Enabled == nil || *s.Enabled
+}
+
+func agentStateClaim(cluster *kvcachev1alpha1.KVCacheCluster) corev1.PersistentVolumeClaim {
+	size := defaultAgentStorage
+	var class *string
+	if s := cluster.Spec.AgentState; s != nil {
+		if s.StorageBytes != "" {
+			size = s.StorageBytes
+		}
+		class = s.StorageClassName
+	}
+	return corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: agentStateVolume},
+		Spec: corev1.PersistentVolumeClaimSpec{
+			AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+			StorageClassName: class,
+			Resources: corev1.VolumeResourceRequirements{
+				Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse(size)},
+			},
+		},
+	}
+}
+
+func hasClaimTemplate(sts *appsv1.StatefulSet, name string) bool {
+	for _, c := range sts.Spec.VolumeClaimTemplates {
+		if c.Name == name {
+			return true
+		}
+	}
+	return false
 }
 
 // ---------------------------------------------------------------------------

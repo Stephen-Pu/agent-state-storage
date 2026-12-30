@@ -145,7 +145,7 @@ jobs:
         run: go test -tags=integration -count=1 -timeout 2m ./internal/membership/...
 
   # ---------------------------------------------------------------------------
-  # Go operator + kvctl — build only (controller scaffolding has no tests yet)
+  # Go operator + kvctl
   # ---------------------------------------------------------------------------
   go-operator:
     name: Go operator
@@ -161,6 +161,7 @@ jobs:
           cache-dependency-path: src/operator/go.sum
       - run: go vet ./...
       - run: go build ./...
+      - run: go test ./...
 
   go-kvctl:
     name: Go kvctl

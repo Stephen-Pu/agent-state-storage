@@ -87,7 +87,31 @@ func (in *KVCacheClusterSpec) DeepCopyInto(out *KVCacheClusterSpec) {
 		out.ColdStorageBinding = new(ColdStorageBinding)
 		*out.ColdStorageBinding = *in.ColdStorageBinding
 	}
+	if in.AgentState != nil {
+		out.AgentState = in.AgentState.DeepCopy()
+	}
 	in.NodeResources.DeepCopyInto(&out.NodeResources)
+}
+
+func (in *AgentStateSpec) DeepCopyInto(out *AgentStateSpec) {
+	*out = *in
+	if in.Enabled != nil {
+		out.Enabled = new(bool)
+		*out.Enabled = *in.Enabled
+	}
+	if in.StorageClassName != nil {
+		out.StorageClassName = new(string)
+		*out.StorageClassName = *in.StorageClassName
+	}
+}
+
+func (in *AgentStateSpec) DeepCopy() *AgentStateSpec {
+	if in == nil {
+		return nil
+	}
+	out := new(AgentStateSpec)
+	in.DeepCopyInto(out)
+	return out
 }
 
 func (in *KVCacheClusterSpec) DeepCopy() *KVCacheClusterSpec {

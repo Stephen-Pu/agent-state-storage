@@ -131,9 +131,8 @@ func TestStatefulSetCarriesSpec(t *testing.T) {
 		t.Errorf("image = %q, want %q", got, cluster.Spec.Image)
 	}
 	// NVMe was configured → VolumeClaimTemplate should exist.
-	if len(sts.Spec.VolumeClaimTemplates) != 1 {
-		t.Errorf("expected 1 VolumeClaimTemplate for NVMe tier, got %d",
-			len(sts.Spec.VolumeClaimTemplates))
+	if claimTemplate(&sts, "data") == nil {
+		t.Errorf("no VolumeClaimTemplate for the NVMe tier in %v", sts.Spec.VolumeClaimTemplates)
 	}
 	if sts.Spec.ServiceName != childName(cluster.Name, "nodes") {
 		t.Errorf("ServiceName = %q, want %q",
@@ -194,9 +193,8 @@ func TestStatefulSetSkipsPVCWhenNoNvme(t *testing.T) {
 	var sts appsv1.StatefulSet
 	_ = cli.Get(context.Background(),
 		client.ObjectKey{Name: childName(cluster.Name, "nodes"), Namespace: cluster.Namespace}, &sts)
-	if len(sts.Spec.VolumeClaimTemplates) != 0 {
-		t.Errorf("expected zero VCTs when NVMe tier is unset, got %d",
-			len(sts.Spec.VolumeClaimTemplates))
+	if claimTemplate(&sts, "data") != nil {
+		t.Errorf("unexpected VolumeClaimTemplate for the unset NVMe tier")
 	}
 }
 
