@@ -233,9 +233,10 @@ PostResult PostOnce(HttpEtcdClient::Impl& impl, const std::string& endpoint,
 // Sets `*err` only if it returns false.
 bool PostJson(HttpEtcdClient::Impl& impl, const std::string& path,
               const json& body, json* out_response, std::string* err) {
-    // Every request but a transaction has the same effect when it is done
-    // twice. (A second lease that nobody uses expires.)
-    const bool        repeatable = path != "/v3/kv/txn";
+    // Reads and lease requests may be done twice; a second lease that nobody
+    // uses expires. A write may not: another client may have written the key
+    // after the first one took effect.
+    const bool        repeatable = path == "/v3/kv/range" || path.rfind("/v3/lease/", 0) == 0;
     const std::string body_str   = body.dump();
     std::string       problem;
 

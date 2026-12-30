@@ -25,6 +25,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -189,7 +190,6 @@ TEST(HttpEtcdClientTest, KeepAliveOfALostLeaseFails) {
 
 const char* const kNowhere   = "127.0.0.1:1";
 const char* const kKeepAlive = "/v3/lease/keepalive";
-const char* const kTxn       = "/v3/kv/txn";
 const char* const kRenewed   = R"({"result":{"ID":"1","TTL":"10"}})";
 
 std::unique_ptr<HttpEtcdClient> Dial(const std::string& endpoints, std::string* err) {
@@ -241,6 +241,22 @@ TEST(HttpEtcdClientTest, MovesOnWhenAnEndpointHasNoLeader) {
     EXPECT_EQ(cut_off.requests, asked);
 }
 
+TEST(HttpEtcdClientTest, RepeatsAReadAtTheNextEndpoint) {
+    const std::string found = R"({"kvs":[{"key":"aw==","value":"dg==","mod_revision":"7"}]})";
+    for (const int status : {503, 0}) {
+        SCOPED_TRACE(status);
+        CannedEtcd  cut_off({{"/v3/kv/range", R"({"code":14,"message":"no leader"})"}}, status);
+        CannedEtcd  good({{"/v3/kv/range", found}});
+        std::string err;
+        auto        client = Dial(cut_off.Endpoint() + "," + good.Endpoint(), &err);  // reads
+        ASSERT_NE(client, nullptr) << err;
+        const auto kv = client->Get("k", &err);
+        ASSERT_TRUE(kv.has_value()) << err;
+        EXPECT_EQ(kv->value, "v");
+        EXPECT_EQ(cut_off.requests, 1);
+    }
+}
+
 TEST(HttpEtcdClientTest, DoesNotAskAnotherEndpointAfterARefusal) {
     CannedEtcd  first({{kKeepAlive, R"({"code":5,"message":"requested lease not found"})"}}, 404);
     CannedEtcd  second({{kKeepAlive, kRenewed}});
@@ -252,34 +268,59 @@ TEST(HttpEtcdClientTest, DoesNotAskAnotherEndpointAfterARefusal) {
     EXPECT_EQ(second.requests, 0);
 }
 
-// A transaction that may have been applied must not be sent again: the second
-// one would find the revision that the first one made, and report a conflict.
-TEST(HttpEtcdClientTest, SendsATransactionAgainOnlyIfItWasNotSent) {
-    const std::string applied = R"({"succeeded":true,"header":{"revision":"7"}})";
-    Revision          rev     = 0;
-    std::string       err;
-    for (const int status : {503, 0}) {  // 0: the connection breaks after the request
-        SCOPED_TRACE(status);
-        CannedEtcd unclear({{kTxn, R"({"code":14,"message":"etcdserver: request timed out"})"}},
-                           status);
-        CannedEtcd good({{kTxn, applied}, {kKeepAlive, kRenewed}});
-        auto       client = Dial(unclear.Endpoint() + "," + good.Endpoint(), &err);
-        ASSERT_NE(client, nullptr) << err;
-        EXPECT_FALSE(client->PutIfRevision("k", "v", 0, kNoLease, &rev, &err));
-        EXPECT_FALSE(err.empty());
-        EXPECT_EQ(unclear.requests, 2) << "one from Create(), and the transaction";
-        EXPECT_EQ(good.requests, 0);
-        EXPECT_TRUE(client->LeaseKeepAlive(1, &err)) << err;
-        EXPECT_EQ(good.requests, 1) << "the next request goes to the other endpoint";
+struct Request {
+    const char*                                              path;
+    const char*                                              answer;
+    std::function<bool(HttpEtcdClient& client, std::string* err)> send;
+};
+
+const std::vector<Request>& Writes() {
+    static const std::vector<Request> all = {
+        {"/v3/kv/put", R"({"header":{"revision":"7"}})",
+         [](auto& c, auto* err) { return c.Put("k", "v", kNoLease, nullptr, err); }},
+        {"/v3/kv/deleterange", R"({"deleted":"1"})",
+         [](auto& c, auto* err) { return c.Delete("k", err); }},
+        {"/v3/kv/txn", R"({"succeeded":true,"header":{"revision":"7"}})",
+         [](auto& c, auto* err) { return c.PutIfRevision("k", "v", 0, kNoLease, nullptr, err); }},
+    };
+    return all;
+}
+
+// The first endpoint may have done it. Meanwhile another client may have
+// written the key, and a second Delete() or Put() would undo that.
+TEST(HttpEtcdClientTest, DoesNotRepeatAWriteThatMayHaveBeenDone) {
+    for (const Request& write : Writes()) {
+        for (const int status : {503, 0}) {  // 0: the connection breaks after the request
+            SCOPED_TRACE(std::string(write.path) + " " + std::to_string(status));
+            CannedEtcd  unclear({{write.path, R"({"code":14,"message":"request timed out"})"}},
+                                status);
+            CannedEtcd  good({{write.path, write.answer}, {kKeepAlive, kRenewed}});
+            std::string err;
+            auto        client = Dial(unclear.Endpoint() + "," + good.Endpoint(), &err);
+            ASSERT_NE(client, nullptr) << err;
+            EXPECT_FALSE(write.send(*client, &err));
+            EXPECT_FALSE(err.empty());
+            EXPECT_EQ(unclear.requests, 2) << "one from Create(), and the write";
+            EXPECT_EQ(good.requests, 0);
+            EXPECT_TRUE(client->LeaseKeepAlive(1, &err)) << err;
+            EXPECT_EQ(good.requests, 1) << "the next request goes to the other endpoint";
+        }
     }
-    auto       first = std::make_unique<CannedEtcd>();
-    CannedEtcd good({{kTxn, applied}});
-    auto       client = Dial(first->Endpoint() + "," + good.Endpoint(), &err);
-    ASSERT_NE(client, nullptr) << err;
-    first.reset();
-    err.clear();
-    EXPECT_TRUE(client->PutIfRevision("k", "v", 0, kNoLease, &rev, &err)) << err;
-    EXPECT_EQ(rev, 7u);
+}
+
+TEST(HttpEtcdClientTest, SendsAWriteToTheNextEndpointIfThereWasNoConnection) {
+    for (const Request& write : Writes()) {
+        SCOPED_TRACE(write.path);
+        auto        first = std::make_unique<CannedEtcd>();
+        CannedEtcd  good({{write.path, write.answer}});
+        std::string err;
+        auto        client = Dial(first->Endpoint() + "," + good.Endpoint(), &err);
+        ASSERT_NE(client, nullptr) << err;
+        first.reset();
+        err.clear();
+        EXPECT_TRUE(write.send(*client, &err)) << err;
+        EXPECT_EQ(good.requests, 1);
+    }
 }
 
 TEST(HttpEtcdClientTest, FailsWhenNoEndpointAnswers) {
