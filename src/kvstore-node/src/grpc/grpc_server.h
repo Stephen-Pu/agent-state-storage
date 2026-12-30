@@ -9,6 +9,7 @@
 // `grpc::InsecureServerCredentials` — the dev / unit-test default.
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -42,6 +43,15 @@ class GrpcServer {
         // because the key does not belong to the certificate, gRPC logs
         // an error and refuses new connections.
         unsigned    tls_refresh_sec = 30;
+
+        // How long Stop() lets calls finish before it cancels them. Some never
+        // finish by themselves: a subscription, a client that no longer reads.
+        // Kubernetes kills the process 30 s after SIGTERM.
+        std::chrono::milliseconds stop_grace{10000};
+        // A client that has vanished without closing its connection is noticed
+        // after the sum of these. Its calls end then.
+        std::chrono::milliseconds keepalive_time{60000};
+        std::chrono::milliseconds keepalive_timeout{20000};
     };
 
     // Construct + bind + start serving. On success Ok() returns true
@@ -63,7 +73,7 @@ class GrpcServer {
     bool                TlsEnabled() const noexcept { return tls_enabled_; }
     const std::string&  error()      const noexcept { return error_; }
 
-    // Stops the server, draining in-flight RPCs first. Idempotent.
+    // Stops the server. Calls under way have stop_grace to finish. Idempotent.
     void Stop();
 
    private:
@@ -71,6 +81,7 @@ class GrpcServer {
     uint16_t                        bound_port_ = 0;
     bool                            tls_enabled_ = false;
     std::string                     error_;
+    std::chrono::milliseconds       stop_grace_;
 };
 
 }  // namespace kvcache::node::grpc_server

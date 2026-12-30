@@ -536,6 +536,10 @@ if(KVCACHE_HAVE_GRPC)
     # Phase N-1: mTLS end-to-end. Skips at runtime if openssl(1) isn't
     # on PATH, but still gets built so the credentials surface stays
     # compile-tested.
+    # How the server ends calls that do not end by themselves.
+    kvcache_add_test(test_grpc_server grpc/grpc_server_test.cpp)
+    target_link_libraries(test_grpc_server PRIVATE kvstore_node_grpc kvcache)
+
     kvcache_add_test(test_grpc_server_tls
                       grpc/grpc_server_tls_test.cpp
                       tls_test_main.cpp)
