@@ -24,9 +24,10 @@
 // for a K-chunk key.
 //
 // Limits:
-//   * `kMaxReaderThreads = 256` — slot pool. If your application spawns
-//     more reader threads than this, the manager aborts on first EnterRead.
-//     Raise if needed; cost is one cacheline per slot.
+//   * `kMaxReaders = 256` — how many reads can be under way at once. Each one
+//     takes a slot (a cacheline) and gives it back at its end, so it does not
+//     matter how many threads there are. Further reads wait for a slot: do not
+//     begin a read inside another one where that many may do so.
 //   * Retired items are kept in a `std::vector<RetiredItem>` guarded by a
 //     mutex. Reclaim() is O(retired.size()); call periodically from a
 //     background thread or on every Nth retire.
@@ -52,18 +53,18 @@ class EpochManager {
     EpochManager(const EpochManager&)            = delete;
     EpochManager& operator=(const EpochManager&) = delete;
 
-    // Maximum simultaneous reader threads this manager can track.
-    static constexpr std::size_t kMaxReaderThreads = 256;
+    // How many reads can be under way at once.
+    static constexpr std::size_t kMaxReaders = 256;
 
-    // Sentinel published to a thread's slot when it has no active read.
+    // Value of a slot that no read has taken.
     static constexpr uint64_t kQuiescent = std::numeric_limits<uint64_t>::max();
 
     // ---- Reader-side API (called by EpochGuard ctor / dtor) ----
 
-    // Publish "I am reading at global_epoch_" into my slot.
-    void EnterRead() noexcept;
-    // Publish "I am idle" — frees future Reclaim() calls to advance past me.
-    void ExitRead() noexcept;
+    // Publish "I am reading at global_epoch_" into a free slot; returns it.
+    std::size_t EnterRead() noexcept;
+    // Free the slot, so that future Reclaim() calls can advance past it.
+    void ExitRead(std::size_t slot) noexcept;
 
     // ---- Writer-side API ----
 
@@ -91,7 +92,7 @@ class EpochManager {
     std::size_t ActiveReaders() const noexcept;
 
    private:
-    struct alignas(64) ThreadEntry {
+    struct alignas(64) ReaderSlot {
         std::atomic<uint64_t> epoch{kQuiescent};
     };
     struct RetiredItem {
@@ -99,18 +100,12 @@ class EpochManager {
         std::function<void()>     deleter;
     };
 
-    // Get-or-allocate this thread's slot in `entries_`. First call from a
-    // given (thread, manager) pair claims a slot via fetch_add on
-    // `next_slot_`; subsequent calls are cached in a thread-local map.
-    ThreadEntry& MyEntry();
-
-    // Compute the smallest witness across all claimed slots. Slots in
-    // kQuiescent state are skipped.
+    // Compute the smallest witness across all slots. Slots in kQuiescent
+    // state are skipped.
     uint64_t MinActiveEpochLocked() const noexcept;
 
     std::atomic<uint64_t>                  global_epoch_{1};
-    std::array<ThreadEntry, kMaxReaderThreads> entries_{};
-    std::atomic<std::size_t>               next_slot_{0};
+    std::array<ReaderSlot, kMaxReaders>    slots_{};
 
     mutable std::mutex                     retired_mu_;
     std::vector<RetiredItem>               retired_;
@@ -136,6 +131,7 @@ class EpochGuard {
 
    private:
     EpochManager* mgr_;
+    std::size_t   slot_ = 0;
 };
 
 }  // namespace kvcache::node::prefix
