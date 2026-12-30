@@ -99,9 +99,10 @@ bool NodeRegistrar::Start(std::string* err) {
         return false;
     }
 
-    if (!Register(err)) {
-        running_.store(false);
-        return false;
+    std::string problem;
+    if (!Register(&problem)) {
+        std::fprintf(stderr, "kvstore-node: not registered in etcd yet (%s); trying again\n",
+                     problem.c_str());
     }
     stop_.store(false);
     keepalive_thread_ = std::thread([this] { KeepaliveLoop(); });
@@ -128,7 +129,7 @@ void NodeRegistrar::Stop() {
 }
 
 void NodeRegistrar::KeepaliveLoop() {
-    bool failing = false;
+    bool failing = lease_ == kNoLease;
     while (!stop_.load()) {
         {
             std::unique_lock lk(cv_mu_);
@@ -138,7 +139,7 @@ void NodeRegistrar::KeepaliveLoop() {
             }
         }
         std::string err;
-        if (etcd_->LeaseKeepAlive(lease_, &err)) {
+        if (lease_ != kNoLease && etcd_->LeaseKeepAlive(lease_, &err)) {
             if (failing) std::fprintf(stderr, "kvstore-node: registration in etcd renewed\n");
             failing = false;
             continue;
@@ -152,7 +153,7 @@ void NodeRegistrar::KeepaliveLoop() {
         }
         // Also right if the old lease is still alive: the key moves to the new one.
         if (!stop_.load() && Register(&err)) {
-            std::fprintf(stderr, "kvstore-node: registered in etcd again\n");
+            std::fprintf(stderr, "kvstore-node: registered in etcd\n");
             failing = false;
         }
     }

@@ -54,6 +54,9 @@ class BloomPublisher {
         double   target_fpr      = 0.01;
         // How often the publisher snapshots + PUTs the sketch.
         std::chrono::milliseconds publish_period{30000};
+        // How soon it tries again when it could not publish, and how soon it
+        // notices that the lease has changed.
+        std::chrono::milliseconds retry_period{3000};
         // Etcd key prefix. Full key = `<prefix><node_id>`.
         std::string key_prefix = "/kvcache/sketches/";
     };
@@ -79,8 +82,9 @@ class BloomPublisher {
                     std::size_t     n);
 
     // First publish runs synchronously inside Start() so peers see a
-    // sketch from the very first revision. Subsequent publishes fire
-    // on the background loop.
+    // sketch from the very first revision, if the node is registered by
+    // then. Subsequent publishes fire on the background loop. Returns false
+    // only if the options are incomplete.
     bool Start(std::string* err);
     void Stop();
 
@@ -109,6 +113,8 @@ class BloomPublisher {
     std::atomic<bool>             running_{false};
     std::atomic<bool>             stop_{false};
     std::atomic<uint64_t>         publish_count_{0};
+    // Lease of the last publish; kNoLease before the first.
+    std::atomic<LeaseId>          published_with_{kNoLease};
 
     std::mutex                    cv_mu_;
     std::condition_variable       cv_;

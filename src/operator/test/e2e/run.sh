@@ -48,9 +48,8 @@ if [ -n "${E2E_CP_IMAGE:-}" ]; then
 fi
 
 # Phase Q-3: pre-load the etcd image too. Without this, kind nodes have
-# to pull it from quay.io on first scheduling, which often pushes the
-# etcd pod past the kvstore-node's first dial attempt — even with the
-# 30 s retry loop, a slow pull can produce flaky e2e runs. Pre-load is
+# to pull it from quay.io on first scheduling. The nodes register once
+# etcd is up, so a slow pull can exceed the tests' timeouts. Pre-load is
 # best-effort: if `docker pull` fails (no network on the host) we just
 # fall back to in-cluster pull as before.
 ETCD_IMAGE="${ETCD_IMAGE:-quay.io/coreos/etcd:v3.5.13}"

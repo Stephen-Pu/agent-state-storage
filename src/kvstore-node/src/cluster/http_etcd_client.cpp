@@ -311,6 +311,7 @@ HttpEtcdClient::Create(const Options& opts, std::string* err) {
         if (err) *err = "HttpEtcdClient: curl_easy_init failed";
         return nullptr;
     }
+    if (!opts.require_reply) return self;
     // Smoke-test the endpoint with a benign Range (empty key, empty
     // range_end). On success, etcd returns a header-only response. This
     // gives Create() a clear failure mode if etcd is unreachable.

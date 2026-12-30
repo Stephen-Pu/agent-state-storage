@@ -13,6 +13,7 @@
 #include "cluster/bloom_publisher.h"
 #include "cluster/etcd_client.h"
 #include "cluster/node_directory.h"
+#include "flaky_etcd.h"
 #include "routing/hrw.h"
 
 #include <gtest/gtest.h>
@@ -129,6 +130,49 @@ TEST(BloomPublisherTest, PublishesWithTheLeaseTheNodeHasNow) {
     lease = kNoLease;
     EXPECT_FALSE(pub.PublishNow(&err));
     EXPECT_FALSE(etcd.Get(pub.Key(), &err).has_value());
+}
+
+TEST(BloomPublisherTest, PublishesSoonAfterTheNodeIsRegistered) {
+    InMemoryEtcdClient      etcd;
+    std::string             err;
+    std::atomic<LeaseId>    lease{kNoLease};
+    BloomPublisher::Options o{};
+    o.node_id         = "node-a";
+    o.expected_chunks = 1024;
+    o.lease           = [&] { return lease.load(); };
+    o.retry_period    = std::chrono::milliseconds(10);  // publish_period is 30 s
+    BloomPublisher pub(&etcd, o);
+    ASSERT_TRUE(pub.Start(&err)) << err;
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_FALSE(etcd.Get(pub.Key(), &err).has_value());
+    lease = etcd.LeaseGrant(60, &err);
+    EXPECT_TRUE(WaitFor([&] { return etcd.Get(pub.Key(), &err).has_value(); }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_EQ(pub.PublishCount(), 1u) << "after a success it waits for the full period";
+
+    // The node had to register again. Its old sketch goes with the old lease.
+    ASSERT_TRUE(etcd.LeaseRevoke(lease, &err)) << err;
+    lease = etcd.LeaseGrant(60, &err);
+    EXPECT_TRUE(WaitFor([&] { return etcd.Get(pub.Key(), &err).has_value(); }));
+    pub.Stop();
+}
+
+TEST(BloomPublisherTest, TriesAgainSoonAfterAFailedPublish) {
+    FlakyEtcd               etcd;
+    BloomPublisher::Options o{};
+    o.node_id         = "node-a";
+    o.expected_chunks = 1024;
+    o.publish_period  = std::chrono::milliseconds(500);
+    o.retry_period    = std::chrono::milliseconds(10);
+    BloomPublisher pub(&etcd, o);
+    std::string    err;
+    ASSERT_TRUE(pub.Start(&err)) << err;
+    ASSERT_EQ(pub.PublishCount(), 1u);
+    etcd.refuse_put = true;
+    ASSERT_TRUE(WaitFor([&] { return etcd.refused_puts > 0; }));
+    etcd.refuse_put = false;
+    EXPECT_TRUE(WaitFor([&] { return pub.PublishCount() == 2; }, std::chrono::milliseconds(250)));
+    pub.Stop();
 }
 
 TEST(NodeDirectorySketchTest, AdoptsPeerSketchAndAnswersMaybeHas) {
