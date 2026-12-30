@@ -111,7 +111,7 @@ class LoopbackBackend final : public INixlBackend {
             src_addr = it_s->second.addr; src_n = it_s->second.bytes;
             dst_addr = it_d->second.addr; dst_n = it_d->second.bytes;
         }
-        if (req.src_off + req.bytes > src_n || req.dst_off + req.bytes > dst_n) {
+        if (!InRange(req.src_off, req.bytes, src_n) || !InRange(req.dst_off, req.bytes, dst_n)) {
             if (err) *err = "loopback: out-of-bounds Pull";
             return kInvalidCompletionId;
         }

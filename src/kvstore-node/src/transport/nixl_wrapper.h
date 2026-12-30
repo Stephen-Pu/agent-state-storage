@@ -29,6 +29,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -153,6 +154,11 @@ class INixlBackend {
 // Backend factory
 // ---------------------------------------------------------------------------
 
+// Whether [off, off + len) lies within `size` bytes. The sum may overflow.
+constexpr bool InRange(uint64_t off, uint64_t len, uint64_t size) {
+    return len <= size && off <= size - len;
+}
+
 struct BackendOptions {
     std::string name = "loopback";   // "loopback" | "tcp" | "ucx" | "gdr" | ...
     // Backend-specific options below. The factory ignores fields irrelevant
@@ -161,6 +167,9 @@ struct BackendOptions {
     std::string bind_host = "127.0.0.1";  // TcpBackend listener host
     uint32_t    bind_port = 0;            // TcpBackend listener port (0 = OS-picked)
     uint32_t    listen_backlog = 32;      // TcpBackend SOMAXCONN cap
+    // TcpBackend: longest time without progress in a transfer. It serves one
+    // peer at a time, so a peer that stays silent holds up the others for this.
+    std::chrono::milliseconds io_timeout{30000};
 };
 
 std::unique_ptr<INixlBackend> CreateBackend(const BackendOptions& opts, std::string* err);
