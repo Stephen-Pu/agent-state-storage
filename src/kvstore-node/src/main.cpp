@@ -32,6 +32,7 @@
 #include <thread>
 #include <vector>
 
+#include "cluster/etcd_client.h"
 #include "runtime/node_runtime.h"
 // A10 — Regulated Mode flag plumbing (Task 3).
 #include "runtime/regulated_flags.h"
@@ -42,7 +43,6 @@
 #include "tier/guarded_transport.h"
 
 #if defined(KVCACHE_HAVE_GRPC)
-#include "cluster/etcd_client.h"
 #include "cluster/bloom_publisher.h"
 #include "cluster/node_directory.h"
 #include "cluster/node_registrar.h"
@@ -144,35 +144,26 @@ int Run(int argc, char** argv) {
     //
     // Sinks: every statically-configured egress endpoint the node dials at runtime.
     //   * kColdTier  — the object-store URL supplied via --cold-base-url.
-    //   * kEtcd      — the etcd cluster supplied via --etcd-endpoints (first entry).
+    //   * kEtcd      — every etcd address supplied via --etcd-endpoints.
+    // A URL without a readable host goes in with an empty one, which the gate
+    // refuses.
     // Additional seams (telemetry exporter, gRPC peer dials, replication) follow
     // the same pattern; add their Endpoints here when those flags land.
     std::vector<kvcache::node::security::Endpoint> egress_sinks;
     if (!cold_base_url.empty()) {
         uint16_t cold_port = 0;
         std::string cold_host = kvcache::node::tier::HostFromUrl(cold_base_url, &cold_port);
-        if (!cold_host.empty()) {
-            egress_sinks.push_back({.host    = std::move(cold_host),
-                                    .port    = cold_port,
-                                    .purpose = kvcache::node::security::Purpose::kColdTier});
-        }
+        egress_sinks.push_back({.host    = std::move(cold_host),
+                                .port    = cold_port,
+                                .purpose = kvcache::node::security::Purpose::kColdTier});
     }
-    if (!etcd_endpoints.empty()) {
-        // etcd_endpoints is a comma-separated list; take the first entry.
-        std::string first_etcd = etcd_endpoints;
-        if (const auto comma = first_etcd.find(','); comma != std::string::npos) {
-            first_etcd = first_etcd.substr(0, comma);
-        }
-        if (first_etcd.find("://") == std::string::npos) {
-            first_etcd = "http://" + first_etcd;
-        }
+    for (const std::string& url :
+         kvcache::node::cluster::HttpEtcdClient::SplitEndpoints(etcd_endpoints)) {
         uint16_t etcd_port = 0;
-        std::string etcd_host = kvcache::node::tier::HostFromUrl(first_etcd, &etcd_port);
-        if (!etcd_host.empty()) {
-            egress_sinks.push_back({.host    = std::move(etcd_host),
-                                    .port    = etcd_port,
-                                    .purpose = kvcache::node::security::Purpose::kEtcd});
-        }
+        std::string etcd_host = kvcache::node::tier::HostFromUrl(url, &etcd_port);
+        egress_sinks.push_back({.host    = std::move(etcd_host),
+                                .port    = etcd_port,
+                                .purpose = kvcache::node::security::Purpose::kEtcd});
     }
 
     auto reg_cfg = kvcache::node::runtime::BuildRegulatedModeConfig(reg_flags, egress_sinks);
@@ -217,6 +208,17 @@ int Run(int argc, char** argv) {
     std::fprintf(stderr,
         "kvstore-node: starting (config=%s grpc=%u metrics=%u)\n",
         o.config_path.c_str(), o.grpc_port, o.metrics_port);
+
+#if defined(KVCACHE_HAVE_GRPC)
+    o.skip_grpc_listener = true;  // GrpcServer below has that port
+#endif
+    // The startup gate and the metrics port. First, so that a node that must
+    // not start has served nobody, opened no data and not talked to etcd.
+    kvcache::node::runtime::NodeRuntime rt(o);
+    if (!rt.Ok()) {
+        std::fprintf(stderr, "kvstore-node: %s\n", rt.error().c_str());
+        return 1;
+    }
 
 #if defined(KVCACHE_HAVE_GRPC)
     // Open a default kv_ctx_t for the agent — Phase M-2 will cache one
@@ -351,8 +353,6 @@ int Run(int argc, char** argv) {
         kv_ctx_close(ctx);
         return 1;
     }
-    o.skip_grpc_listener = true;
-    o.grpc_port          = grpc.BoundPort();  // for log clarity
     std::fprintf(stderr, "kvstore-node: grpc tls=%s\n",
                   grpc.TlsEnabled() ? "on" : "off");
     if (!grpc.TlsEnabled() && grpc_opts.bind_host != "127.0.0.1" &&
@@ -389,21 +389,15 @@ int Run(int argc, char** argv) {
                          cerr.c_str());
         }
     }
+    const uint16_t grpc_port = grpc.BoundPort();
+#else
+    const uint16_t grpc_port = rt.GrpcPort();
 #endif
 
-    kvcache::node::runtime::NodeRuntime rt(o);
-    if (!rt.Ok()) {
-        std::fprintf(stderr, "kvstore-node: %s\n", rt.error().c_str());
-#if defined(KVCACHE_HAVE_GRPC)
-        grpc.Stop();
-        kv_ctx_close(ctx);
-#endif
-        return 1;
-    }
     rt.Start();
     std::fprintf(stderr,
         "kvstore-node: listening (grpc=%u metrics=%u); SIGTERM to stop\n",
-        rt.GrpcPort(), rt.MetricsPort());
+        grpc_port, rt.MetricsPort());
     const int sig = rt.Wait();
     std::fprintf(stderr, "kvstore-node: stopped (signal=%d)\n", sig);
 

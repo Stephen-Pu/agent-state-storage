@@ -23,6 +23,7 @@ This table describes the current code, including the gaps. It is updated with th
 ## Known gaps
 
 - ⚠️ **Tenant-to-certificate binding is off in the node binary.** With mTLS on, any client holding a certificate from the cluster CA can name any tenant in its requests. The check exists (`NodeDataServiceImpl::EnableTenantCertBinding`) but `kvstore-node` never enables it.
+- ⚠️ **Regulated mode does not check the other nodes.** The startup gate checks the addresses given on the command line: every etcd address and the cold tier. The addresses of peer nodes come from etcd while the node runs, and it dials them without a check.
 - ⚠️ **Without TLS the session API trusts the request's tenant.** Anyone who can reach the port can read or erase any tenant's agent state by naming the tenant. The node prints a startup warning in this mode; it does not refuse to start.
 - ⚠️ **A node started without TLS material listens in plaintext on `0.0.0.0`.** That is meant for local development only. In this mode the tenant is whatever the client claims. Always configure mTLS outside a single machine.
 - ⚠️ **The Helm chart has no mTLS.** Nodes installed with it serve plaintext on the host network. Session data on the host is not tied to an owner either: an install with the same namespace and release name on the same host opens it.

@@ -141,9 +141,7 @@ struct HttpEtcdClient::Impl {
 
 // ---- HTTP POST helper -----------------------------------------------------
 
-namespace {
-
-std::vector<std::string> SplitEndpoints(const std::string& list) {
+std::vector<std::string> HttpEtcdClient::SplitEndpoints(const std::string& list) {
     std::vector<std::string> out;
     std::istringstream       in(list);
     for (std::string e; std::getline(in, e, ',');) {
@@ -156,6 +154,8 @@ std::vector<std::string> SplitEndpoints(const std::string& list) {
     }
     return out;
 }
+
+namespace {
 
 enum class PostResult {
     kOk,
