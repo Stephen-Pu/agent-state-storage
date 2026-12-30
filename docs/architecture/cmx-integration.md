@@ -176,7 +176,7 @@ But CMX is **NVIDIA-locked top to bottom**:
 - KIOXIA GP-Series SSD (initially exclusive)
 - DOCA / Dynamo / NIXL software
 
-Customers with **hybrid hardware fleets, multi-cloud presence, or vendor-neutrality policy** (precisely [the customer segments kvcache targets](../../README.md#the-thesis)) cannot buy in to CMX in full. The market split between *NVIDIA-pod customers* and *vendor-neutral customers* will widen, not narrow.
+Customers with **hybrid hardware fleets, multi-cloud presence, or vendor-neutrality policy** (precisely the customer segments kvcache targets) cannot buy in to CMX in full. The market split between *NVIDIA-pod customers* and *vendor-neutral customers* will widen, not narrow.
 
 kvcache covers both: **Standard SKU for vendor-neutral, NVIDIA SKU (Phase 2) for those who do go all-in on CMX**.
 
@@ -190,7 +190,7 @@ The single most important architectural commitment:
 
 This applies even when CMX's BlueField-4 DPU could theoretically take over the I/O path: kvcache holds the priority scheduler, the quota counter, and the audit log. CMX moves bytes; kvcache decides whose bytes and when.
 
-This is a strengthening of [`D-PERF-2`](../../README.md#architecture) and the [Server-Pull-Only NIXL principle](../../README.md#2-server-pull-only-nixl--the-prerequisite-for-real-multi-tenancy). Server-pull-only is not just a performance choice — it is **the structural guarantee that the multi-tenant control plane is never circumvented**, even by hardware-accelerated alternatives.
+This is a strengthening of [`D-PERF-2`](../../README.md#architecture) and the Server-Pull-Only NIXL principle. Server-pull-only is not just a performance choice — it is **the structural guarantee that the multi-tenant control plane is never circumvented**, even by hardware-accelerated alternatives.
 
 ---
 

@@ -127,7 +127,7 @@ flowchart TB
 - Rust is a Phase 2 nice-to-have (no concrete customer ask yet)
 
 ### Core ABI
-Six verbs cover the entire data plane lifecycle. See [the main README API surface section](../../README.md#api-surface) for code examples and async semantics.
+Six verbs cover the entire data plane lifecycle. [`kv_abi.h`](../../src/include/kvcache/kv_abi.h) describes the calls.
 
 ### kvcache Engine layer (L1)
 The heart of the product. Three subsystems do the real work:

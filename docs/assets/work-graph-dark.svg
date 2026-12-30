@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="534" viewBox="0 0 1160 534" role="img" aria-labelledby="ttl">
+<title id="ttl">Workspace branches today and a proposed work checkpoint</title>
+<defs><pattern id="dots" width="23" height="23" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r="1" fill="#A4B9CF" opacity="0.35"/></pattern><linearGradient id="sp" x1="0%" y1="0%" x2="100%" y2="0%"><stop stop-color="#60BCFF"/><stop offset=".52" stop-color="#5BF5DB"/><stop offset="1" stop-color="#BFA1FF"/></linearGradient><radialGradient id="a"><stop stop-color="#5BF5DB" stop-opacity=".18"/><stop offset="1" stop-color="#5BF5DB" stop-opacity="0"/></radialGradient><clipPath id="clip"><rect x="0" y="0" width="1160" height="534" rx="18" fill="#FFFFFF" /></clipPath></defs>
+<g clip-path="url(#clip)">
+<rect x="0" y="0" width="1160" height="534" rx="18" fill="#07121F" />
+<text x="42" y="48" font-family="SFMono-Regular, Consolas, Liberation Mono, monospace" font-size="16" font-weight="600" letter-spacing="1.15" fill="#5BF5DB" text-anchor="start">01   /   WORKSPACE TEST</text>
+<text x="1118" y="48" font-family="SFMono-Regular, Consolas, Liberation Mono, monospace" font-size="16" font-weight="600" letter-spacing="1.15" fill="#5BF5DB" text-anchor="end">AVAILABLE TODAY</text>
+<path d="M42 74H1118" stroke="#26394C" stroke-width="1.7" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+<text x="42" y="124" font-family="Inter, -apple-system, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="34" font-weight="700" letter-spacing="-1" fill="#F2F7FC" text-anchor="start">One file, two independent edits</text>
+<text x="42" y="161" font-family="Inter, -apple-system, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="22" font-weight="500" letter-spacing="0" fill="#A4B9CF" text-anchor="start">Each branch gets an explicit copy of the base snapshot.</text>
+<path d="M84 269H807" stroke="#5BF5DB" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+<path d="M798 262l9 7 -9 7" stroke="#5BF5DB" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+<path d="M345 269C443 269 428 203 525 203H807" stroke="#BFA1FF" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+<path d="M798 196l9 7 -9 7" stroke="#BFA1FF" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+<path d="M345 269C443 269 428 335 525 335H807" stroke="#BFA1FF" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+<path d="M798 328l9 7 -9 7" stroke="#BFA1FF" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+<circle cx="84" cy="269" r="15" fill="#07121F" stroke="#5BF5DB" stroke-width="2"/><circle cx="84" cy="269" r="9" fill="#5BF5DB" />
+<circle cx="345" cy="269" r="12" fill="#07121F" stroke="#5BF5DB" stroke-width="2"/><circle cx="345" cy="269" r="6" fill="#5BF5DB" />
+<text x="59" y="228" font-family="Inter, -apple-system, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="23" font-weight="650" letter-spacing="0" fill="#F2F7FC" text-anchor="start">config.txt</text>
+<text x="60" y="308" font-family="SFMono-Regular, Consolas, Liberation Mono, monospace" font-size="20" font-weight="600" letter-spacing="1.15" fill="#5BF5DB" text-anchor="start">ws</text>
+<text x="313" y="306" font-family="SFMono-Regular, Consolas, Liberation Mono, monospace" font-size="16" font-weight="600" letter-spacing="1.15" fill="#A4B9CF" text-anchor="start">COPY</text>
+<text x="855" y="211" font-family="Inter, -apple-system, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="25" font-weight="630" letter-spacing="0" fill="#F2F7FC" text-anchor="start">result of ws-a</text>
+<text x="855" y="277" font-family="Inter, -apple-system, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="25" font-weight="630" letter-spacing="0" fill="#F2F7FC" text-anchor="start">base</text>
+<text x="928" y="277" font-family="Inter, -apple-system, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="20" font-weight="500" letter-spacing="0" fill="#A4B9CF" text-anchor="start">unchanged</text>
+<text x="855" y="343" font-family="Inter, -apple-system, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="25" font-weight="630" letter-spacing="0" fill="#F2F7FC" text-anchor="start">result of ws-b</text>
+<rect x="565" y="179" width="114" height="48" rx="9" fill="#0F2131" stroke="#BFA1FF" stroke-width="1.5"/>
+<text x="622" y="210" font-family="SFMono-Regular, Consolas, Liberation Mono, monospace" font-size="20" font-weight="600" letter-spacing="1.15" fill="#BFA1FF" text-anchor="middle">ws-a</text>
+<rect x="565" y="245" width="114" height="48" rx="9" fill="#0F2131" stroke="#5BF5DB" stroke-width="1.5"/>
+<text x="622" y="276" font-family="SFMono-Regular, Consolas, Liberation Mono, monospace" font-size="20" font-weight="600" letter-spacing="1.15" fill="#5BF5DB" text-anchor="middle">ws</text>
+<rect x="565" y="311" width="114" height="48" rx="9" fill="#0F2131" stroke="#BFA1FF" stroke-width="1.5"/>
+<text x="622" y="342" font-family="SFMono-Regular, Consolas, Liberation Mono, monospace" font-size="20" font-weight="600" letter-spacing="1.15" fill="#BFA1FF" text-anchor="middle">ws-b</text>
+<path d="M42 386H1118" stroke="#26394C" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+<text x="42" y="427" font-family="SFMono-Regular, Consolas, Liberation Mono, monospace" font-size="16" font-weight="600" letter-spacing="1.15" fill="#FDCA70" text-anchor="start">PROPOSED</text>
+<text x="42" y="469" font-family="Inter, -apple-system, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="27" font-weight="700" letter-spacing="-0.4" fill="#F2F7FC" text-anchor="start">One work step</text>
+<text x="42" y="501" font-family="Inter, -apple-system, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="20" font-weight="500" letter-spacing="0" fill="#A4B9CF" text-anchor="start">One recovery point</text>
+<rect x="357" y="418" width="757" height="85" rx="12" fill="none" stroke="#FDCA70" stroke-width="2" stroke-dasharray="7 8"/>
+<text x="482" y="469" font-family="Inter, -apple-system, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="24" font-weight="600" letter-spacing="0" fill="#F2F7FC" text-anchor="middle">Conversation</text>
+<text x="728" y="469" font-family="Inter, -apple-system, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="24" font-weight="600" letter-spacing="0" fill="#F2F7FC" text-anchor="middle">Checkpoint</text>
+<text x="978" y="469" font-family="Inter, -apple-system, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="24" font-weight="600" letter-spacing="0" fill="#F2F7FC" text-anchor="middle">Workspace</text>
+<path d="M605 451v18m-9 -9h18" stroke="#FDCA70" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+<path d="M848 451v18m-9 -9h18" stroke="#FDCA70" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+</g>
+</svg>

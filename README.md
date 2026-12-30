@@ -1,209 +1,179 @@
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-dark.svg">
-  <img alt="AgentStateStorage: the open session layer for AI agents. Snapshot, fork, resume and erase an agent session: its history, memory, workspace and KV cache, together. Fork and resume work today, snapshot works per framework, erase is planned for M2." src="docs/assets/hero-light.svg" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/work-continuity-dark.svg">
+  <img src="docs/assets/work-continuity-light.svg" width="100%" alt="AgentStateStorage. Agents are ephemeral. Their work should not be. A saved checkpoint connects two runs across a process restart.">
 </picture>
 
-[![CI](https://github.com/Stephen-Pu/agent-state-storage/actions/workflows/ci.yml/badge.svg)](https://github.com/Stephen-Pu/agent-state-storage/actions)
-[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![KV state layer](https://img.shields.io/badge/KV%20state%20layer-partial-yellow)](#what-works-today)
-[![Session layer](https://img.shields.io/badge/session%20layer-building-orange)](#roadmap)
+# Open storage for agentic work
 
-**An agent session is more than a chat log.** It is the model's KV cache, the sandbox it works in, the memory it carries and the steps it has already taken. Agent teams need to **fork** that session for sub-agents and tree search, **resume** it after a crash without replaying tool calls, and **erase** a user from it when the law says so.
+**AgentStateStorage** is a self-hosted storage service for AI agents. Resume a LangGraph thread after a node restart, fork an OpenAI Agents SDK conversation, or copy a workspace snapshot so two agents can edit files independently.
 
-Every major platform now does a piece of this, inside its own walls. **AgentStateStorage is the open, self-hosted version**: one session tree for every kind of agent state, with compliance built in, on your infrastructure, under any inference engine and any cloud.
+[Try it](#try-it) · [Work state graph](#work-state-graph) · [Architecture](#architecture) · [Capabilities](#capabilities) · [Roadmap](#roadmap) · [Contribute](#contribute)
 
-> **Status, honestly.** The KV state layer underneath **works in memory on one node** (identity addressing, prefix index, DRAM cache). Its NVMe and object-storage tiers are built and tested as parts, but **the node does not use them yet**. Quotas, priorities and allowed identities of a tenant can be set, but **nothing enforces them yet**. The first piece of the session layer is **usable today on one node**: a gRPC session API, a Python SDK, and drop-in persistence for the **OpenAI Agents SDK** and **LangGraph** ([try it](#try-it)). The session tree and erase · hold · audit are **what we are building now**. The [capability matrix](#capability-matrix) is the contract.
+[![CI](https://github.com/Stephen-Pu/agent-state-storage/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Stephen-Pu/agent-state-storage/actions/workflows/ci.yml)
+[Apache-2.0](LICENSE) · [Python SDK](src/sdk/python/README.md) · [Security](SECURITY.md)
 
----
+A coding agent says it fixed a file. After a crash, the conversation remembers the fix, but the restored file is still the old one. **Which step can the next agent trust?**
 
-## Why a session layer
-
-| You are building… | You need to… | Today |
-|---|---|---|
-| Coding agents, deep research, multi-agent systems | **fork** a session into parallel sub-agents or search branches, cheaply | Each platform forks only its own piece: the engine its KV, the sandbox vendor its filesystem, the memory store its records |
-| Long-running agents | **resume** after a crash or deploy, without re-running tool calls that already sent the email or charged the card | Durable-execution engines and agent platforms each keep their own snapshot format; none travels between them |
-| Anything with real users in the EU, healthcare or finance | **erase** a user and everything derived from them (summaries, embeddings, cached KV), while **keeping** the audit log the law requires | Erasure stops at the store you call; derived state is left behind. GDPR erasure applies now; the EU AI Act's logging duty for high-risk systems (Art. 12) follows from 2027-12-02 (Annex III) and 2028-08-02 (Annex I), as [deferred in July 2026](https://eur-lex.europa.eu/eli/reg/2026/1744/oj/eng) |
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/session-tree-dark.svg">
-  <img alt="Session tree, the M2 design: snapshots s0 to s4 that each capture history, memory, workspace and the KV prefix; a crash at s3 resumed from s2; three copy-on-write forks from s2; and an erase that cascades to memory, embeddings, KV prefix and snapshot references, producing a receipt while a legal hold keeps the audit log. Already working in M1: resume after a restart, fork by copy, and framework snapshots." src="docs/assets/session-tree-light.svg" width="100%">
-</picture>
-
-### The four verbs
-
-> **Planned API (M2), not implemented yet.** Shown so you can tell us if it fits your agent. What runs today is in [Try it](#try-it).
-
-```python
-from agent_state_storage import Client            # gRPC client, Python first, TypeScript next
-
-ss = Client("grpc://state.internal:7000", tenant="acme")
-
-s2 = ss.snapshot(session="sess-123")              # KV prefix + workspace + memory, one lineage id
-kids = [ss.fork(s2) for _ in range(3)]            # O(1), copy-on-write
-ss.resume(s2)                                     # back to s2; tool calls made since may run again
-receipt = ss.erase(subject="user-42")             # cascades along lineage; legal holds respected
-```
-
-First integrations: **OpenAI Agents SDK** (sessions and sandbox workspace snapshots) and **LangGraph** (checkpointer and store), both shipped in M1 (below), then an **MCP server** that hands out session handles, as the MCP 2026-07-28 spec expects for cross-call state.
+Today, one node stores conversation history, framework checkpoints and workspace snapshots. The framework or application saves each separately. The same node provides a separate in-memory KV cache for inference. **Our goal is one recovery point for the work**: a conversation, checkpoint and file revision that agree, even after the sandbox changes. The node does not yet commit them together.
 
 ## Try it
 
-Works today, single node. One node serves every agent; state survives a restart.
+**Run the same example twice, with a node restart in between.** No GPU, model download or API key is required. The [example](examples/m1_quickstart.py) runs a LangGraph counter and an OpenAI Agents SDK conversation with a scripted model.
+
+| Starting from an empty directory | First run | After restarting the node |
+| --- | ---: | ---: |
+| LangGraph counter on the original thread | 1 | 2 |
+| Items in the OpenAI Agents conversation | 2 | 4 |
+
+The example also advances a copy of the LangGraph thread without changing the original. [See the restart test](src/sdk/python/tests/test_example.py).
+
+> **For one trusted machine.** This example binds gRPC and metrics to `127.0.0.1`. Local clients can still choose a tenant name. Use synthetic data only, and read [Security](SECURITY.md) before you serve other machines.
+
+**Build once.** On Ubuntu 24.04 with Git and Python 3.11 or 3.12 available, install the C++ gRPC toolchain and build from source. For macOS and troubleshooting, see [BUILD.md](BUILD.md#python-sdk-and-agent-framework-integrations-m1).
 
 ```bash
-kvstore-node --grpc-port 7000 --state-dir ./agent-state      # build: see BUILD.md
-pip install -e "src/sdk/python[openai-agents,langgraph]"
-python examples/m1_quickstart.py                            # no API key needed; run it twice
+git clone https://github.com/Stephen-Pu/agent-state-storage.git
+cd agent-state-storage
+sudo apt-get update
+sudo apt-get install -y cmake ninja-build g++ pkg-config libssl-dev libcurl4-openssl-dev \
+  libgrpc++-dev protobuf-compiler-grpc libprotobuf-dev protobuf-compiler python3-venv
+cmake -S src -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build --target kvstore-node
+python3 -m venv .venv
+.venv/bin/python -m pip install -e "src/sdk/python[openai-agents,langgraph,test]"
 ```
+
+**Terminal A** · From the repository root, start the node in the foreground:
+
+```bash
+build/kvstore-node/kvstore-node --listen-address 127.0.0.1 --grpc-port 7000 --state-dir ./agent-state
+```
+
+**Terminal B** · From the same repository root, run:
+
+```bash
+.venv/bin/python examples/m1_quickstart.py
+```
+
+Stop the node with Ctrl+C in A, start it again with the **same directory**, then repeat B. Look for `count=2` and `4 items`. Without `--state-dir`, session state lives only in memory. A local copy survives process restarts, not loss of the disk.
+
+### Fork a conversation
+
+With the node still running, save this as `fork_demo.py` and run `.venv/bin/python fork_demo.py`. Each run uses fresh IDs. The branch starts with a copy of the original message. Adding a second message to the branch leaves the original unchanged.
 
 ```python
-from agents import Runner
-from agent_state_storage import AsyncClient, Client
+import asyncio
+from uuid import uuid4
+
+from agent_state_storage import AsyncClient
 from agent_state_storage.openai_agents import AgentStateSession
-from agent_state_storage.langgraph import AgentStateSaver, AgentStateStore
 
-# OpenAI Agents SDK (inside an async function): history that survives restarts and can be forked
-session = AgentStateSession("conv-1", AsyncClient("localhost:7000", tenant="acme"))
-result = await Runner.run(agent, "hi", session=session)
-branch = await session.fork("conv-1-try-b")
+async def main():
+    async with AsyncClient("localhost:7000", tenant="demo") as client:
+        first = {"role": "user", "content": "Fix the parser."}
+        second = {"role": "user", "content": "Try a smaller patch."}
+        original = AgentStateSession(uuid4().hex, client)
+        await original.add_items([first])
+        branch = await original.fork(uuid4().hex)
+        await branch.add_items([second])
+        assert await original.get_items() == [first]
+        assert await branch.get_items() == [first, second]
+        print("original: 1 message | branch: 2 messages")
 
-# LangGraph: checkpoints (time travel, copy_thread) and long-term memory
-client = Client("localhost:7000", tenant="acme")
-graph = builder.compile(checkpointer=AgentStateSaver(client), store=AgentStateStore(client))
+asyncio.run(main())
 ```
 
-- **OpenAI Agents SDK**: `AgentStateSession` implements the SDK's `Session` protocol; `AgentStateSnapshotClient` stores sandbox workspace snapshots for a `RemoteSnapshotSpec`.
-- **LangGraph**: `AgentStateSaver` passes LangGraph's checkpointer conformance suite (put, writes, get, list, delete, copy thread); `AgentStateStore` is a `BaseStore` with filters and namespaces (no vector search yet).
-- **gRPC API** (`agentstate.v1`, [proto](src/core/proto/agentstate.proto)): per-session item logs, an ordered record space with atomic batches, and streamed blobs, all scoped to a tenant. With mTLS the tenant comes from the client certificate.
-- **Limits**: 4 MiB per item or record value, 64 MiB per request, 4 GiB per blob; reads page automatically. One node process per `--state-dir` (enforced with a lock).
+## Work state graph
 
-> ⚠️ Without `--tls-*` flags the node listens in plaintext and trusts the tenant each request names; it prints a warning at startup. Keep that mode on one trusted machine, and use mTLS anywhere else ([SECURITY.md](SECURITY.md)).
-
----
-
-## Where it sits
+Two coding agents start with the same file and try different fixes. Can you reopen the original and both results? The [local sandbox test](src/sdk/python/tests/test_openai_agents.py) models this with a real file, `config.txt`. It copies the base snapshot into two new IDs before either branch writes.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg">
-  <img alt="System architecture as of M1. Agents (OpenAI Agents SDK, LangGraph, your own loop: shipped; MCP clients: M3) reach the session-state plane through the Python SDK and gRPC, where mTLS supplies the tenant. Inference engines (vLLM: partial, the connector interface has not run with a real engine; SGLang and Dynamo: M4; TensorRT-LLM: later) reach the KV-cache plane through the C ABI and gRPC, where tenant binding is still off. Inside one kvstore-node process: session state, agentstate.v1 with items, records and blobs, fsynced before acknowledgement, one replica on local disk; and the KV cache, NodeData with a content-identity prefix index and a DRAM tier; the keep-or-recompute policy gets no cost data yet, and the NVMe and S3 or Alluxio tiers are built but not connected. A planned session tree with erase, hold and audit (M2) spans both planes. Around the node: a control plane (etcd membership, HRW routing, operator and CRD: shipped; tenant quotas: partial, not enforced yet) and peer nodes (lookup forwarding: shipped; cross-node data path: M4)." src="docs/assets/architecture-light.svg" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/work-graph-dark.svg">
+  <img src="docs/assets/work-graph-light.svg" width="100%" alt="Workspace test: config.txt starts as base in ws. Explicit copies ws-a and ws-b retain different results. The source stays unchanged. Proposed: link a conversation, checkpoint and workspace revision to one work step.">
 </picture>
 
-One node process serves two planes, split by one question: *can it be recomputed?*
+**The boundary matters.** `AgentStateSession.fork()` copies conversation items only. The OpenAI Agents SDK integration can save a turn before it saves the workspace at the end of a run. Reusing the same snapshot ID for two writers lets the last save replace the first. [See the separate-snapshot recipe](src/sdk/python/agent_state_storage/openai_agents.py).
 
-- **Session state (irreplaceable)**: conversation items, framework checkpoints and stores, and workspace blobs, served by `agentstate.v1`. Governed by durability: every write is fsynced before it is acknowledged. Today that is one replica on the node's local disk (`--state-dir`); replication and an object-storage copy are on the roadmap.
-- **KV cache (recomputable)**: attention KV prefixes, served by `NodeData` to inference engines. Content-identity addressing and an in-memory cache work today. The design is governed by cost: a keep-or-recompute brain, and DRAM → NVMe → object storage tiering (S3 API, including an Alluxio multi-cloud UFS). Those tiers are built and tested as parts, but the node does not connect them yet, and the policy stores everything because it gets no cost data. Losing an entry costs a recompute, not data.
-- **The session tree (M2)** spans both. A snapshot references the items, records, blobs and KV prefix together, and lineage lets an erase cascade from a user to everything derived from them while a legal hold keeps the audit log.
+**Design goal:** name the exact conversation position, checkpoint and workspace revision that belong together. On recovery, a missing KV prefix should cost extra computation, never change which files are restored. A checkpoint alone cannot prevent an external action, such as sending an email, from running twice.
 
-Around the node sit a control plane (etcd membership, HRW routing, the Kubernetes operator and `KVCacheTenant` CRD) and peer nodes that forward lookups; the cross-node data path is M4. The operator checks the quotas, priority and allowed identities of a `KVCacheTenant` and publishes them to etcd, but no node reads them yet. On the session API the tenant comes from the mTLS client certificate; on the KV API that binding exists but is not on yet (see [SECURITY.md](SECURITY.md)).
+[How other systems handle the same situations](docs/comparison.md).
 
----
+## Architecture
 
-## Capability matrix
+One question drives two different storage policies: **what happens if these bytes disappear?**
 
-As of 2026-12. ✅ built and tested · 🟡 partial · 🚧 next (M1–M2) · ⏳ later.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/state-planes-dark.svg">
+  <img src="docs/assets/state-planes-light.svg" width="100%" alt="One kvstore-node, two gRPC services. AgentState stores items, records and blobs on local disk with --state-dir. NodeData stores KV prefixes in DRAM. Restart restores agent state and clears KV.">
+</picture>
 
-| Capability | Status | Notes |
-|---|:---:|---|
-| KV state: identity addressing, prefix index, DRAM cache | ✅ | Single node. 64 MiB by default, and 4 MiB per entry; set `KVCACHE_TIER_DRAM_BYTES`, `KVCACHE_TIER_PINNED_BYTES` and `KVCACHE_MAX_ENTRY_BYTES` for more |
-| KV state on NVMe and object storage | 🟡 | Built and tested as parts; the node does not use them yet |
-| Keep-or-recompute brain | 🟡 | The policy runs, but gets no cost data yet, so it stores everything |
-| Per-tenant quotas, priorities and allowed identities | 🟡 | Settings are checked and published; nothing enforces them yet |
-| KV state across nodes (zero-copy data path, RDMA backends) | ⏳ | Interfaces in place; in-process today |
-| Durable ingest for irreplaceable state (WAL, crash recovery) | 🟡 | Single node; survives a process restart, not a node loss |
-| Session tree: snapshot, fork, resume, diff | 🚧 | M2. Today: resume after a restart, and fork by copy (conversations, LangGraph threads) |
-| Erase · hold · audit | 🚧 | M2 |
-| Python SDK + gRPC API | ✅ | Single node; `agentstate.v1` items, records, blobs |
-| OpenAI Agents SDK, LangGraph integrations | ✅ | Session + sandbox snapshots; checkpointer + store (no vector search) |
-| MCP server | ⏳ | M3 |
-| TypeScript SDK | ⏳ | After M1 |
-| Agent memory (versioned, immutable; consolidation writes a new version) | 🚧 | M2 |
-| Execution state, embeddings, tool-result caching | ⏳ | |
+- **Preserve work.** [AgentState](src/core/proto/agentstate.proto) exposes ordered session logs, atomic batches of records with prefix scans, and streamed blobs. With `--state-dir`, the node syncs writes to local disk before acknowledging them. A record batch does not include workspace blobs or conversation updates.
+- **Reuse computation.** [NodeData](src/core/proto/node.proto) uses tenant and model identities plus a token prefix index. The [adaptive radix tree](src/kvstore-node/src/prefix/art_index.h) supports longest-prefix matching over BLAKE3 chunk hashes and uses epochs to protect concurrent readers. A client can stream bytes over gRPC with `Reserve → Write → Seal` and `Lookup → Read → Release`. A miss leaves recomputation to the engine.
+- **Embed the cache.** The [C ABI](src/include/kvcache/kv_abi.h) provides an in-process path with explicit buffer lifetimes and transfer priorities. Embedding it in two processes does not give them a shared cache.
 
-## Works with your inference engine
+The [operator](src/operator/README.md) manages Kubernetes resources and certificate rotation. The [Helm chart](src/deploy/helm/kvcache/README.md) registers nodes in etcd but disables KV forwarding by default. Keep a client on one node: registration does not replicate sessions or guarantee cross-node KV hits.
 
-| Engine | How it connects | Status |
-|---|---|---|
-| **vLLM** | KV connector (`KVConnectorBase_V1`): the interface is implemented and tested, but has not run with a real engine. A tier behind vLLM's built-in offloading (`SecondaryTierManager`) is next | 🟡 connector · 🚧 offload tier |
-| **SGLang** | HiCache storage backend | 🚧 |
-| **NVIDIA Dynamo** | Through the engine's native offloading (Dynamo v1.5 deprecated KVBM in favour of it) | 🚧 |
-| **TensorRT-LLM** | Through LMCache | ⏳ |
-| **llm-d · AIBrix · Ray Serve LLM** | Through the vLLM path | ⏳ to verify |
-| **LMDeploy** | No external KV storage interface yet | ⏸ |
-| **Hugging Face TGI** | Archived upstream (2026-03); migrate to vLLM or SGLang | ❌ |
-| **DeepSpeed-MII** | No external KV storage interface | ❌ |
-| **Any language** | C ABI (`lookup / reserve / publish / fetch / seal / release`) | ✅ |
+## Capabilities
 
-The other adapters under `src/adapters/` are interface shims, not engine integrations yet.
+| Area | What you can use | Boundary |
+| --- | --- | --- |
+| [OpenAI Agents SDK](src/sdk/python/agent_state_storage/openai_agents.py) | Session history, copy-based forks, remote workspace snapshots | Separate saves; no automatic workspace fork |
+| [LangGraph](src/sdk/python/agent_state_storage/langgraph) | Checkpointer, time travel, thread copies, namespaced store | No vector search |
+| [Session service](src/sdk/python/README.md) | Python sync and async clients, gRPC, local recovery | One process per state directory, one disk copy |
+| [KV cache](src/kvstore-node/README.md) | Configurable DRAM cache and streamed KV bytes | Cached KV lives in DRAM. The node does not yet use the NVMe or object storage tiers, or live cost measurements to decide what to cache. |
+| [Inference adapters](src/adapters) | [vLLM interface tests](src/adapters/vllm/README.md) and in-process prefix reuse | Experimental. No verified model run with separate scheduler and worker. SGLang is a shim. |
+| [Tenant controls](SECURITY.md) | With mTLS, the session API takes identity from the client certificate | KV certificate binding is off. Nodes do not enforce published tenant allowlists, quotas or priorities. |
 
----
+**Deployment limits.** Use trusted clients only. The operator enables mTLS by default; the Helm chart requires explicit plaintext opt-in. The optional TCP memory transport is unauthenticated and off by default. The node does not encrypt stored data at rest. See [SECURITY.md](SECURITY.md) for deployment constraints and private reporting.
 
-## What works today
+**Sizing.** The session API accepts up to 4 MiB per item or record value, 64 MiB per request and 4 GiB per streamed blob. For KV, configure DRAM capacity, write buffers and maximum entry size [on the node](src/kvstore-node/src/runtime/cache_size.cpp) or [in Helm](src/deploy/helm/kvcache/README.md#cached-kv).
 
-- **L1 engine**: BLAKE3 identity hashing, lock-free ART reads, cross-process pull, transfer scheduler with three priority classes and anti-starvation (C ABI only; the gRPC service does not use the priority of a request yet).
-- **L2 coordination**: HRW + Bloom routing, etcd membership.
-- **L3 service**: mTLS with rotation, optional fail-closed regulated mode. 3-D quotas, the NVMe and object-storage tiers and the persistent ART (WAL) exist as tested libraries that the node does not use yet.
-- **L4 integration**: vLLM connector interface, gRPC service, Prometheus metrics. An OTLP trace exporter exists as a tested library; the node does not load it yet.
-- **Kubernetes**: Helm chart, operator, `KVCacheTenant` CRD, kind end-to-end test.
-- **B-plane, first step**: durable single-node ingest (`StatePut` / `StateGet` over a WAL, with DRAM degradation and replay), as a tested library. The node keeps durable state through the session API below.
-- **Session API (M1)**: `agentstate.v1` gRPC service in `kvstore-node` (`--state-dir` for durability), Python SDK, OpenAI Agents SDK and LangGraph integrations.
-- **Tests**: 720+ C++ tests (ctest) plus Go and Python suites, including LangGraph's checkpointer conformance suite; CI runs on Ubuntu 22.04, and on 24.04 for the gRPC node and the Python SDK.
+## Reliability
 
-Security posture and known gaps: [SECURITY.md](SECURITY.md).
+These tests exercise a real node process. They check correctness, not throughput or model latency.
 
-### What the KV layer is worth (projection)
+| Experiment | What the test checks |
+| --- | --- |
+| [Kill the node during writes](src/sdk/python/tests/test_crash.py) | Acknowledged appends survive in order; overwritten records and blobs recover within the range of submitted versions. This is not a power-loss test. |
+| [Branch a workspace](src/sdk/python/tests/test_openai_agents.py) | Two explicit snapshot copies can diverge while the base file stays unchanged. |
+| [Resume a graph](src/sdk/python/tests/test_langgraph_checkpoint.py) | Graph progress survives restart and the saver passes the tested LangGraph conformance checks. |
+| [Interrupt a KV upload](src/sdk/python/tests/test_kv_bytes_over_grpc.py) | An incomplete upload cannot be sealed as a cache entry. |
 
-One 100K-token RAG query with a 90K shared prefix, Llama-3.1-70B on 8× H100, 95% steady-state hit rate, $4/h per H100:
+After the build above, you can run the [integration suite](src/sdk/python/tests). The tests start their own nodes on `127.0.0.1`; only the test of the listen address opens ports to other machines, for a moment and without data.
 
-| | Cold start | With the KV layer |
-|---|---:|---:|
-| End-to-end latency | 525 s | 30 s |
-| Cost per query | $1.17 | $0.07 |
+```bash
+KVSTORE_NODE_BIN="$PWD/build/kvstore-node/kvstore-node" \
+  .venv/bin/python -m pytest src/sdk/python/tests -q
+```
 
-<sub>A traced **projection** from the design documents, not a benchmark. A reproducible benchmark on real multi-turn agent traces (TTFT and cost per turn) is on the roadmap and will replace it.</sub>
+## Deletion and holds
 
----
+When two branches share a file, what should a deletion remove, and what must a hold preserve? For M2, we plan to track those references and report what was deleted or retained. This is not available today.
 
 ## Roadmap
 
-| Milestone | Scope |
-|---|---|
-| **M0** ✅ | License and governance, CI green, honest matrix |
-| **M1** ✅ | gRPC API + Python SDK; OpenAI Agents SDK and LangGraph integrations, single node |
-| **M2** | Session tree + erase · hold · audit, with a demo: fork a coding agent eight ways, kill it, resume it, erase a user and get a receipt |
-| **M3** | MCP server; reproducible agent-trace benchmark |
-| **M4** | vLLM / SGLang offload tiers; cross-node data path; KV prefix in the session tree |
+M1 delivers a single-node service. The next safety goal is to enforce tenant access rules: revoking an identity should block its requests without changing which data authorized clients see. This is not enforced today.
 
-## Landscape (as of 2026-10)
+The milestones below describe design targets, not available APIs.
 
-| | Focus | What this project adds |
-|---|---|---|
-| Inference engines: vLLM tiered offloading ([2026-09-10](https://vllm.ai/blog/2026-09-10-tiered-kv-offloading)), SGLang HiCache, NVIDIA Dynamo ([KVBM deprecated in v1.5, 2026-09-18](https://docs.nvidia.com/dynamo/reference/releases/deprecations)) | KV offload inside one engine | A shared, multi-tenant tier behind them, and KV as one part of a session |
-| Storage KV tiers: NVIDIA CMX partners ([2026-03](https://www.blocksandfiles.com/ai-ml/2026/03/30/nvidia-and-its-partners-kv-cache-extenders/5209284)) | Fast KV capacity close to the GPU | Software-only, any hardware; the durable tier underneath a cache tier |
-| Agent platforms: OpenAI Agents SDK sandbox snapshots ([2026-04](https://openai.github.io/openai-agents-js/guides/sandbox-agents)), Cloudflare Project Think session trees ([2026-04](https://blog.cloudflare.com/project-think/)), Temporal sandboxes ([2026-04](https://temporal.io/blog/introducing-temporal-and-agentic-sandboxes-openai-agents-sdk)) | Snapshot / fork / resume inside one platform | One session format across engines, frameworks and clouds, self-hosted |
-| Agent memory: Letta context repositories ([2026-03](https://www.letta.com/blog/our-next-phase)), Anthropic Dreams ([2026-05](https://platform.claude.com/docs/en/managed-agents/dreams)), Mem0, Zep | Memory records and consolidation | Memory in the same lineage as KV and workspace, so erase cascades across all of them |
+| Milestone | Target | How to tell it works |
+| --- | --- | --- |
+| M2 · Work history | Versioned state, consistent forks and recovery, deletion with holds and audit records | Interrupt a coding task, reopen a matching conversation and workspace, then verify which revisions a deletion removed or retained. |
+| M3 · Portability and measurement | MCP access and a reproducible agent-trace benchmark | Resume a named task from a second client and report recovery time, first-token latency and cost per turn. |
+| M4 · Inference and distribution | Real vLLM and SGLang offload paths, cross-node transfer and optional KV references in work history | Move a request to another worker, verify the actual KV blocks and compare the result with cold inference. |
 
----
+## Contribute
 
-## Build
+Start with a failure you can reproduce. Three useful questions:
 
-```bash
-git clone https://github.com/Stephen-Pu/agent-state-storage.git && cd agent-state-storage
-python3 -m venv .venv && source .venv/bin/activate && pip install cffi pytest
-make all      # C++ (ctest), Go and Python suites
-```
+- **Frameworks:** what should a resumed agent see if a turn completes but the sandbox never saves?
+- **Storage:** can a client retry a write after losing the reply without applying the change twice?
+- **Inference:** can a worker load the right KV blocks for a mixed-length batch when the scheduler runs elsewhere?
 
-Details: [BUILD.md](BUILD.md). Design documents (HLD/LLD) are available to active contributors on request.
+Bring a small trace, a failing test or a design proposal. For security issues, use the [private reporting process](SECURITY.md#reporting-a-vulnerability). For other changes, read [CONTRIBUTING.md](CONTRIBUTING.md), the [build guide](BUILD.md) and the [contributor agreement](CLA.md).
 
-## Contributing
+## License and credits
 
-Issues and pull requests are welcome; please read [CONTRIBUTING.md](CONTRIBUTING.md). Contributors sign a [CLA](CLA.md) once.
+[Apache-2.0](LICENSE) · [NOTICE](NOTICE) · Built by [Stephen Pu](https://github.com/Stephen-Pu).
 
-## Acknowledgments
-
-**vLLM** · **SGLang** · **Mooncake** · **LMCache** · **NVIDIA Dynamo / NIXL** · **3FS** · **DAOS** · **Alluxio** · **BLAKE3** · **etcd** · **gRPC**.
-
-## License
-
-[Apache-2.0](LICENSE). See [NOTICE](NOTICE).
-
-<sub>Built by [Stephen Pu](https://github.com/Stephen-Pu).</sub>
+Thanks to the communities behind vLLM, SGLang, Mooncake, LMCache, NVIDIA Dynamo and NIXL, 3FS, DAOS, Alluxio, BLAKE3, etcd and gRPC.
