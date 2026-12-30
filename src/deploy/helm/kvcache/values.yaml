@@ -41,6 +41,15 @@ node:
   # Schedule only on nodes with this label set (GPU nodes by default).
   nodeSelector:
     nvidia.com/gpu: "true"
+  # Agent session state (agentstate.v1): conversation items, checkpoints, blobs.
+  # It cannot be rebuilt, so it is kept in a directory on the host and survives
+  # pod restarts and upgrades. It is not replicated: each node keeps only what
+  # was written to it. With enabled=false it lives in memory and is lost when
+  # the pod restarts.
+  state:
+    enabled: true
+    # Use a disk with room to spare: when it is full, session writes fail.
+    hostPath: "/var/lib/kvcache-state"
   tier:
     # LLD §7.1 — co-located default budgets per node.
     pinnedBytes: "32Gi"
