@@ -43,7 +43,8 @@ import (
 	cpserver "github.com/Stephen-Pu/kvcache/control-plane/internal/server"
 )
 
-// Set to true once etcd is reachable; /readyz flips from 503 -> 200.
+// Set to true once etcd has answered and the gRPC port is open; /readyz flips
+// from 503 -> 200.
 var etcdConnected atomic.Bool
 
 func main() {
@@ -68,8 +69,8 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	// Start the listener before anything else — the K8s readiness probe
-	// is a TCPSocket check on this port (see operator resources.go).
+	// Start the listener before anything else, so that the probes get an answer
+	// while etcd is not there yet.
 	httpSrv, err := startHttpServer(*listenAddr)
 	if err != nil {
 		log.Fatalf("control-plane: listen %s: %v", *listenAddr, err)
@@ -81,9 +82,7 @@ func main() {
 		_ = httpSrv.Shutdown(shutdownCtx)
 	}()
 
-	// Retry etcd dial until it succeeds or we're asked to shut down.
-	// The pod stays Ready throughout (the listener is already open) so
-	// kubelet doesn't restart us if etcd is slow to settle.
+	// Retry until etcd answers or we're asked to shut down.
 	cli, err := dialEtcdWithRetry(ctx, *endpoints, *caPath, *certPath, *keyPath)
 	if err != nil {
 		log.Printf("control-plane: shutting down before etcd was reachable: %v", err)
@@ -91,13 +90,11 @@ func main() {
 	}
 	defer cli.Close()
 	log.Printf("control-plane: connected to etcd at %s", *endpoints)
-	etcdConnected.Store(true)
 
 	registry := membership.NewRegistry(cli)
 
 	// Phase A-6 — gRPC ControlPlane service. Bound on a sibling port
-	// to the HTTP probe so K8s readiness can stay on a simple TCPSocket
-	// check; production wraps the gRPC port in mTLS via the existing
+	// to the HTTP probe; production wraps the gRPC port in mTLS via the existing
 	// TLS flags (Phase H-3 material). MVP serves Register + Heartbeat;
 	// Sync returns Unimplemented until quota/routing scaffolds land.
 	grpcSrv, grpcLn, err := startGrpcServer(*grpcListenAddr, registry)
@@ -105,6 +102,7 @@ func main() {
 		log.Fatalf("control-plane: grpc listen %s: %v", *grpcListenAddr, err)
 	}
 	log.Printf("control-plane: gRPC listening on %s", grpcLn.Addr())
+	etcdConnected.Store(true)
 	defer func() {
 		// GracefulStop drains in-flight RPCs first; bounded by the
 		// shutdown deadline of the surrounding signal context.
@@ -135,9 +133,7 @@ func startHttpServer(addr string) (*http.Server, error) {
 		_, _ = w.Write([]byte("ok\n"))
 	})
 	mux.HandleFunc("/readyz", func(w http.ResponseWriter, _ *http.Request) {
-		// 200 once etcd is dialed; 503 until then. K8s' default
-		// TCPSocket readiness probe ignores the body — but a
-		// human can curl this and tell whether the CP is fully up.
+		// 200 once etcd has answered and gRPC is served; 503 until then.
 		if etcdConnected.Load() {
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte("ready\n"))
@@ -175,9 +171,8 @@ func startHttpServer(addr string) (*http.Server, error) {
 	return srv, nil
 }
 
-// dialEtcdWithRetry retries `myetcd.New` until it succeeds or `ctx` is
-// done. Used at boot so the CP pod stays Ready while in-cluster etcd is
-// still warming up.
+// dialEtcdWithRetry returns a client once etcd has answered it, or an error when
+// `ctx` is done. In-cluster etcd can take a while to come up.
 func dialEtcdWithRetry(ctx context.Context, endpoints, caPath, certPath, keyPath string) (*myetcd.Client, error) {
 	cfg := myetcd.Config{
 		Endpoints:      strings.Split(endpoints, ","),
@@ -190,9 +185,16 @@ func dialEtcdWithRetry(ctx context.Context, endpoints, caPath, certPath, keyPath
 	for ctx.Err() == nil {
 		cli, err := myetcd.New(cfg)
 		if err == nil {
-			return cli, nil
+			// New does not connect. A read succeeds only when etcd has a quorum.
+			readCtx, cancel := context.WithTimeout(ctx, cfg.DialTimeout)
+			_, err = cli.Get(readCtx, membership.ViewKey)
+			cancel()
+			if err == nil {
+				return cli, nil
+			}
+			_ = cli.Close()
 		}
-		log.Printf("control-plane: etcd dial failed: %v (retrying in %v)", err, backoff)
+		log.Printf("control-plane: etcd does not answer: %v (retrying in %v)", err, backoff)
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
