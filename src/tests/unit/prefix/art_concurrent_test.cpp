@@ -217,15 +217,33 @@ TEST_F(StaysFindable, WhileANeighbourIsReplaced) {
     Run({MakeHash(1, 2)}, 100000, [&](int) { Insert({MakeHash(1, 1)}, 5); });
 }
 
-// What has been replaced or removed is freed while the index is in use.
-TEST_F(StaysFindable, AndMemoryDoesNotGrow) {
+TEST_F(StaysFindable, WhileOthersComeAndGo) {
     Insert({MakeHash(2)}, 7);
     Run({MakeHash(2)}, 50000, [&](int i) {
         const Path p{MakeHash(1), MakeHash(static_cast<uint8_t>(i))};
         if (i % 3 == 2) art_.Remove({p.data(), p.size()});
         else Insert(p, 5);
     });
-    EXPECT_LT(art_.epoch_manager().PendingRetires(), 1000u);
+}
+
+// What has been replaced is freed by the writes that follow, but not while a
+// reader from before is still there.
+TEST_F(StaysFindable, AndMemoryDoesNotGrow) {
+    const Path  p{MakeHash(1)};
+    const auto& pending = art_.epoch_manager();
+    Insert(p, 7);
+    {
+        auto        g     = art_.EnterRead();
+        const auto* first = art_.LookupByPath({p.data(), p.size()}, g);
+        ASSERT_NE(first, nullptr);
+        for (int i = 0; i < 4096; ++i) Insert(p, 8);
+        EXPECT_EQ(pending.PendingRetires(), 4096u);
+        EXPECT_EQ(first->bytes_total, 7u);
+    }
+    for (int i = 0; i < 64; ++i) Insert(p, 9);
+    EXPECT_LT(pending.PendingRetires(), 64u);
+    art_.RunReclaim();
+    EXPECT_EQ(pending.PendingRetires(), 0u);
 }
 
 // Reclaiming at any moment must not free what a reader can see.
