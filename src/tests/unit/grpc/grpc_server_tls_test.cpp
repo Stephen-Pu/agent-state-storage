@@ -38,6 +38,7 @@
 #include "kvcache/kv_abi.h"
 #include "node.grpc.pb.h"
 #include "routing/hrw.h"
+#include "security/identity_check.h"
 
 using kvcache::node::grpc_server::GrpcServer;
 using kvcache::node::grpc_server::NodeDataServiceImpl;
@@ -462,6 +463,72 @@ TEST_F(GrpcTlsFixture, ReserveTenantCertBindingRejectsLocatorMismatch) {
     }
 
     svc_->EnableTenantCertBinding(false);
+}
+
+// The list of identities is compared, and nothing is refused.
+TEST_F(GrpcTlsFixture, IdentityCheckOfLookupAndReserve) {
+    namespace sec = kvcache::node::security;
+    sec::MtlsRegistry        list;
+    std::vector<std::string> differences;
+    sec::IdentityCheck       check(&list, [] { return true; },
+                             [&](const std::string& line) { differences.push_back(line); });
+    svc_->SetIdentityCheck(&check);
+    auto stub = StubWithMtls();
+
+    const auto lookup = [&](const std::string& tenant, bool forwarded = false) {
+        ::grpc::ClientContext ctx;
+        ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(5));
+        if (forwarded) ctx.AddMetadata("x-kvcache-forwarded", "1");
+        kvcache::proto::LookupRequest req;
+        req.set_tenant_id(tenant);
+        req.add_tokens(1);
+        kvcache::proto::LookupResponse resp;
+        return stub->Lookup(&ctx, req, &resp).ok();
+    };
+    const auto reserve = [&](const std::string& tenant) {
+        uint8_t d[SHA_DIGEST_LENGTH];
+        SHA1(reinterpret_cast<const uint8_t*>(tenant.data()), tenant.size(), d);
+        ::grpc::ClientContext ctx;
+        ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(5));
+        kvcache::proto::ReserveRequest req;
+        auto*                          loc = req.mutable_locator();
+        loc->set_tenant_id(std::string(reinterpret_cast<const char*>(d), 16));
+        loc->set_prefix_hash(std::string(16, tenant[0]));
+        loc->mutable_range()->set_token_count(16);
+        loc->set_version(1);
+        req.set_bytes(4096);
+        kvcache::proto::ReserveResponse resp;
+        return stub->Reserve(&ctx, req, &resp).ok();
+    };
+
+    EXPECT_TRUE(lookup("acme"));
+    EXPECT_TRUE(reserve("acme"));
+    ASSERT_EQ(differences.size(), 2u);
+    for (const auto& d : differences) {
+        EXPECT_NE(d.find("(kv): CN 'kvcache-test-client' would be refused: it is not on the list"),
+                  std::string::npos) << d;
+    }
+
+    sec::Identity id;
+    id.tenant = "acme";
+    list.UpsertMapping("kvcache-test-client", id);
+    differences.clear();
+    EXPECT_TRUE(lookup("acme"));
+    EXPECT_TRUE(reserve("acme"));
+    EXPECT_TRUE(differences.empty()) << differences[0];
+
+    EXPECT_TRUE(lookup("beta"));
+    EXPECT_TRUE(reserve("beta"));
+    ASSERT_EQ(differences.size(), 2u);
+    for (const auto& d : differences) {
+        EXPECT_NE(d.find("listed for tenant 'acme'"), std::string::npos) << d;
+    }
+
+    // The node that forwards a request has compared it, and this one would see
+    // the certificate of that node.
+    EXPECT_TRUE(lookup("gamma", /*forwarded=*/true));
+    EXPECT_EQ(differences.size(), 2u);
+    svc_->SetIdentityCheck(nullptr);
 }
 
 // Phase N-5 — handle ownership binding. A handle minted by cert CN=A

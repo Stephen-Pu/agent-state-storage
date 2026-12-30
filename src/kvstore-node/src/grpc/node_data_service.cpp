@@ -33,6 +33,7 @@
 #include "cluster/bloom_publisher.h"  // SketchKeyForTokens
 #include "cluster/drain_gate.h"       // Phase A2.3 — Reserve gate
 #include "cluster/node_directory.h"
+#include "security/identity_check.h"
 #include "security/mtls.h"            // Phase B8.2 — ResolveTenant
 #include "hashing.h"                  // Phase W-2 — canonical kvcache::Fnv1a64
 #include "kvcache/kv_errors.h"
@@ -242,6 +243,15 @@ static security::CertInfo ClientCertInfo(::grpc::ServerContext* ctx) {
         }
     }
     return info;
+}
+
+static std::string Hex(std::string_view bytes) {
+    std::string out;
+    for (const unsigned char c : bytes) {
+        out += "0123456789abcdef"[c >> 4];
+        out += "0123456789abcdef"[c & 15];
+    }
+    return out;
 }
 
 void NodeDataServiceImpl::EnableMtlsClient(std::shared_ptr<::grpc::ChannelCredentials> creds,
@@ -550,6 +560,10 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
                          request->tenant_id() + "'"};
         }
     }
+    if (identity_check_ && !already_forwarded) {
+        identity_check_->Record("kv", ClientCertInfo(context), request->tenant_id(),
+                                request->tenant_id());
+    }
     if (ring_ && !already_forwarded && !self_node_id_.empty()) {
         // Token vector is read repeatedly; pack as bytes once.
         std::string tokens_bytes;
@@ -727,6 +741,16 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
                      "Reserve: Locator.tenant_id does not match "
                      "SHA-1(cert tenant '" + *tenant + "')[:16]"};
         }
+    }
+    if (identity_check_ && !already_forwarded) {
+        // A longer one than 16 bytes is wrong, whatever follows.
+        const std::string named = Hex(request->locator().tenant_id().substr(0, 17));
+        identity_check_->Record("kv", ClientCertInfo(context), named, named,
+                                [](const std::string& tenant) {
+            uint8_t hash[SHA_DIGEST_LENGTH];
+            SHA1(reinterpret_cast<const uint8_t*>(tenant.data()), tenant.size(), hash);
+            return Hex({reinterpret_cast<const char*>(hash), 16});
+        });
     }
     if (ring_ && !already_forwarded && !self_node_id_.empty()) {
         // The "key bytes" mirror Lookup's encoding but use the

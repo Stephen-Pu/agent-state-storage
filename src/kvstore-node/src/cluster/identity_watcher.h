@@ -5,22 +5,26 @@
 // tenant via a table the CP publishes; B8.3 is the watcher that keeps
 // that table fresh from etcd.
 //
-// The CP writes one JSON entry per identity under
-// /kvcache/identities/<cluster>/<id>:
+// The operator writes one JSON entry per identity under
+// /kvcache/identities/<cluster>/<tenant>/<id>:
 //
 //   { "spiffe_id": "spiffe://td/tenant/acme",   // optional
 //     "cn":        "acme.client",               // optional
 //     "tenant":    "acme",                       // authoritative tenant
 //     "kind":      "tenant" }                    // optional
 //
-// IdentityWatcher seeds the MtlsRegistry from a GetPrefix at Start, then
-// keeps it in sync via a WatchPrefix: a Put upserts the spiffe_id and/or
-// CN mapping, a Delete removes them (from the event's prev_kv). Same
-// shape as DrainWatcher (A2.2) and ClusterViewWatcher (A1.8).
+// IdentityWatcher subscribes first and then reads, and reads the whole list
+// again after each change. A change in between is seen by one of the two, and
+// removing an identity from one tenant does not remove it from another.
 #pragma once
 
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 
 #include "cluster/etcd_client.h"
 #include "security/mtls.h"
@@ -32,20 +36,29 @@ inline constexpr const char* kIdentitiesPrefix = "/kvcache/identities/";
 
 class IdentityWatcher {
    public:
-    IdentityWatcher(IEtcdClient& etcd, security::MtlsRegistry& registry,
-                    std::string prefix = kIdentitiesPrefix);
+    struct Options {
+        // Ends with a slash. The default covers every cluster of this etcd.
+        std::string prefix = kIdentitiesPrefix;
+        // How long to wait before reading again what etcd did not return.
+        std::chrono::milliseconds retry_period{1000};
+    };
+
+    IdentityWatcher(IEtcdClient& etcd, security::MtlsRegistry& registry);
+    IdentityWatcher(IEtcdClient& etcd, security::MtlsRegistry& registry, Options opts);
     ~IdentityWatcher();
 
     IdentityWatcher(const IdentityWatcher&)            = delete;
     IdentityWatcher& operator=(const IdentityWatcher&) = delete;
 
-    // Seed the registry from the current prefix contents (GetPrefix),
-    // then subscribe to changes. Returns false on the initial GetPrefix
-    // error (registry left as-is — fail safe: a node that can't read the
-    // identity table keeps whatever mappings it had rather than blanking
-    // them and locking every tenant out).
+    // Reads the list and follows its changes. Returns false if etcd does not
+    // return it now; it is read later then. While etcd is away, the registry
+    // keeps the last list. An identity that is listed for more than one tenant
+    // gets no tenant.
     bool Start();
     void Stop();
+
+    // Whether the list has been read at least once.
+    bool HasRead() const { return has_read_.load(std::memory_order_acquire); }
 
     // Parsed identity-entry fields. Either spiffe_id or cn (or both) is
     // present; tenant is the authoritative tenant string. Static +
@@ -58,15 +71,20 @@ class IdentityWatcher {
     static std::optional<Entry> ParseEntry(const std::string& json);
 
    private:
-    // Apply / remove one parsed entry to/from the registry.
-    void Apply(const Entry& e);
-    void Remove(const Entry& e);
+    bool Read();
+    void WorkerLoop(bool complete);
 
     IEtcdClient&             etcd_;
     security::MtlsRegistry&  registry_;
-    std::string              prefix_;
+    Options                  opts_;
     WatchHandle              handle_ = 0;
-    bool                     watching_ = false;
+    std::atomic<bool>        has_read_{false};
+    std::thread              worker_;
+
+    std::mutex               mu_;
+    std::condition_variable  cv_;
+    bool                     changed_ = false;  // guarded by mu_
+    bool                     stop_    = false;  // guarded by mu_
 };
 
 }  // namespace kvcache::node::cluster

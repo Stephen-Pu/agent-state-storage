@@ -55,7 +55,7 @@
 namespace kvcache::node::cluster { class NodeDirectory; }
 namespace kvcache::node::cluster { class BloomPublisher; }
 namespace kvcache::node::cluster { class DrainGate; }
-namespace kvcache::node::security { class MtlsRegistry; }
+namespace kvcache::node::security { class IdentityCheck; class MtlsRegistry; }
 namespace kvcache::node::routing { class HrwRing; }
 
 namespace kvcache::node::grpc_server {
@@ -117,6 +117,10 @@ class NodeDataServiceImpl final : public kvcache::proto::NodeData::Service {
     // CN cert keeps the historical behaviour. The registry must outlive
     // the service.
     void SetMtlsRegistry(const security::MtlsRegistry* reg) { mtls_registry_ = reg; }
+
+    // Records for each Lookup and Reserve what the list of identities would do
+    // with it. Only with mTLS. Set it before the server takes calls.
+    void SetIdentityCheck(security::IdentityCheck* check) { identity_check_ = check; }
 
     // Phase A2.3 — point Reserve at a DrainGate. When the gate reports
     // draining, Reserve rejects NEW writes with FAILED_PRECONDITION so
@@ -346,6 +350,7 @@ class NodeDataServiceImpl final : public kvcache::proto::NodeData::Service {
     // Phase B8.2 — optional mTLS registry for table-driven tenant
     // resolution (owned elsewhere; see SetMtlsRegistry).
     const security::MtlsRegistry*            mtls_registry_ = nullptr;
+    security::IdentityCheck*                 identity_check_ = nullptr;
 
     // Phase A11 — internal-peer verifier for ReplicaFetch. When null (default)
     // the handler uses ClientCertInfo + MtlsRegistry::VerifyInternalPeer.

@@ -45,11 +45,13 @@
 
 #if defined(KVCACHE_HAVE_GRPC)
 #include "cluster/bloom_publisher.h"
+#include "cluster/identity_watcher.h"
 #include "cluster/node_directory.h"
 #include "cluster/node_registrar.h"
 #include "kvcache/kv_abi.h"
 #include "grpc/grpc_server.h"
 #include "grpc/node_data_service.h"
+#include "security/identity_check.h"
 #include "session/agent_state_service.h"
 #include "routing/hrw.h"
 #endif
@@ -72,6 +74,8 @@ void Usage(const char* argv0) {
         "       KVCACHE_ETCD_CA: the CA of an https etcd (default: those of the system)\n"
         "       KVCACHE_ETCD_USER, KVCACHE_ETCD_PASSWORD_FILE: for an etcd with\n"
         "       authentication on\n"
+        "       KVCACHE_CLUSTER_NAME: compare each request with the identities of this\n"
+        "       KVCacheCluster in etcd, with mTLS only; nothing is refused\n"
         "       KVCACHE_TIER_DRAM_BYTES: memory for cached KV (default: 64Mi)\n"
         "       KVCACHE_TIER_PINNED_BYTES: memory for cached KV that is being written\n"
         "       (default: 32Mi)\n"
@@ -373,6 +377,27 @@ int Run(int argc, char** argv) {
                          eerr.c_str());
         }
     }
+
+    // What would happen if only `allowedIdentities` counted. Nothing is refused.
+    kvcache::node::security::MtlsRegistry                     identities;
+    std::unique_ptr<kvcache::node::cluster::IdentityWatcher>  identity_watcher;
+    std::unique_ptr<kvcache::node::security::IdentityCheck>   identity_check;
+    const char* cluster_name = std::getenv("KVCACHE_CLUSTER_NAME");
+    if (etcd && cluster_name && *cluster_name &&
+        !tls_ca.empty() && !tls_cert.empty() && !tls_key.empty()) {
+        kvcache::node::cluster::IdentityWatcher::Options io;
+        io.prefix        = std::string(kvcache::node::cluster::kIdentitiesPrefix) + cluster_name + "/";
+        identity_watcher = std::make_unique<kvcache::node::cluster::IdentityWatcher>(
+            *etcd, identities, io);
+        identity_check   = std::make_unique<kvcache::node::security::IdentityCheck>(
+            &identities, [&w = *identity_watcher] { return w.HasRead(); },
+            [](const std::string& line) { std::fprintf(stderr, "kvstore-node: %s\n", line.c_str()); });
+        agent_state.SetIdentityCheck(identity_check.get());
+        svc.SetIdentityCheck(identity_check.get());
+        std::fprintf(stderr,
+            "kvstore-node: identity check: comparing requests with %s; nothing is refused\n",
+            io.prefix.c_str());
+    }
     if (etcd && forward_kv) {
         ring      = std::make_unique<kvcache::node::routing::HrwRing>();
         directory = std::make_unique<kvcache::node::cluster::NodeDirectory>(etcd.get(), ring.get());
@@ -444,6 +469,7 @@ int Run(int argc, char** argv) {
             std::fprintf(stderr, "kvstore-node: registered as '%s' at %s:%u\n",
                          node_id.c_str(), advertise_host.c_str(), grpc.BoundPort());
         }
+        if (identity_watcher) identity_watcher->Start();
         if (registrar && publisher && !publisher->Start(&cerr)) {
             std::fprintf(stderr, "kvstore-node: bloom publisher start failed: %s\n",
                          cerr.c_str());
@@ -467,6 +493,7 @@ int Run(int argc, char** argv) {
     // directory.Stop cancels the watcher; then the gRPC server.
     if (registrar)  registrar->Stop();
     if (directory)  directory->Stop();
+    if (identity_watcher) identity_watcher->Stop();
     grpc.Stop();
     kv_ctx_close(ctx);
 #endif

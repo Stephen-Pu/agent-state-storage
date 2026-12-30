@@ -96,6 +96,10 @@ class MtlsRegistry {
     //   3. else nullopt (unauthenticated).
     std::optional<Identity> ResolveCert(const CertInfo& cert) const;
 
+    // Puts other tables in the place of both, in one step.
+    void Replace(std::unordered_map<std::string, Identity> by_cn,
+                 std::unordered_map<std::string, Identity> by_spiffe);
+
     // Parse + validate a SPIFFE ID. Returns {trust_domain, path} on a
     // well-formed `spiffe://<trust-domain>/<path>` (non-empty trust
     // domain; path may be empty for a bare-domain id), nullopt otherwise.

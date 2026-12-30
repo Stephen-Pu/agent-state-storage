@@ -29,9 +29,8 @@ type KVCacheTenantSpec struct {
 
 	// AllowedIdentities is the mTLS identity allow-list for this tenant
 	// (Phase B8.4). The operator publishes one entry per identity to
-	// etcd under /kvcache/identities/<cluster>/<tenantID>/<id>. The node-side
-	// IdentityWatcher (B8.3) can load them into the MtlsRegistry, but the
-	// kvstore-node binary does not start it yet: the list has no effect.
+	// etcd under /kvcache/identities/<cluster>/<tenantID>/<id>. The nodes compare
+	// requests with the list and count the differences, but refuse nothing.
 	// Each entry must carry at least one of spiffeID / cn.
 	AllowedIdentities []TenantIdentity `json:"allowedIdentities,omitempty"`
 }

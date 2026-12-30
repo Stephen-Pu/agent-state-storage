@@ -77,6 +77,13 @@ std::size_t MtlsRegistry::SpiffeSize() const noexcept {
     return by_spiffe_.size();
 }
 
+void MtlsRegistry::Replace(std::unordered_map<std::string, Identity> by_cn,
+                           std::unordered_map<std::string, Identity> by_spiffe) {
+    std::lock_guard lk(mu_);
+    by_cn_.swap(by_cn);
+    by_spiffe_.swap(by_spiffe);
+}
+
 void MtlsRegistry::SetRequiredTrustDomain(std::string trust_domain) {
     std::lock_guard lk(mu_);
     required_trust_domain_ = std::move(trust_domain);
