@@ -77,11 +77,13 @@ class KVCacheConnector:
         cfg = self._ffi.new("kv_ctx_config_t*")
         cfg.abi_version = _ABI_VERSION
         cfg.agent_endpoint = self._ffi.NULL
-        # Pin the bytes lifetime so cffi pointers stay valid.
         self._tid = tenant_id.encode("utf-8")
         self._mid = model_id.encode("utf-8")
-        cfg.tenant_id = self._ffi.new("char[]", self._tid)
-        cfg.model_id = self._ffi.new("char[]", self._mid)
+        # cfg does not keep these alive, and kv_ctx_open reads them.
+        tenant = self._ffi.new("char[]", self._tid)
+        model = self._ffi.new("char[]", self._mid)
+        cfg.tenant_id = tenant
+        cfg.model_id = model
         cfg.flags = 0
 
         ctx_pp = self._ffi.new("kv_ctx_t**")
