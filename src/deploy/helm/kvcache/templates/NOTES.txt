@@ -2,3 +2,7 @@
 This cluster has no Prometheus operator, so there is no monitoring and no alerts.
 Install the operator and run `helm upgrade` to add them.
 {{- end }}
+{{- if and .Values.operator.enabled (not (.Capabilities.APIVersions.Has "kvcache.io/v1alpha1/KVCacheCluster")) }}
+WARNING: this cluster does not know the KVCacheCluster type, so the operator exits
+every two minutes. Run `kubectl apply -f crds/` with the crds directory of this chart.
+{{- end }}

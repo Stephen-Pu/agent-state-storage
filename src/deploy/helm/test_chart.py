@@ -194,5 +194,15 @@ class Monitoring(unittest.TestCase):
         self.assertEqual(self.created(off, operator=True), ["ServiceMonitor"])
 
 
+class Operator(unittest.TestCase):
+    def test_its_types_come_with_the_chart(self):
+        """Without them the operator exits every two minutes."""
+        source = CHART.parents[2] / "operator" / "config" / "crd"
+        wanted = {f.name: f.read_text() for f in source.glob("*.yaml")}
+        self.assertEqual(len(wanted), 2)
+        shipped = {f.name: f.read_text() for f in (CHART / "crds").glob("*")}
+        self.assertEqual(shipped, wanted, "copy src/operator/config/crd to the chart's crds/")
+
+
 if __name__ == "__main__":
     unittest.main()

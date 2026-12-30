@@ -16,6 +16,25 @@ Components installed:
 helm install kvcache src/deploy/helm/kvcache --set node.allowPlaintext=true
 ```
 
+### Resource types of the operator
+
+`helm install` adds the `KVCacheCluster` and `KVCacheTenant` types to the
+Kubernetes cluster if they are missing. It does not change types that are already
+there, and `helm upgrade` does neither. So apply them yourself before each upgrade,
+and before an install where they exist:
+
+```bash
+kubectl apply -f src/deploy/helm/kvcache/crds/
+```
+
+The operator exits every two minutes while they are missing. `helm uninstall`
+keeps them, because deleting a type deletes every object of that type.
+
+If you ever applied the types from `src/deploy/k8s/crd`, apply your `KVCacheTenant`
+manifests again after the command above. That copy did not know `allowedIdentities`:
+`kubectl` refuses the field by default, but with `--validate=false` or `warn` the
+tenant was stored without it.
+
 ### Transport security
 
 This chart cannot set up mTLS yet. The nodes serve gRPC in plaintext on every

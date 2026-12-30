@@ -214,8 +214,8 @@ make e2e-operator-workload  # full path; needs docker + kind
 # 1. Apply the CRDs.
 kubectl apply -f config/crd/
 
-# 2. Start the operator (or run out-of-cluster: go run ./cmd/manager).
-kubectl apply -f config/deploy/operator.yaml
+# 2. Start the operator outside the cluster. The Helm chart runs it inside.
+go run ./cmd/manager
 
 # 3. Create a cluster CR.
 kubectl apply -f - <<'YAML'
