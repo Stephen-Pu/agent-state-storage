@@ -124,6 +124,9 @@ kvcache_add_test(test_dir_sync_error   persist/dir_sync_error_test.cpp
                  ${KVCACHE_NODE_SRC}/session/ordered_log_store.cpp
                  ${KVCACHE_NODE_SRC}/session/blob_store.cpp)
 target_link_libraries(test_dir_sync_error PRIVATE ${CMAKE_DL_LIBS})
+kvcache_add_test(test_log_lock_race    persist/log_lock_race_test.cpp
+                 ${KVCACHE_NODE_SRC}/session/ordered_log_store.cpp)
+target_link_libraries(test_log_lock_race PRIVATE ${CMAKE_DL_LIBS})
 kvcache_add_test(test_blob_store       session/blob_store_test.cpp
                  ${KVCACHE_NODE_SRC}/session/blob_store.cpp)
 kvcache_add_test(test_rocksdb_store    meta/rocksdb_store_test.cpp      ${NODE_META_SRCS})

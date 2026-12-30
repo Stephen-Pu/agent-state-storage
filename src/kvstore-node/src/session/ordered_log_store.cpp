@@ -3,6 +3,7 @@
 
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -129,6 +130,12 @@ bool WriteAll(int fd, const char* p, std::size_t n, std::string* err) {
     return true;
 }
 
+bool IsFileAt(int fd, const std::string& path) {
+    struct stat a {}, b {};
+    return ::fstat(fd, &a) == 0 && ::stat(path.c_str(), &b) == 0 && a.st_dev == b.st_dev &&
+           a.st_ino == b.st_ino;
+}
+
 bool PrefixMatches(const std::string& key, const std::string& prefix) {
     return key.size() >= prefix.size() && key.compare(0, prefix.size(), prefix) == 0;
 }
@@ -142,19 +149,29 @@ std::unique_ptr<OrderedLogStore> OrderedLogStore::Open(const std::string& path, 
     if (path.empty()) return s;
 
     s->path_ = path;
-    s->fd_   = ::open(path.c_str(), O_RDWR | O_CREAT, 0600);
-    if (s->fd_ < 0) {
-        if (err) *err = "open " + path + ": " + std::strerror(errno);
-        return nullptr;
-    }
     // One writer per log: a second process appending at its own offset would
     // overwrite acknowledged records. The lock is released when fd_ closes.
-    if (::flock(s->fd_, LOCK_EX | LOCK_NB) != 0) {
-        if (err) {
-            *err = errno == EWOULDBLOCK ? path + " is in use by another process"
-                                        : "flock " + path + ": " + std::strerror(errno);
+    // The owner may compact the log after we open it and before we have the lock.
+    // Ours is then on the old file, which no one reads again, so open it anew.
+    for (int tries = 0; s->fd_ < 0 || !IsFileAt(s->fd_, path); ++tries) {
+        if (s->fd_ >= 0) ::close(s->fd_);
+        if (tries == 10) {
+            s->fd_ = -1;
+            if (err) *err = path + " was replaced each time it was opened";
+            return nullptr;
         }
-        return nullptr;
+        s->fd_ = ::open(path.c_str(), O_RDWR | O_CREAT, 0600);
+        if (s->fd_ < 0) {
+            if (err) *err = "open " + path + ": " + std::strerror(errno);
+            return nullptr;
+        }
+        if (::flock(s->fd_, LOCK_EX | LOCK_NB) != 0) {
+            if (err) {
+                *err = errno == EWOULDBLOCK ? path + " is in use by another process"
+                                            : "flock " + path + ": " + std::strerror(errno);
+            }
+            return nullptr;
+        }
     }
     // Without this a crash can remove a new log with all that is acknowledged.
     if (!persist::Directory::Of(path).Sync(err)) return nullptr;
