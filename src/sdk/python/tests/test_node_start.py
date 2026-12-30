@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import os
 import socket
 import subprocess
 import threading
 import time
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -15,18 +17,18 @@ from conftest import _node_binary
 
 @pytest.fixture
 def etcd():
-    """An address that counts the requests it gets, and answers none of them."""
+    """An address that notes the requests it gets, and answers none of them."""
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
-            self.server.requests += 1
+            self.server.requests.append(self.path)
             self.send_error(503)
 
         def log_message(self, *args):
             pass
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    server.requests = 0
+    server.requests = []
     threading.Thread(target=server.serve_forever, daemon=True).start()
     yield server
     server.shutdown()
@@ -38,9 +40,11 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
-def _run(etcd, *args: str, seconds: float = 3.0) -> tuple[int | None, bool, str]:
-    """Start a cluster node. Returns its exit code (None: it kept running),
-    whether it took connections for calls, and what it printed."""
+def _run(etcd, *args: str, seconds: float = 3.0, env: dict[str, str] | None = None,
+         until: Callable[[list[str]], bool] = bool) -> tuple[int | None, bool, str]:
+    """Start a cluster node and wait until it serves and its requests to etcd are
+    as `until` says. Returns its exit code (None: it kept running), whether it
+    took connections for calls, and what it printed."""
     binary = _node_binary()
     if binary is None:
         pytest.skip("kvstore-node binary not built (set KVSTORE_NODE_BIN)")
@@ -49,6 +53,7 @@ def _run(etcd, *args: str, seconds: float = 3.0) -> tuple[int | None, bool, str]
         [str(binary), "--grpc-port", str(port), "--node-id", "n1",
          "--advertise-host", "127.0.0.1", *args],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        env={**os.environ, **(env or {})},
     )
     served = False
     deadline = time.monotonic() + seconds
@@ -58,7 +63,7 @@ def _run(etcd, *args: str, seconds: float = 3.0) -> tuple[int | None, bool, str]
             served = True
         except OSError:
             pass
-        if served and etcd.requests:
+        if served and until(etcd.requests):
             break
     code = node.poll()
     if code is None:
@@ -91,4 +96,30 @@ def test_metrics_port_in_use(etcd):
             "--etcd-endpoints", f"127.0.0.1:{etcd.server_port}",
         )
     assert code == 1, log
+    assert not served and not etcd.requests, log
+
+
+def _cluster(etcd) -> list[str]:
+    return ["--metrics-port", "0", "--etcd-endpoints", f"127.0.0.1:{etcd.server_port}"]
+
+
+@pytest.mark.parametrize("env", [{}, {"KVCACHE_KV_FORWARDING": "on"}])
+def test_a_cluster_node_looks_for_the_others(etcd, env):
+    both = {"/v3/lease/grant", "/v3/kv/range"}
+    code, served, log = _run(etcd, *_cluster(etcd), env=env, until=both.issubset, seconds=15)
+    assert code is None and served, log
+    assert both <= set(etcd.requests), log
+
+
+def test_a_node_can_register_without_sharing_cached_kv(etcd):
+    code, served, log = _run(
+        etcd, *_cluster(etcd), env={"KVCACHE_KV_FORWARDING": "off"}, seconds=15,
+        until=lambda requests: len(requests) >= 2)
+    assert code is None and served, log
+    assert set(etcd.requests) == {"/v3/lease/grant"}, log
+
+
+def test_forwarding_is_on_or_off(etcd):
+    code, served, log = _run(etcd, *_cluster(etcd), env={"KVCACHE_KV_FORWARDING": "no"})
+    assert code == 2 and "KVCACHE_KV_FORWARDING" in log, log
     assert not served and not etcd.requests, log
