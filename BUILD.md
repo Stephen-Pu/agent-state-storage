@@ -134,7 +134,7 @@ config, so the node builds without it there).
 ```bash
 cmake -S src -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build --target kvstore-node
-build/kvstore-node/kvstore-node --grpc-port 7000 --state-dir ./agent-state
+build/kvstore-node/kvstore-node --listen-address 127.0.0.1 --grpc-port 7000 --state-dir ./agent-state
 
 python3 -m venv .venv && source .venv/bin/activate
 pip install -e "src/sdk/python[openai-agents,langgraph,test]"

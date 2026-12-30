@@ -61,7 +61,7 @@ int BindListener(const std::string& host, uint16_t port,
     addr.sin_family = AF_INET;
     addr.sin_port   = htons(port);
     if (::inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1) {
-        if (err) *err = "bad bind host: " + host;
+        if (err) *err = "not an IPv4 address: '" + host + "'";
         ::close(fd);
         return -1;
     }

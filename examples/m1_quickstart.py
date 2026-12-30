@@ -1,6 +1,6 @@
 """M1 quickstart: keep an agent's state in AgentStateStorage. No API key needed.
 
-    kvstore-node --grpc-port 7000 --state-dir ./agent-state
+    kvstore-node --listen-address 127.0.0.1 --grpc-port 7000 --state-dir ./agent-state
     pip install -e "src/sdk/python[openai-agents,langgraph]"
     python examples/m1_quickstart.py
 

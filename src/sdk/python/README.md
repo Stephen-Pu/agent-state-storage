@@ -4,8 +4,10 @@ Python client for AgentStateStorage's `agentstate.v1` gRPC service, plus integra
 
 ```bash
 pip install -e "src/sdk/python[openai-agents,langgraph]"
-kvstore-node --grpc-port 7000 --state-dir ./agent-state
+kvstore-node --listen-address 127.0.0.1 --grpc-port 7000 --state-dir ./agent-state
 ```
+
+The node then takes connections from this machine only. For other machines, leave `--listen-address` out and [set up mTLS](https://github.com/Stephen-Pu/agent-state-storage/blob/main/SECURITY.md).
 
 ```python
 from agent_state_storage import Client, Record
