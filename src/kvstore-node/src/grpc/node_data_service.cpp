@@ -365,10 +365,19 @@ void NodeDataServiceImpl::RememberLease(uint64_t h, std::chrono::seconds ttl) {
     leases_[h] = Lease{ttl, std::chrono::steady_clock::now() + ttl};
 }
 
-void NodeDataServiceImpl::RenewLease(uint64_t h) {
-    std::lock_guard<std::mutex> lk(lease_mu_);
-    auto it = leases_.find(h);
-    if (it != leases_.end()) it->second.end = std::chrono::steady_clock::now() + it->second.ttl;
+NodeDataServiceImpl::LeaseInUse::LeaseInUse(NodeDataServiceImpl* s, uint64_t h) : s_(s), h_(h) {
+    std::lock_guard<std::mutex> lk(s_->lease_mu_);
+    auto it = s_->leases_.find(h_);
+    if (it != s_->leases_.end()) ++it->second.calls;
+}
+
+NodeDataServiceImpl::LeaseInUse::~LeaseInUse() {
+    std::lock_guard<std::mutex> lk(s_->lease_mu_);
+    auto it = s_->leases_.find(h_);
+    if (it == s_->leases_.end()) return;
+    --it->second.calls;
+    // Also after an error: the owner may have renewed it all the same.
+    it->second.end = std::chrono::steady_clock::now() + it->second.ttl;
 }
 
 void NodeDataServiceImpl::ForgetExpiredWrites() {
@@ -376,9 +385,11 @@ void NodeDataServiceImpl::ForgetExpiredWrites() {
     {
         const auto now = std::chrono::steady_clock::now();
         std::lock_guard<std::mutex> lk(lease_mu_);
-        for (const auto& [h, lease] : leases_) {
-            if (lease.end <= now) expired.push_back(h);
-        }
+        std::erase_if(leases_, [&](const auto& e) {
+            if (e.second.calls > 0 || e.second.end > now) return false;
+            expired.push_back(e.first);
+            return true;
+        });
     }
     for (uint64_t h : expired) {
         ForgetHandle(h);
@@ -740,9 +751,7 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
     ::grpc::ServerContext* context,
     const kvcache::proto::PublishRequest* request,
     kvcache::proto::PublishResponse*      response) {
-    // Before the call, so the records do not go while it is under way, and
-    // after it, so they outlast what the owner has renewed.
-    RenewLease(request->server_handle());
+    const LeaseInUse in_use(this, request->server_handle());
     // Phase Q-2 — if this handle was minted on a peer via a forwarded
     // Reserve, route Publish to the same peer.
     if (const std::string owner =
@@ -753,9 +762,7 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
                             "Publish forward: peer '" + owner + "' down"};
         ::grpc::ClientContext fctx;
         fctx.AddMetadata("x-kvcache-forwarded", "1");
-        const auto status = peer->stub->Publish(&fctx, *request, response);
-        if (status.ok()) RenewLease(request->server_handle());
-        return status;
+        return peer->stub->Publish(&fctx, *request, response);
     }
     // Phase N-5 — verify handle ownership for direct calls.
     if (tenant_cert_binding_enabled_.load(std::memory_order_relaxed) &&
@@ -773,7 +780,6 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
     int rc = kv_publish(ctx, request->server_handle(), empty,
                           request->watermark());
     if (rc != KV_OK) return ToGrpcStatus(rc, "kv_publish");
-    RenewLease(request->server_handle());
     response->set_queue_position(0);  // backpressure metric — Phase M-2
     return ::grpc::Status::OK;
 }
@@ -852,7 +858,7 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
     ::grpc::ServerContext* context,
     const kvcache::proto::SealRequest* request,
     kvcache::proto::SealResponse*      response) {
-    RenewLease(request->server_handle());
+    const LeaseInUse in_use(this, request->server_handle());
     if (const std::string owner =
             ForwardOwnerForHandle(context, request->server_handle());
         !owner.empty() && owner != self_node_id_) {

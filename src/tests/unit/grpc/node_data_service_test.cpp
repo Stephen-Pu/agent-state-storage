@@ -355,6 +355,7 @@ TEST_F(Reservations, AbandonedOnesLeaveNoRecord) {
     ASSERT_TRUE(Reserve(2, &kept).ok());
     for (int round = 0; round < 3; ++round) {
         for (int i = 0; i < 3; ++i) ASSERT_TRUE(Reserve(1, &h).ok());
+        ASSERT_TRUE(Publish(h).ok());
         ASSERT_TRUE(Publish(kept).ok());
         std::this_thread::sleep_for(std::chrono::milliseconds(1100));
         ASSERT_TRUE(Reserve(1, &h).ok());

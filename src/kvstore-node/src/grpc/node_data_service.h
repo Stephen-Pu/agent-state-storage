@@ -235,19 +235,31 @@ class NodeDataServiceImpl final : public kvcache::proto::NodeData::Service {
 
     // How long a reservation lasts without a Publish. The owner of the slot
     // decides when it ends. The leases here only say when the records of a
-    // handle can go, as nobody ends the handles of a client that has gone: they
-    // start after the owner has answered, so they never end before its own.
+    // handle can go, as nobody ends the handles of a client that has gone. They
+    // never end before its own: they start again when a call has returned, and
+    // do not end while one is under way.
     static constexpr std::chrono::seconds kDefaultTtl{300};
     static constexpr std::chrono::seconds kMaxTtl{3600};
     struct Lease {
         std::chrono::seconds                  ttl;
         std::chrono::steady_clock::time_point end;
+        int                                   calls = 0;  // under way
+    };
+    class LeaseInUse {
+       public:
+        LeaseInUse(NodeDataServiceImpl* service, uint64_t server_handle);
+        ~LeaseInUse();
+        LeaseInUse(const LeaseInUse&)            = delete;
+        LeaseInUse& operator=(const LeaseInUse&) = delete;
+
+       private:
+        NodeDataServiceImpl* s_;
+        uint64_t             h_;
     };
     std::mutex                          lease_mu_;
     std::unordered_map<uint64_t, Lease> leases_;  // writes, own and forwarded
 
     void RememberLease(uint64_t server_handle, std::chrono::seconds ttl);
-    void RenewLease(uint64_t server_handle);
     void ForgetExpiredWrites();
     // Resolve a handle back to its ctx; falls back to default_ctx_ on miss.
     kv_ctx_t* CtxForHandle(uint64_t server_handle);
