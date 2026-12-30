@@ -16,6 +16,20 @@ sandbox dependencies and point a `RemoteSnapshotSpec` at the same key:
     Dependencies.with_values({"agent-state": AgentStateSnapshotClient(client)})
     RemoteSnapshotSpec(client_dependency_key="agent-state")
 
+The SDK saves a workspace under the id it was restored from. So two runs that
+start from one snapshot overwrite each other's workspace, without an error.
+`AgentStateSession.fork()` does not prevent this: it copies the conversation
+only. Give each branch its own copy before it runs, and start a new sandbox
+from that:
+
+    snapshots = AgentStateSnapshotClient(client)
+    await snapshots.upload("try-b", await snapshots.download(snapshot.id))
+    snapshot_b = snapshot.model_copy(update={"id": "try-b"})
+    SandboxRunConfig(client=..., snapshot=snapshot_b)
+
+`snapshot` is the `RemoteSnapshot` of the first run: `state.snapshot` of its
+sandbox session state.
+
 Requires `pip install "agent-state-storage[openai-agents]"`.
 """
 
@@ -64,7 +78,10 @@ class AgentStateSession:
         await self._client.clear_session(self.session_id)
 
     async def fork(self, new_session_id: str) -> "AgentStateSession":
-        """Copy this conversation into `new_session_id` (which must be empty) and return it."""
+        """Copy this conversation into `new_session_id` (which must be empty) and return it.
+
+        A sandbox workspace is not copied; see the module's documentation.
+        """
         await self._client.fork_session(self.session_id, new_session_id)
         return AgentStateSession(new_session_id, self._client,
                                  session_settings=self.session_settings)
