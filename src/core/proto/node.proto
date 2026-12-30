@@ -101,7 +101,15 @@ message ReserveResponse {
   // server-initiated Pull can target the slot without sharing an
   // address space. Empty when the backend doesn't support export
   // (e.g. the in-process loopback path with an unregistered slot).
+  // It describes the whole region that all slots are in: a write to it must
+  // go to `remote_mr_offset`, and not past the bytes that were asked for.
   bytes   remote_mr_descriptor = 5;
+  // Where the slot starts in that region. A node older than this field leaves
+  // it out. Do not take that for 0, or the write lands in the slot of another
+  // client. (A oneof, because protoc 3.12 in the CI does not know `optional`.)
+  oneof remote_mr_place {
+    uint64 remote_mr_offset = 6;
+  }
 }
 
 message PublishRequest {

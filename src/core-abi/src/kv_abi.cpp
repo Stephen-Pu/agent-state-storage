@@ -192,6 +192,22 @@ KV_API int kv_export_mr(kv_ctx_t* ctx, uint32_t local_mr_key,
     return KV_OK;
 }
 
+KV_API int kv_mr_offset(kv_ctx_t* ctx, uint32_t local_mr_key, const void* addr,
+                         size_t len, uint64_t* out_offset) {
+    if (!ctx || !ctx->node || !out_offset) return KV_E_INVAL;
+    auto* be = ctx->node->backend();
+    if (!be) return KV_E_INTERNAL;
+    void*  region = nullptr;
+    size_t bytes  = 0;
+    // An imported region is known too, but without an address.
+    if (!be->ResolveRegion(local_mr_key, &region, &bytes) || !region) return KV_E_INVAL;
+    const auto from = reinterpret_cast<uintptr_t>(region);
+    const auto at   = reinterpret_cast<uintptr_t>(addr);
+    if (at < from || at - from > bytes || len > bytes - (at - from)) return KV_E_INVAL;
+    *out_offset = at - from;
+    return KV_OK;
+}
+
 KV_API int kv_import_remote_mr(kv_ctx_t* ctx, const uint8_t* buf,
                                 size_t len, uint32_t* out_mr_key) {
     if (!ctx || !ctx->node || !buf || !out_mr_key) return KV_E_INVAL;
@@ -203,6 +219,14 @@ KV_API int kv_import_remote_mr(kv_ctx_t* ctx, const uint8_t* buf,
     auto k = be->ImportRemoteMr(desc, &err);
     if (k == kvcache::node::transport::kInvalidMrKey) return KV_E_INVAL;
     *out_mr_key = k;
+    return KV_OK;
+}
+
+KV_API int kv_forget_remote_mr(kv_ctx_t* ctx, uint32_t mr_key) {
+    if (!ctx || !ctx->node) return KV_E_INVAL;
+    auto* be = ctx->node->backend();
+    if (!be) return KV_E_INTERNAL;
+    if (be->IsRemote(mr_key)) be->UnregisterRegion(mr_key);
     return KV_OK;
 }
 
