@@ -24,7 +24,7 @@ Each `KVCacheCluster` drives a four-resource desired-state tree:
 | `StatefulSet` | `<cluster>-etcd` | 3-replica in-cluster etcd peer group; per-pod PVC for `/var/lib/etcd` |
 | `Service` (headless) | `<cluster>-cp` | control-plane gRPC port |
 | `StatefulSet` | `<cluster>-cp` | 3-replica control-plane, leader-elected through etcd |
-| `Secret` (kubernetes.io/tls) | `<cluster>-mtls` | self-signed CA + leaf cert; mounted at `/etc/kvcache/tls/` on every pod |
+| `Secret` (kubernetes.io/tls) | `<cluster>-mtls` | self-signed CA + leaf cert; mounted at `/etc/kvcache/tls/` on every pod, except the CA key, which only the operator reads |
 
 A second controller reconciles `KVCacheTenant` CRs: it validates the
 spec (`tenantID` hex, parseable quota quantities, allowed

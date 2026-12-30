@@ -320,11 +320,23 @@ func mergeStatefulSet(existing, desired client.Object) bool {
 	}
 	// Template — replace wholesale on spec drift. The K8s controller
 	// will roll the pods.
-	if !reflect.DeepEqual(e.Spec.Template.Spec.Containers, d.Spec.Template.Spec.Containers) {
+	if !reflect.DeepEqual(e.Spec.Template.Spec.Containers, d.Spec.Template.Spec.Containers) ||
+		!reflect.DeepEqual(mountedMtlsKeys(e), mountedMtlsKeys(d)) {
 		e.Spec.Template = d.Spec.Template
 		changed = true
 	}
 	return changed
+}
+
+// mountedMtlsKeys returns which keys of the mTLS Secret the pods get. None means
+// every key, also the one of the CA.
+func mountedMtlsKeys(sts *appsv1.StatefulSet) []corev1.KeyToPath {
+	for _, v := range sts.Spec.Template.Spec.Volumes {
+		if v.Name == mtlsVolume && v.Secret != nil {
+			return v.Secret.Items
+		}
+	}
+	return nil
 }
 
 func (r *KVCacheClusterReconciler) updateStatus(

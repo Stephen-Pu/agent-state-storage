@@ -315,6 +315,12 @@ func MtlsVolume(cluster *kvcachev1alpha1.KVCacheCluster) (corev1.Volume, corev1.
 			VolumeSource: corev1.VolumeSource{
 				Secret: &corev1.SecretVolumeSource{
 					SecretName: MtlsSecretName(cluster.Name),
+					// Not ca.key: whoever has it can make a certificate for any tenant.
+					Items: []corev1.KeyToPath{
+						{Key: mtlsKeyCACert, Path: mtlsKeyCACert},
+						{Key: mtlsKeyTLSCert, Path: mtlsKeyTLSCert},
+						{Key: mtlsKeyTLSKey, Path: mtlsKeyTLSKey},
+					},
 				},
 			},
 		},
