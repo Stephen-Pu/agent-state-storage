@@ -392,6 +392,11 @@ int HeadlessNode::Reserve(const kv_locator_t* locator, std::size_t bytes,
         Rm().invalid_total->Inc(1.0, {});
         return KV_E_INVAL;
     }
+    if (bytes > tm_->pinned().SlotBytes()) {
+        // Not KV_E_NOMEM, which asks to try again: this never fits.
+        Rm().invalid_total->Inc(1.0, {});
+        return KV_E_INVAL;
+    }
     auto ih = buffers_->Reserve(std::chrono::seconds(ttl_seconds));
     // Slots expire without this class; drop what it still keeps for them.
     if (const auto expired = buffers_->TakeExpired(); !expired.empty()) {
@@ -414,13 +419,6 @@ int HeadlessNode::Reserve(const kv_locator_t* locator, std::size_t bytes,
     wm_->Track(ih);
     auto slot = buffers_->GetSlot(ih);
     if (!slot) { buffers_->Release(ih); return KV_E_INTERNAL; }
-    if (slot->bytes < bytes) {
-        buffers_->Release(ih);
-        wm_->Drop(ih);
-        Rm().nomem_total->Inc(1.0, {});
-        BumpPinnedTierGauges(tm_.get());
-        return KV_E_NOMEM;
-    }
     out_slot->addr     = slot->addr;
     out_slot->len      = bytes;
     out_slot->mem_type = KV_MEM_HOST_PINNED;

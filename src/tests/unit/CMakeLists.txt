@@ -440,6 +440,9 @@ kvcache_add_test(test_node_runtime_regulated
                   ${KVCACHE_NODE_SRC}/security/boundary_policy_builder.cpp
                   ${KVCACHE_NODE_SRC}/security/boundary_guard.cpp)
 
+kvcache_add_test(test_cache_size         runtime/cache_size_test.cpp
+                 ${KVCACHE_NODE_SRC}/runtime/cache_size.cpp)
+
 # A10 — Task 3: RegulatedFlags CLI-flag helper.
 # Tests BuildRegulatedModeConfig (the pure flag→config converter that keeps
 # main.cpp thin). Links regulated_flags.cpp + the security TUs needed by

@@ -33,6 +33,7 @@
 #include <vector>
 
 #include "cluster/etcd_client.h"
+#include "runtime/cache_size.h"
 #include "runtime/node_runtime.h"
 // A10 — Regulated Mode flag plumbing (Task 3).
 #include "runtime/regulated_flags.h"
@@ -66,7 +67,12 @@ void Usage(const char* argv0) {
         "environment: KVCACHE_TLS_PEER_NAME, the name in the certificates of other\n"
         "       nodes (default: the address they advertise)\n"
         "       KVCACHE_KV_FORWARDING=off: register with etcd, but serve cached KV\n"
-        "       from this node only (default: on)\n",
+        "       from this node only (default: on)\n"
+        "       KVCACHE_TIER_DRAM_BYTES: memory for cached KV (default: 64Mi)\n"
+        "       KVCACHE_TIER_PINNED_BYTES: memory for cached KV that is being written\n"
+        "       (default: 32Mi)\n"
+        "       KVCACHE_MAX_ENTRY_BYTES: the largest cached entry (default: 4Mi). Each\n"
+        "       write takes this much of KVCACHE_TIER_PINNED_BYTES\n",
         argv0);
 }
 
@@ -148,6 +154,30 @@ int Run(int argc, char** argv) {
             std::fprintf(stderr, "kvstore-node: KVCACHE_KV_FORWARDING is '%s', not on or off\n", v);
             return 2;
         }
+    }
+    kvcache::node::runtime::CacheSize cache;
+    if (std::string err; !kvcache::node::runtime::ReadCacheSize(
+            [](const char* name) { return std::getenv(name); },
+            kvcache::node::runtime::MemoryLimit(), &cache, &err)) {
+        std::fprintf(stderr, "kvstore-node: %s\n", err.c_str());
+        return 2;
+    }
+    std::fprintf(stderr,
+        "kvstore-node: cached KV: %llu MiB of memory, %llu MiB for writes, entries up to %llu KiB\n",
+        static_cast<unsigned long long>(cache.dram_bytes >> 20),
+        static_cast<unsigned long long>(cache.write_buffer_bytes >> 20),
+        static_cast<unsigned long long>(cache.max_entry_bytes >> 10));
+    for (const char* name : {"KVCACHE_TIER_NVME_PATH", "KVCACHE_TIER_NVME_BYTES"}) {
+        if (const char* v = std::getenv(name); v && *v) {
+            std::fprintf(stderr,
+                "kvstore-node: WARNING: %s has no effect: cached KV stays in memory, the "
+                "NVMe tier is not connected yet\n", name);
+        }
+    }
+    if (!cold_base_url.empty()) {
+        std::fprintf(stderr,
+            "kvstore-node: WARNING: --cold-base-url stores nothing: the cold tier is not "
+            "connected yet\n");
     }
     o.grpc_port    = static_cast<uint16_t>(std::atoi(grpc_port_s.c_str()));
     o.metrics_port = static_cast<uint16_t>(std::atoi(metrics_port_s.c_str()));
@@ -242,6 +272,12 @@ int Run(int argc, char** argv) {
     cfg.tenant_id      = "kvstore-node-default";
     cfg.model_id       = "kvstore-node-default";
     cfg.flags          = 0;
+    // The first open decides the sizes for every later one.
+    kv_ctx_tuning_t tuning{};
+    tuning.pinned_pool_bytes   = cache.write_buffer_bytes;
+    tuning.pinned_slot_bytes   = cache.max_entry_bytes;
+    tuning.dram_capacity_bytes = cache.dram_bytes;
+    cfg.tuning = &tuning;
     kv_ctx_t* ctx = nullptr;
     if (const int rc = kv_ctx_open(&cfg, &ctx); rc != 0 || !ctx) {
         std::fprintf(stderr,

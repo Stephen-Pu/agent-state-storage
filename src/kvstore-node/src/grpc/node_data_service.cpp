@@ -726,6 +726,12 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
         if (rc == KV_E_NOMEM && context) {
             context->AddTrailingMetadata("retry-after-ms", "50");
         }
+        if (rc == KV_E_INVAL) {
+            return {::grpc::StatusCode::INVALID_ARGUMENT,
+                    "kv_reserve: " + std::to_string(request->bytes()) +
+                        " bytes: an entry has at least 1, and at most KVCACHE_MAX_ENTRY_BYTES "
+                        "of the node"};
+        }
         return ToGrpcStatus(rc, "kv_reserve");
     }
 

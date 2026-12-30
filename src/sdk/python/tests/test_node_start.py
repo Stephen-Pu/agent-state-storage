@@ -10,6 +10,7 @@ import time
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import grpc
 import pytest
 
 from conftest import _node_binary
@@ -123,3 +124,52 @@ def test_forwarding_is_on_or_off(etcd):
     code, served, log = _run(etcd, *_cluster(etcd), env={"KVCACHE_KV_FORWARDING": "no"})
     assert code == 2 and "KVCACHE_KV_FORWARDING" in log, log
     assert not served and not etcd.requests, log
+
+
+@pytest.mark.parametrize("env", [
+    {"KVCACHE_TIER_DRAM_BYTES": "lots"},
+    {"KVCACHE_TIER_PINNED_BYTES": "1.5Gi"},
+    {"KVCACHE_MAX_ENTRY_BYTES": "64Mi"},  # more than the write buffer has
+    {"KVCACHE_TIER_DRAM_BYTES": "1000Ti"},  # more than the machine has
+])
+def test_does_not_start_with_a_cache_size_it_cannot_have(etcd, env):
+    code, served, log = _run(etcd, *_cluster(etcd), env=env)
+    assert code == 2 and next(iter(env)) in log, log
+    assert not served and not etcd.requests, log
+
+
+@pytest.mark.parametrize("env", [
+    {"KVCACHE_TIER_NVME_PATH": "/tmp/nvme.bin"}, {"KVCACHE_TIER_NVME_BYTES": "1Ti"}])
+def test_says_that_the_nvme_tier_is_not_used(etcd, env):
+    code, served, log = _run(etcd, *_cluster(etcd), env=env, seconds=15)
+    assert code is None and served and next(iter(env)) in log, log
+
+
+def _reserve(address: str, size: int) -> grpc.StatusCode:
+    """Ask for room for one cached entry. The SDK has no client for this service."""
+    def varint(n: int) -> bytes:
+        return bytes([n & 127 | 128]) + varint(n >> 7) if n > 127 else bytes([n])
+    locator = b"\x0a\x10" + b"t" * 16 + b"\x1a\x10" + b"p" * 16 + b"\x28\x01"
+    request = b"\x0a" + varint(len(locator)) + locator + b"\x10" + varint(size)
+    with grpc.insecure_channel(address) as channel:
+        try:
+            channel.unary_unary("/kvcache.proto.NodeData/Reserve")(request, timeout=10)
+        except grpc.RpcError as e:
+            return e.code()
+    return grpc.StatusCode.OK
+
+
+def test_the_largest_cached_entry_can_be_chosen(fresh_node, monkeypatch):
+    node, MiB = fresh_node, 1 << 20
+    assert _reserve(node.address, 4 * MiB) is grpc.StatusCode.OK
+    # Not RESOURCE_EXHAUSTED: trying again later cannot help.
+    assert _reserve(node.address, 4 * MiB + 1) is grpc.StatusCode.INVALID_ARGUMENT
+    node.stop()
+    monkeypatch.setenv("KVCACHE_TIER_PINNED_BYTES", "128Mi")
+    monkeypatch.setenv("KVCACHE_TIER_DRAM_BYTES", "256Mi")
+    monkeypatch.setenv("KVCACHE_MAX_ENTRY_BYTES", "64Mi")
+    node.start()
+    assert _reserve(node.address, 64 * MiB) is grpc.StatusCode.OK
+    assert _reserve(node.address, 64 * MiB + 1) is grpc.StatusCode.INVALID_ARGUMENT
+    assert _reserve(node.address, 64 * MiB) is grpc.StatusCode.OK
+    assert _reserve(node.address, 1) is grpc.StatusCode.RESOURCE_EXHAUSTED  # both are lent
