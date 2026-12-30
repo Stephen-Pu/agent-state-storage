@@ -50,11 +50,16 @@ service AgentState {
 
   // ---- Blobs ---------------------------------------------------------------
   // The first chunk carries tenant and name. The blob replaces any blob of
-  // the same name only once the whole stream has arrived.
+  // the same name only once the whole stream has arrived. After an error the
+  // name may have the old blob or the new one. Sending the blob again settles
+  // it, but also replaces what another client stored there in the meantime.
   rpc PutBlob(stream PutBlobChunk) returns (PutBlobResponse);
   // NOT_FOUND when absent.
   rpc GetBlob(GetBlobRequest) returns (stream BlobChunk);
   rpc StatBlob(StatBlobRequest) returns (StatBlobResponse);
+  // After an error the blob may be gone or not. A second request settles it,
+  // but also deletes what another client stored under the name in the meantime:
+  // retry only when no one else writes it.
   rpc DeleteBlob(DeleteBlobRequest) returns (DeleteBlobResponse);
 }
 

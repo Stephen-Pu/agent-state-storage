@@ -4,7 +4,9 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <string>
 
@@ -35,9 +37,17 @@ class Directory {
     // that succeeds does not tell: the system reports a lost write only once.
     bool Sync(std::string* err) const {
         if (!IsOpen(err)) return false;
-        // Some file systems have no sync for directories, and say so.
-        if (::fsync(fd_) == 0 || errno == EINVAL || errno == ENOTSUP) return true;
-        return Fail("fsync", errno, err);
+        if (::fsync(fd_) == 0) return true;
+        if (errno != EINVAL && errno != ENOTSUP) return Fail("fsync", errno, err);
+        // Not an error: this file system has no sync for directories.
+        static std::atomic_flag warned = ATOMIC_FLAG_INIT;
+        if (!warned.test_and_set()) {
+            std::fprintf(stderr,
+                         "warning: the file system cannot sync directory %s; a power loss may undo "
+                         "acknowledged changes\n",
+                         path_.c_str());
+        }
+        return true;
     }
 
    private:

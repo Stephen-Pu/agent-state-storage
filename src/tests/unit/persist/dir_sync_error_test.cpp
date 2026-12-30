@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <cerrno>
 #include <filesystem>
 #include <memory>
@@ -225,9 +226,10 @@ TEST_F(DirSyncError, NewBlobDirectoryIsNotOpened) {
     EXPECT_NE(err_.find(dir_), std::string::npos) << err_;
 }
 
-// Some file systems cannot sync a directory and say so.
-TEST_F(DirSyncError, FileSystemWithoutDirectorySyncWorks) {
+// Some file systems cannot sync a directory and say so. The node says it once.
+TEST_F(DirSyncError, FileSystemWithoutDirectorySyncWorksWithAWarning) {
     g_dir_sync_error = EINVAL;
+    ::testing::internal::CaptureStderr();
     auto s = OpenLog();
     ASSERT_NE(s, nullptr) << err_;
     FillUntilCompacted(*s);
@@ -236,6 +238,9 @@ TEST_F(DirSyncError, FileSystemWithoutDirectorySyncWorks) {
     ASSERT_NE(b, nullptr) << err_;
     EXPECT_TRUE(PutBlob(*b, "x")) << err_;
     EXPECT_TRUE(b->Delete("t", "n", &err_)) << err_;
+    const std::string out = ::testing::internal::GetCapturedStderr();
+    EXPECT_NE(out.find("cannot sync directory " + dir_), std::string::npos) << out;
+    EXPECT_EQ(std::count(out.begin(), out.end(), '\n'), 1) << out;
 }
 
 }  // namespace

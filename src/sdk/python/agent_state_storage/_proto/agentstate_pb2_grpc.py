@@ -176,7 +176,9 @@ class AgentStateServicer(object):
     def PutBlob(self, request_iterator, context):
         """---- Blobs ---------------------------------------------------------------
         The first chunk carries tenant and name. The blob replaces any blob of
-        the same name only once the whole stream has arrived.
+        the same name only once the whole stream has arrived. After an error the
+        name may have the old blob or the new one. Sending the blob again settles
+        it, but also replaces what another client stored there in the meantime.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -196,7 +198,10 @@ class AgentStateServicer(object):
         raise NotImplementedError('Method not implemented!')
 
     def DeleteBlob(self, request, context):
-        """Missing associated documentation comment in .proto file."""
+        """After an error the blob may be gone or not. A second request settles it,
+        but also deletes what another client stored under the name in the meantime:
+        retry only when no one else writes it.
+        """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
