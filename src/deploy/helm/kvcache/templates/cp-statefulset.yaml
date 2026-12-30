@@ -22,12 +22,16 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
             - "--etcd-endpoints={{ include "kvcache.etcdEndpoints" . }}"
+            - "--grpc-listen=:7101"
+            - "--listen=:7100"
           env:
             - name: KVCACHE_ETCD_ENDPOINTS
               value: "{{ include "kvcache.etcdEndpoints" . }}"
           ports:
-            - { name: grpc, containerPort: 9090 }
-            - { name: metrics, containerPort: 8080 }
+            - { name: grpc, containerPort: 7101 }
+            - { name: metrics, containerPort: 7100 }
+          readinessProbe:
+            httpGet: { path: /readyz, port: metrics }
           resources: {{- toYaml .Values.controlPlane.resources | nindent 12 }}
 ---
 apiVersion: v1

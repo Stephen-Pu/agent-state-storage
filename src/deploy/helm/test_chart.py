@@ -19,13 +19,27 @@ def helm(*settings, release="rel", namespace="ns"):
     return subprocess.run(cmd, capture_output=True, text=True)
 
 
-def node_pod(*settings, **where):
-    """The pod spec of the node DaemonSet, rendered with `--set` settings."""
+def rendered(kind, *settings, **where):
     r = helm(PLAINTEXT, *settings, **where)
     assert r.returncode == 0, r.stderr
-    sets = [d for d in yaml.safe_load_all(r.stdout) if d and d["kind"] == "DaemonSet"]
+    return [d for d in yaml.safe_load_all(r.stdout) if d and d["kind"] == kind]
+
+
+def node_pod(*settings, **where):
+    """The pod spec of the node DaemonSet, rendered with `--set` settings."""
+    sets = rendered("DaemonSet", *settings, **where)
     assert len(sets) == 1, sets
     return sets[0]["spec"]["template"]["spec"]
+
+
+def cp_container():
+    sets = [d for d in rendered("StatefulSet") if d["metadata"]["name"] == "rel-cp"]
+    assert len(sets) == 1, sets
+    return sets[0]["spec"]["template"]["spec"]["containers"][0]
+
+
+def ports(container):
+    return {p["name"]: p["containerPort"] for p in container["ports"]}
 
 
 def state_dir(pod):
@@ -124,6 +138,30 @@ class Transport(unittest.TestCase):
         # `helm upgrade --reuse-values` keeps old values, without the new keys.
         err = self.refused("node.state=null", "node.allowPlaintext=null", "mtls=null")
         self.assertIn("node.allowPlaintext=true", err)
+
+
+class Ports(unittest.TestCase):
+    """The chart tells each program its ports, so both sides must agree."""
+
+    def test_node(self):
+        c = node_pod("node.state.enabled=false")["containers"][0]
+        self.assertEqual(ports(c), {"grpc": 7000, "metrics": 9090})
+        self.assertEqual(c["args"], ["--grpc-port", "7000", "--metrics-port", "9090"])
+
+    def test_control_plane(self):
+        c = cp_container()
+        self.assertEqual(ports(c), {"grpc": 7101, "metrics": 7100})
+        self.assertIn("--grpc-listen=:7101", c["args"])
+        self.assertIn("--listen=:7100", c["args"])
+
+    def test_control_plane_is_ready_once_it_has_reached_etcd(self):
+        probe = cp_container()["readinessProbe"]["httpGet"]
+        self.assertEqual((probe["path"], probe["port"]), ("/readyz", "metrics"))
+
+    def test_clients_keep_their_ports(self):
+        svc = next(s for s in rendered("Service") if s["metadata"]["name"] == "rel-cp")
+        self.assertEqual({p["name"]: (p["port"], p["targetPort"]) for p in svc["spec"]["ports"]},
+                         {"grpc": (9090, "grpc"), "metrics": (8080, "metrics")})
 
 
 if __name__ == "__main__":
