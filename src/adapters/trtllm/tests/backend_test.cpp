@@ -118,3 +118,27 @@ TEST(TrtLlmBackend, MoveLeavesSourceEmpty) {
     ASSERT_TRUE(got.has_value());
     EXPECT_EQ(got->size(), payload.size());
 }
+
+TEST(TrtLlmBackend, ValueOfAnyLength) {
+    TrtLlmKVCacheBackend kv("trtllm-tenant", "trtllm-length", kBytesPerToken);
+    for (uint32_t n : {16u, 33u, 40u, 47u}) {
+        const auto tokens  = Range(100 * n, 100 * n + n);
+        auto       payload = MakePayload(n * kBytesPerToken, static_cast<uint8_t>(n));
+        kv.Store(tokens, payload);
+        const auto got = kv.Retrieve(tokens);
+        payload.resize(n / kChunkTokens * kChunkBytes);
+        ASSERT_TRUE(got.has_value()) << n;
+        EXPECT_EQ(*got, payload) << n;
+    }
+}
+
+TEST(TrtLlmBackend, ValueOfAnotherLayoutIsAMiss) {
+    TrtLlmKVCacheBackend kv("trtllm-tenant", "trtllm-layout", kBytesPerToken);
+    for (std::size_t written_with : {kBytesPerToken / 2, kBytesPerToken * 2, kBytesPerToken + 5}) {
+        TrtLlmKVCacheBackend other("trtllm-tenant", "trtllm-layout", written_with);
+        const auto tokens = Range(9000, 9000 + 2 * kChunkTokens);
+        other.Store(tokens, MakePayload(tokens.size() * written_with, 1));
+        EXPECT_TRUE(other.Retrieve(tokens).has_value());
+        EXPECT_FALSE(kv.Retrieve(tokens).has_value()) << written_with;
+    }
+}

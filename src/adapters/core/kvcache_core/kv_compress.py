@@ -17,6 +17,9 @@ from __future__ import annotations
 import array
 from typing import Optional, Sequence
 
+from .connector import KVCacheError
+from .read_path import KV_E_NOT_FOUND
+
 
 def compress_store(cx, tokens: Sequence[int], kv_bytes: bytes,
                    bytes_per_token: int, *, bits: int = 8) -> None:
@@ -46,16 +49,22 @@ def compress_retrieve(cx, tokens: Sequence[int],
                       bytes_per_token: int) -> Optional[bytes]:
     """Look up ``tokens``, fetch the variable-size compressed blob (sized via
     ``stored_bytes``), decode it, and return the matched-prefix KV bytes.
-    ``None`` on miss. Lossy reconstruction."""
+    ``None`` on a miss, which includes a value of another layout and one that has
+    been evicted since the lookup. Lossy reconstruction."""
     hit = cx.lookup(tokens)
     if hit is None:
         return None
-    matched = int(hit.matched_tokens)
-    stored = cx.stored_bytes(hit.handle)
-    buf = bytearray(stored)
-    cid = cx.fetch(hit.handle, buf)
-    cx.wait(cid)
-    cx.release(hit.handle)
-    floats, _shape = cx.decompress_kv(bytes(buf))
+    try:
+        buf = bytearray(cx.stored_bytes(hit.handle))
+        cx.wait(cx.fetch(hit.handle, buf))
+    except KVCacheError as e:
+        if e.status == KV_E_NOT_FOUND:
+            return None
+        raise
+    finally:
+        cx.release(hit.handle)
+    floats, (n_tokens, elems) = cx.decompress_kv(bytes(buf))
+    if elems * 4 != bytes_per_token or n_tokens < hit.matched_tokens:
+        return None
     out = array.array("f", floats).tobytes()
-    return out[:matched * bytes_per_token]
+    return out[:hit.matched_tokens * bytes_per_token]

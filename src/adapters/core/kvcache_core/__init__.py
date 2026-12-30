@@ -11,6 +11,7 @@ from .connector import (
     ReserveResult,
 )
 from .kv_compress import compress_retrieve, compress_store
+from .read_path import retrieve
 
 __all__ = [
     "KVCacheConnector",
@@ -19,4 +20,5 @@ __all__ = [
     "ReserveResult",
     "compress_retrieve",
     "compress_store",
+    "retrieve",
 ]

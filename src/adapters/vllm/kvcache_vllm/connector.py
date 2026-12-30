@@ -131,9 +131,18 @@ class VllmKVConnector:
 
         On miss returns 0. On hit, the connector remembers the
         Core ABI handle so a later ``start_load_kv`` can Fetch the
-        bytes without re-doing the Lookup.
+        bytes without re-doing the Lookup. vLLM may ask more than once for the
+        same request; the last answer counts.
         """
         result = self._cx.lookup(token_ids)
+        self.release(request_id)
+        # Only a value that has exactly the matched tokens can be loaded: the
+        # order of its bytes is up to the engine, so it cannot be cut.
+        if result is not None and not self._compress and (
+                self._cx.stored_bytes(result.handle)
+                != result.matched_tokens * self._bytes_per_token):
+            self._cx.release(result.handle)
+            result = None
         if result is None:
             self._reqs[request_id] = _RequestEntry()
             return 0
@@ -191,7 +200,7 @@ class VllmKVConnector:
             entry.comp_buf = bytearray(stored)
             entry.dst_buffer = dst_buffer
             return self._cx.fetch(entry.handle, entry.comp_buf)
-        return self._cx.fetch(entry.handle, dst_buffer)
+        return self._cx.fetch(entry.handle, memoryview(dst_buffer)[:n_bytes])
 
     def wait_for_layer_load(self, request_id: str,
                              completion_id: int,
