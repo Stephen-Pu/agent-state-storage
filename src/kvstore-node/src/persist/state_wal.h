@@ -46,7 +46,9 @@ class StateWal {
 
     // Append a PUT record, fsync, then update the in-memory map. Returns false
     // (and sets *err) if the write or fsync fails; on failure the map is NOT
-    // updated (caller must treat the entry as not persisted).
+    // updated (caller must treat the entry as not persisted). If the remains of
+    // a failed append cannot be removed, every later Append fails until the log
+    // is reopened.
     bool Append(const tier::DramKey& key, const common::StateIdentity& id,
                 const uint8_t* data, std::size_t n, std::string* err);
 
@@ -59,6 +61,7 @@ class StateWal {
     StateWal() = default;
 
     int                                                          fd_ = -1;
+    bool                                                         broken_ = false;
     mutable std::mutex                                           mu_;
     std::unordered_map<tier::DramKey, std::vector<uint8_t>,
                        tier::DramKeyHash>                        map_;

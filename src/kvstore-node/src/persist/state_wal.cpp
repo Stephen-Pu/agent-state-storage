@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstring>
 
+#include "persist/append_record.h"
 #include "persist/read_file.h"
 
 namespace kvcache::node::persist {
@@ -117,13 +118,10 @@ StateWal::~StateWal() {
 }
 
 // On a failed write/fsync below, Append returns false without touching the
-// in-memory map — the caller must treat the entry as not persisted. Any
-// stray partial bytes left on disk are not cleaned up mid-process; they
-// self-heal via torn-tail truncation the next time Open() replays the file.
-// Note that after an fsync failure the on-disk state is undefined per
-// standard WAL semantics (the OS/filesystem gives no guarantee about which
-// bytes made it to stable storage), so a subsequent Open() may or may not
-// end up replaying this particular record.
+// in-memory map — the caller must treat the entry as not persisted.
+// AppendRecord cuts the failed record off the file, so later appends stay
+// readable. A crash right after an fsync failure can still leave that record
+// on disk (the cut itself is not synced), so Open() may replay it.
 bool StateWal::Append(const tier::DramKey& key, const common::StateIdentity& id,
                       const uint8_t* data, std::size_t n, std::string* err) {
     std::lock_guard<std::mutex> lk(mu_);
@@ -146,13 +144,8 @@ bool StateWal::Append(const tier::DramKey& key, const common::StateIdentity& id,
     const uint32_t crc = Crc32(rec.data() + 4, rec.size() - 4);  // [op .. blob]
     PutU32(rec, crc);
 
-    const ssize_t w = ::write(fd_, rec.data(), rec.size());
-    if (w != static_cast<ssize_t>(rec.size())) {
-        if (err) *err = std::string("state_wal write: ") + std::strerror(errno);
-        return false;
-    }
-    if (::fsync(fd_) != 0) {
-        if (err) *err = std::string("state_wal fsync: ") + std::strerror(errno);
+    if (!AppendRecord(fd_, rec.data(), rec.size(), ::fsync, &broken_, err)) {
+        if (err) *err = "state_wal " + *err;
         return false;
     }
     map_[key].assign(data, data + n);  // durable now → safe to index

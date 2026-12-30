@@ -67,7 +67,8 @@ class OrderedLogStore {
     OrderedLogStore& operator=(const OrderedLogStore&) = delete;
 
     // Apply the batch atomically. On a write or fsync failure returns false
-    // with *err set and leaves the map unchanged.
+    // with *err set and leaves the map unchanged. If the remains of a failed
+    // write cannot be removed, every later Apply fails until the log is reopened.
     bool Apply(const std::vector<Mutation>& batch, std::string* err);
 
     std::optional<std::string> Get(const std::string& key) const;
@@ -95,6 +96,7 @@ class OrderedLogStore {
     std::map<std::string, std::string> map_;
     std::string                        path_;
     int                                fd_                = -1;
+    bool                               broken_            = false;
     std::size_t                        log_bytes_         = 0;
     std::size_t                        live_bytes_        = 0;
     std::size_t                        compact_min_bytes_ = kDefaultCompactMinBytes;

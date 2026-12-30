@@ -44,6 +44,7 @@
 #include <mutex>
 #include <span>
 #include <string>
+#include <vector>
 
 #include "prefix/art_index.h"
 
@@ -110,6 +111,7 @@ class ArtWal {
    private:
     ArtWal() = default;
 
+    bool AppendLocked(const std::vector<uint8_t>& rec, std::string* err);
     bool AppendInsertLocked(std::span<const ChunkHash> path,
                               const LeafData& leaf, std::string* err);
     bool AppendRemoveLocked(std::span<const ChunkHash> path, std::string* err);
@@ -118,6 +120,7 @@ class ArtWal {
     std::unique_ptr<ArtIndex> art_;
     mutable std::mutex        mu_;          // serialises mutators + Checkpoint
     int                       wal_fd_ = -1;
+    bool                      broken_ = false;  // see persist::AppendRecord
     std::size_t               records_replayed_ = 0;
     std::size_t               wal_records_      = 0;
 };
