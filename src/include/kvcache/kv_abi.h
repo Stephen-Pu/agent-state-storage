@@ -294,6 +294,11 @@ int kv_import_remote_mr(kv_ctx_t*      ctx,
                         size_t         len,
                         uint32_t*      out_mr_key);
 
+/* Forget a region from kv_import_remote_mr, which otherwise stays until the
+ * process ends. A key of a region in this process is left alone: with the
+ * loopback backend, kv_import_remote_mr returns the key that its owner uses. */
+int kv_forget_remote_mr(kv_ctx_t* ctx, uint32_t mr_key);
+
 /* Register a local memory region with the ctx's NIXL backend.
  * Engines typically register a long-lived fetch destination buffer
  * once at startup and pass the resulting key in

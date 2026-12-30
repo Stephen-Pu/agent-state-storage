@@ -850,14 +850,18 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
     // use the resulting local key as dst.mr_key. The legacy in-process
     // path (dst_iova + dst_mr_key) stays the fallback so existing
     // callers keep working.
+    struct Imported {
+        kv_ctx_t* ctx;
+        uint32_t  key = 0;
+        ~Imported() { if (key != 0) kv_forget_remote_mr(ctx, key); }
+    } imported{ctx};
     const std::string& rmd = request->dst_remote_mr_descriptor();
     if (!rmd.empty()) {
-        uint32_t imported = 0;
         int rc = kv_import_remote_mr(ctx,
                                        reinterpret_cast<const uint8_t*>(rmd.data()),
-                                       rmd.size(), &imported);
+                                       rmd.size(), &imported.key);
         if (rc != KV_OK) return ToGrpcStatus(rc, "kv_import_remote_mr");
-        dst.mr_key = imported;
+        dst.mr_key = imported.key;
     }
 
     // The proto carries `repeated Range ranges`; the C ABI takes a flat

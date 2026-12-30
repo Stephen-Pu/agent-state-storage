@@ -488,6 +488,22 @@ TEST_F(NodeDataFixture, FetchAcceptsRemoteMrDescriptor) {
     auto fs = stub_->Fetch(&fctx, freq, &fresp);
     EXPECT_TRUE(fs.ok()) << fs.error_message();
 
+    // One of a buffer in this process: the node must leave it registered.
+    uint32_t key = 0;
+    ASSERT_EQ(kv_register_local_mr(ctx_, dst_buf.data(), dst_buf.size(), &key), KV_OK);
+    std::string desc(64, '\0');
+    std::size_t desc_len = 0;
+    ASSERT_EQ(kv_export_mr(ctx_, key, reinterpret_cast<uint8_t*>(desc.data()), desc.size(),
+                           &desc_len), KV_OK);
+    desc.resize(desc_len);
+    for (int i = 0; i < 2; ++i) {
+        ::grpc::ClientContext        c;
+        kvcache::proto::FetchRequest q = freq;
+        q.set_dst_remote_mr_descriptor(desc);
+        EXPECT_TRUE(stub_->Fetch(&c, q, &fresp).ok()) << i;
+    }
+    EXPECT_EQ(kv_unregister_local_mr(ctx_, key), KV_OK);
+
     // A malformed descriptor must surface as an error, not a crash —
     // proves the handler actually parses the field.
     ::grpc::ClientContext fctx2;

@@ -394,3 +394,83 @@ TEST(CrossProcessPull, FetchPushesBytesToEngine) {
     svc.reset();
     kv_ctx_close(ctx);
 }
+
+// The node learns where the reader wants the bytes, and forgets it afterwards.
+TEST(CrossProcessPull, FetchKeepsNothingOfTheReader) {
+    ASSERT_EQ(::setenv("KVCACHE_NIXL_BACKEND",   "tcp",       1), 0);
+    ASSERT_EQ(::setenv("KVCACHE_NIXL_BIND_HOST", "127.0.0.1", 1), 0);
+    kv_ctx_config_t cfg{};
+    cfg.abi_version = KVCACHE_ABI_VERSION;
+    cfg.tenant_id   = "forget-tenant";
+    cfg.model_id    = "forget-model";
+    kv_ctx_t* ctx = nullptr;
+    ASSERT_EQ(kv_ctx_open(&cfg, &ctx), KV_OK);
+    NodeDataServiceImpl svc(ctx);
+
+    constexpr std::size_t kBytes = 4096;
+    const auto            tokens = RangeTokens(90000, 32);
+    kvcache::proto::ReserveRequest  rreq;
+    kvcache::proto::ReserveResponse rresp;
+    *rreq.mutable_locator() = BuildLocator("forget-tenant", 7, tokens);
+    rreq.set_bytes(kBytes);
+    ASSERT_TRUE(svc.Reserve(nullptr, &rreq, &rresp).ok());
+    std::memset(reinterpret_cast<void*>(rresp.slot_iova()), 1, kBytes);
+    kvcache::proto::PublishRequest  preq;
+    kvcache::proto::PublishResponse presp;
+    preq.set_server_handle(rresp.server_handle());
+    preq.set_watermark(kBytes);
+    ASSERT_TRUE(svc.Publish(nullptr, &preq, &presp).ok());
+    kvcache::proto::SealRequest  sreq;
+    kvcache::proto::SealResponse sresp;
+    sreq.set_server_handle(rresp.server_handle());
+    for (uint32_t t : tokens) sreq.add_tokens(t);
+    ASSERT_TRUE(svc.Seal(nullptr, &sreq, &sresp).ok());
+    kvcache::proto::LookupRequest  lreq;
+    kvcache::proto::LookupResponse lresp;
+    lreq.set_tenant_id("forget-tenant");
+    lreq.set_model_id_hash(7);
+    for (uint32_t t : tokens) lreq.add_tokens(t);
+    ASSERT_TRUE(svc.Lookup(nullptr, &lreq, &lresp).ok());
+    ASSERT_TRUE(lresp.hit());
+
+    BackendOptions bo;
+    bo.name      = "tcp";
+    bo.bind_host = "127.0.0.1";
+    std::string          err;
+    auto                 reader = CreateBackend(bo, &err);
+    std::vector<uint8_t> got(kBytes);
+    RemoteMrDescriptor   here;
+    ASSERT_NE(reader, nullptr) << err;
+    ASSERT_TRUE(reader->ExportMr(reader->RegisterRegion(got.data(), kBytes, &err), &here, &err));
+
+    // Keys count up, so everything the calls register is between these two.
+    const auto next_key = [&] {
+        uint8_t  byte = 0;
+        uint32_t key  = 0;
+        EXPECT_EQ(kv_register_local_mr(ctx, &byte, 1, &key), KV_OK);
+        EXPECT_EQ(kv_unregister_local_mr(ctx, key), KV_OK);
+        return key;
+    };
+    const uint32_t               first = next_key() + 1;
+    kvcache::proto::FetchRequest freq;
+    freq.set_server_handle(lresp.server_handle());
+    freq.set_dst_iova(1);
+    freq.set_dst_remote_mr_descriptor(std::string(here.opaque.begin(), here.opaque.end()));
+    for (const std::size_t room : {kBytes, kBytes - 1}) {  // the second is refused
+        kvcache::proto::FetchResponse fresp;
+        freq.set_dst_bytes(room);
+        EXPECT_EQ(svc.Fetch(nullptr, &freq, &fresp).ok(), room == kBytes);
+    }
+    EXPECT_EQ(got, std::vector<uint8_t>(kBytes, 1));
+    const uint32_t end = next_key();
+    ASSERT_GE(end, first + 2);
+    for (uint32_t key = first; key < end; ++key) {
+        kv_buffer_desc_t dst{};
+        dst.addr   = got.data();
+        dst.len    = kBytes;
+        dst.mr_key = key;
+        kv_completion_t done = 0;
+        EXPECT_NE(kv_fetch(ctx, lresp.server_handle(), nullptr, 0, dst, &done), KV_OK) << key;
+    }
+    kv_ctx_close(ctx);
+}
