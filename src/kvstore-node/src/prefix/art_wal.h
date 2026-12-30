@@ -82,6 +82,8 @@ class ArtWal {
                                     std::unique_ptr<LeafData> leaf,
                                     std::string* err = nullptr);
 
+    // False if there was no such entry. If only the log could not be written,
+    // it is true and *err is set.
     bool Remove(std::span<const ChunkHash> path,
                  std::string* err = nullptr, const LeafData* only = nullptr);
 

@@ -3,8 +3,17 @@
 
 #include <gtest/gtest.h>
 
+#include <sys/resource.h>
+#include <unistd.h>
+
+#include <chrono>
+#include <csignal>
 #include <cstring>
+#include <filesystem>
+#include <map>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "kvcache/kv_errors.h"
@@ -17,8 +26,9 @@ constexpr std::size_t kBytes = 4096;
 class KvEntries : public ::testing::Test {
    protected:
     // Memory for `values` values; a new one may use a quarter of it.
-    void Start(std::size_t values) {
+    void Start(std::size_t values, const std::string& index_log = "") {
         HeadlessNode::Options o;
+        o.art_wal_path             = index_log;
         o.tier.pinned.pool_bytes   = 64 * kBytes;
         o.tier.pinned.slot_bytes   = kBytes;
         o.tier.pinned.use_mlock    = false;
@@ -137,5 +147,116 @@ TEST_F(KvEntries, RangesOfAPrefixAreDifferentData) {
     ASSERT_EQ(Write(upper, 100, 2), KV_OK);
     ASSERT_EQ(Write(Locator(0xA1, 6), 200, 3), KV_OK);
     EXPECT_EQ(Read(Find(0xA1, 100)), 2);
+}
+
+// Memory for a few values, so many are evicted while they are being written.
+TEST_F(KvEntries, NoneIsLeftWithoutData) {
+    Start(4);
+    constexpr uint32_t       kThreads = 8, kEach = 2000;
+    std::vector<std::thread> writers;
+    for (uint32_t t = 0; t < kThreads; ++t) {
+        writers.emplace_back([&, t] {
+            for (uint32_t id = t * kEach; id < (t + 1) * kEach; ++id) {
+                EXPECT_EQ(Write(Locator(0xA1, id), 1000 * (id + 1), 1), KV_OK);
+            }
+        });
+    }
+    for (auto& w : writers) w.join();
+    int found = 0, empty = 0;
+    for (uint32_t id = 0; id < kThreads * kEach; ++id) {
+        const auto h = Find(0xA1, 1000 * (id + 1));
+        if (!h) continue;
+        ++found;
+        if (Read(h) < 0) ++empty;
+        node_->Release(h);
+    }
+    EXPECT_GT(found, 0);
+    EXPECT_EQ(empty, 0) << "of " << found << " entries";
+}
+
+// Routing goes by these events, so they must add up to what is there.
+TEST_F(KvEntries, EventsTellWhatIsThere) {
+    Start(4);
+    struct Seen {
+        std::mutex              mu;
+        std::map<uint32_t, int> there;
+        int                     before_add = 0;
+    } seen;
+    const auto sub = node_->SubscribeEvents(
+        [](const kv_event_t* e, void* user) {
+            auto&           s = *static_cast<Seen*>(user);
+            std::lock_guard lk(s.mu);
+            uint32_t        id;
+            std::memcpy(&id, e->locator.prefix_hash, sizeof(id));
+            if (e->type == KV_EVENT_ADD) ++s.there[id];
+            if (e->type == KV_EVENT_EVICT && --s.there[id] < 0) ++s.before_add;
+        },
+        &seen);
+    constexpr uint32_t       kThreads = 8, kEach = 100;
+    std::vector<std::thread> writers;
+    for (uint32_t t = 0; t < kThreads; ++t) {
+        writers.emplace_back([&, t] {
+            for (uint32_t id = t * kEach; id < (t + 1) * kEach; ++id) {
+                Write(Locator(0xA1, id), 1000 * (id + 1), 1);
+                std::this_thread::sleep_for(std::chrono::microseconds(100));
+            }
+        });
+    }
+    for (auto& w : writers) w.join();
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    node_->UnsubscribeEvents(sub);
+    EXPECT_EQ(seen.before_add, 0);
+    for (uint32_t id = 0; id < kThreads * kEach; ++id) {
+        const auto h = Find(0xA1, 1000 * (id + 1));
+        EXPECT_EQ(seen.there[id], h ? 1 : 0) << id;
+        if (h) node_->Release(h);
+    }
+}
+
+// A write that failed must not be readable, not even through an older entry.
+TEST_F(KvEntries, FailedWriteCannotBeRead) {
+    const auto log = std::filesystem::temp_directory_path() /
+                     ("kv_entries_" + std::to_string(::getpid()) + ".wal");
+    std::filesystem::remove(log);
+    Start(64, log.string());
+    ASSERT_EQ(Write(Locator(0xA1, 5), 100, 1), KV_OK);
+    const auto h = Find(0xA1, 100);
+    ASSERT_EQ(Read(h), 1);
+
+    struct rlimit before {};
+    ASSERT_EQ(::getrlimit(RLIMIT_FSIZE, &before), 0);
+    const auto    old_handler = std::signal(SIGXFSZ, SIG_IGN);
+    struct rlimit full        = before;
+    full.rlim_cur             = std::filesystem::file_size(log);  // no byte more
+    ASSERT_EQ(::setrlimit(RLIMIT_FSIZE, &full), 0);
+    const int again = Write(Locator(0xA1, 5), 100, 2);
+    const int other = Write(Locator(0xA1, 6), 5000, 3);
+    ::setrlimit(RLIMIT_FSIZE, &before);
+    std::signal(SIGXFSZ, old_handler);
+
+    EXPECT_NE(again, KV_OK);
+    EXPECT_NE(other, KV_OK);
+    EXPECT_NE(Read(h), 2);
+    EXPECT_EQ(Find(0xA1, 5000), 0u);
+    if (const auto now = Find(0xA1, 100)) EXPECT_EQ(Read(now), 1);
+    HeadlessNode::ReplicaChunk copy;
+    EXPECT_NE(node_->ReplicaFetch(Locator(0xA1, 6), &copy), KV_OK);
+
+    EXPECT_EQ(Write(Locator(0xA1, 5), 100, 4), KV_OK) << "works again afterwards";
+    EXPECT_EQ(Read(Find(0xA1, 100)), 4);
+    HeadlessNode::Shutdown();
+    std::filesystem::remove(log);
+}
+
+// Nothing was written, so there is nothing to find.
+TEST_F(KvEntries, EmptyWriteLeavesNoEntry) {
+    Start(64);
+    const auto       l = Locator(0xA1, 5);
+    kv_handle_t      h = 0;
+    kv_buffer_desc_t slot{};
+    ASSERT_EQ(node_->Reserve(&l, kBytes, 0xA1, 77, &h, &slot), KV_OK);
+    const auto tokens = Tokens(100);
+    node_->Seal(h, tokens.data(), tokens.size());
+    EXPECT_EQ(Find(0xA1, 100), 0u);
 }
 }  // namespace

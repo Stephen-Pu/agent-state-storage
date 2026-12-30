@@ -228,8 +228,8 @@ int kv_seal(kv_ctx_t* ctx,
             const uint32_t* tokens, size_t n_tokens);
 
 /*
- * kv_release — drop the caller's reference. The owning node decrements the
- * per-node refcount; the chunk becomes eviction-eligible at refcount 0.
+ * kv_release — give a handle back. A handle does not keep the data: it can be
+ * evicted at any time, and kv_fetch then returns KV_E_NOT_FOUND.
  */
 int kv_release(kv_ctx_t* ctx, kv_handle_t handle);
 

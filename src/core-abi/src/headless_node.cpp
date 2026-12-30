@@ -168,16 +168,7 @@ kv_handle_t HeadlessNode::FirstHandle() {
     return (r >> 2) + 1;  // never 0, and never runs into the end
 }
 
-HeadlessNode::~HeadlessNode() {
-    // Stop the sweeper first; everything below may otherwise be torn
-    // down while SweeperLoop is mid-iteration.
-    {
-        std::lock_guard lk(mu_defer_);
-        sweeper_stop_ = true;
-    }
-    defer_cv_.notify_all();
-    if (sweeper_.joinable()) sweeper_.join();
-}
+HeadlessNode::~HeadlessNode() = default;
 
 bool HeadlessNode::Init(const Options& opts, std::string* err) {
     // Phase M-4 — build the NIXL backend FIRST so we can hand its
@@ -308,8 +299,6 @@ bool HeadlessNode::Init(const Options& opts, std::string* err) {
     }
 
     events_  = std::make_unique<node::prefix::EventStream>();
-    // Phase G-2 — start the refcount-deferred eviction sweeper.
-    sweeper_ = std::thread([this] { SweeperLoop(); });
     // The PriorityScheduler lives inside NixlWrapper (Phase E-2); the
     // backend was constructed above so the pinned tier could register
     // its pool with it.
@@ -361,10 +350,6 @@ int HeadlessNode::Lookup(const char* /*tenant_id*/,
     }
     span.SetAttribute("kv.hit", true);
     span.SetAttribute("kv.matched_tokens", static_cast<int64_t>(r.matched_tokens));
-
-    // Acquire a hold on the leaf for the caller. Race-safe: if the evictor
-    // got there first refcount is zero and we miss.
-    if (!r.leaf->refcount.TryAcquireIfNonZero()) return KV_E_NOT_FOUND;
 
     *out_meta = r.leaf->locator;
     *out_matched_tokens = r.matched_tokens;
@@ -613,9 +598,10 @@ int HeadlessNode::Wait(kv_completion_t /*cid*/, uint32_t /*timeout_ms*/) {
 // `chunk_path` (either computed from tokens by Seal(), or received from the
 // primary via ReplicaFetch() by SealByChunkPath()). This method performs:
 //   1. DRAM staging of the slot bytes.
-//   2. evict_index_ update (Phase G-1).
-//   3. ART insert + KV_EVENT_ADD publish (or RocksDB-backed path).
-//   4. Slot cleanup (wm_->Drop, buffers_->Release, handles_.erase).
+//   2. ART insert (or RocksDB-backed path).
+//   3. evict_index_ update (Phase G-1) + KV_EVENT_ADD publish.
+//   4. A look whether the bytes are still there.
+//   5. Slot cleanup (wm_->Drop, buffers_->Release, handles_.erase).
 //
 // Must be called WITHOUT mu_ held. Acquires mu_evict_ and mu_ internally at
 // the correct points.
@@ -666,8 +652,8 @@ int HeadlessNode::SealCommit(
     // T2. We don't have a structured KV layout in MVP — the bytes are just
     // the engine's opaque payload up to the watermark.
     const uint64_t watermark = wm_->Read(st.ingest_handle);
+    const auto     key       = LocatorContentKey(st.locator);
     if (watermark > 0) {
-        auto key = LocatorContentKey(st.locator);
         tm_->StageToDram(key, static_cast<const uint8_t*>(slot->addr),
                          static_cast<std::size_t>(watermark));
     }
@@ -681,15 +667,6 @@ int HeadlessNode::SealCommit(
     req.locator                = st.locator;
     req.chunk_path             = chunk_path;
     req.tier_residency_bitmap  = 1u << 3;  // DRAM bit
-
-    // Phase G-1 — remember the (DramKey -> chunk_path) mapping so the
-    // tier-side evictor can prune the matching ART leaf when these
-    // bytes get evicted. Recorded eagerly under our own lock; both
-    // headless branches below feed the same map.
-    {
-        std::lock_guard lk(mu_evict_);
-        evict_index_[LocatorContentKey(st.locator)] = chunk_path;
-    }
 
     // The SealCommitter requires RocksDB; in headless mode we may not have
     // it, so wire a no-op short-circuit when rocks_ is null.
@@ -722,6 +699,12 @@ int HeadlessNode::SealCommit(
             // release the slot below — fall through to the cleanup tail.
             seal_rc = KV_E_INTERNAL;
         } else {
+            // Phase G-1 — remember the (DramKey -> chunk_path) mapping so
+            // the tier-side evictor can prune the matching ART leaf when
+            // these bytes get evicted. The evictor needs it, so its EVICT
+            // cannot come before this ADD.
+            std::lock_guard lk(mu_evict_);
+            evict_index_[key] = chunk_path;
             node::prefix::Event ev{};
             ev.type    = node::prefix::EventType::Add;
             // TODO(A9 gRPC follow-on): stamp the TRUE resident tier here.
@@ -736,7 +719,17 @@ int HeadlessNode::SealCommit(
     } else {
         auto r = committer.Commit(req);
         if (!r.ok) seal_rc = KV_E_INTERNAL;
+        else {
+            std::lock_guard lk(mu_evict_);
+            evict_index_[key] = chunk_path;
+        }
     }
+    // A failed write must not be readable, also not through an older entry
+    // for the same data.
+    if (seal_rc != KV_OK) tm_->EraseDram(key);
+    // If the data went before the mapping was there, nobody has removed the
+    // entry.
+    if (!tm_->PeekDram(key).data) OnDramEvict(key);
     // Single cleanup tail — runs whether the ART insert succeeded or not.
     wm_->Drop(st.ingest_handle);
     buffers_->Release(st.ingest_handle);
@@ -886,15 +879,6 @@ int HeadlessNode::Release(kv_handle_t handle) {
         // so a Prometheus scrape that arrives between Release and
         // the next Reserve sees the freed capacity.
         BumpPinnedTierGauges(tm_.get());
-    } else if (st.kind == HandleKind::kRead && st.leaf) {
-        st.leaf->refcount.Release();
-        // Phase G-2 — releasing a reader may unblock a deferred
-        // eviction.
-        {
-            std::lock_guard lk(mu_defer_);
-            sweep_due_ = true;
-        }
-        defer_cv_.notify_one();
     }
     return KV_OK;
 }
@@ -970,14 +954,12 @@ void HeadlessNode::UnsubscribeEvents(SubscriptionId id) {
 }
 
 // ---------------------------------------------------------------------------
-// DRAM-eviction bridge (Phase G-1 → G-2)
+// DRAM-eviction bridge (Phase G-1)
 // ---------------------------------------------------------------------------
 //
-// G-1 wired DramTier evictions to ART pruning. G-2 makes the pruning
-// refcount-aware: if a leaf has live Lookup-acquired holders
-// (refcount > 1), we cannot Remove from ART without leaving dangling
-// kv_handle_ts behind — so the path is queued and a background
-// sweeper retries until TryEvict succeeds (or the leaf is replaced).
+// The entry leaves the index together with its data, so that a lookup does
+// not promise what a fetch cannot give. Whoever holds a handle to it keeps
+// the entry, but not the data.
 //
 // Fires synchronously inside DramTier::EvictToFit (DramTier's mutex
 // is held). Constraint: never touch tm_ from here.
@@ -990,86 +972,23 @@ void HeadlessNode::OnDramEvict(const node::tier::DramKey& key) {
         path = std::move(it->second);
         evict_index_.erase(it);
     }
-    if (path.empty()) return;
-
-    auto leaf = LeafAt({path.data(), path.size()});
+    std::shared_ptr<node::prefix::LeafData> leaf;
+    {
+        const node::prefix::ArtIndex& art = art_wal_ ? art_wal_->art() : *art_;
+        auto                          g   = art.EnterRead();
+        if (auto* p = art.LookupByPath(path, g)) leaf = p->shared_from_this();
+    }
     // Another range of the prefix may be there by now, with data of its own.
     if (!leaf || !(LocatorContentKey(leaf->locator) == key)) return;
-    if (TryEvictNow({path.data(), path.size()}, *leaf)) return;
-
-    // Couldn't claim — there are outstanding holders. Queue for the
-    // sweeper; record the leaf so the sweeper can recognise "leaf
-    // replaced" vs "still the same leaf, still has holders".
-    DeferredEvict entry;
-    entry.path    = std::move(path);
-    entry.locator = leaf->locator;
-    entry.leaf    = std::move(leaf);
-    {
-        std::lock_guard lk(mu_defer_);
-        deferred_evicts_.push_back(std::move(entry));
-        sweep_due_ = true;  // the reader may have let go in the meantime
-    }
-    defer_cv_.notify_one();
-}
-
-std::shared_ptr<node::prefix::LeafData> HeadlessNode::LeafAt(
-    std::span<const node::prefix::ChunkHash> path) const {
-    const node::prefix::ArtIndex& art_ref = art_wal_ ? art_wal_->art() : *art_;
-    auto  g    = art_ref.EnterRead();
-    auto* leaf = art_ref.LookupByPath(path, g);
-    return leaf ? leaf->shared_from_this() : nullptr;
-}
-
-bool HeadlessNode::TryEvictNow(
-    std::span<const node::prefix::ChunkHash> path, node::prefix::LeafData& leaf) {
-    // Atomic claim: only proceed if no Lookup-acquired holders. From this
-    // point on a racing Lookup that wants this leaf will see refcount == 0
-    // and bail via TryAcquireIfNonZero.
-    if (!leaf.refcount.TryEvict()) return false;
-    const bool removed = art_wal_ ? art_wal_->Remove(path, nullptr, &leaf)
-                                  : art_->Remove(path, &leaf);
+    // Only this entry: a newer one may take its place at any moment.
+    const bool removed = art_wal_ ? art_wal_->Remove(path, nullptr, leaf.get())
+                                  : art_->Remove(path, leaf.get());
     if (removed && events_) {
         node::prefix::Event ev{};
         ev.type    = node::prefix::EventType::Evict;
         ev.tier    = node::prefix::Tier::Dram;
-        ev.locator = leaf.locator;
+        ev.locator = leaf->locator;
         events_->Publish(ev);
-    }
-    return true;
-}
-
-// Sweeper: when a reader has let go of an entry, walk the deferred queue and
-// retry each entry's TryEvictNow. Drop entries whose leaf was already replaced.
-void HeadlessNode::SweeperLoop() {
-    // Many readers may let go at once; one pass is enough for all of them.
-    constexpr auto kPause = std::chrono::milliseconds(50);
-    std::unique_lock<std::mutex> lk(mu_defer_);
-    while (true) {
-        defer_cv_.wait(lk, [&] {
-            return sweeper_stop_ || (sweep_due_ && !deferred_evicts_.empty());
-        });
-        if (sweeper_stop_) return;
-        sweep_due_ = false;
-        // Move the current queue out so we don't hold mu_defer_ across
-        // ART ops. Anything we can't evict this pass gets re-queued.
-        std::vector<DeferredEvict> work;
-        work.swap(deferred_evicts_);
-        lk.unlock();
-
-        std::vector<DeferredEvict> still_pending;
-        still_pending.reserve(work.size());
-        for (auto& e : work) {
-            // If the leaf at path is no longer the one we deferred, a
-            // fresh Seal replaced it — drop entry.
-            if (LeafAt({e.path.data(), e.path.size()}) != e.leaf) continue;
-
-            if (!TryEvictNow({e.path.data(), e.path.size()}, *e.leaf)) {
-                still_pending.push_back(std::move(e));
-            }
-        }
-        lk.lock();
-        for (auto& e : still_pending) deferred_evicts_.push_back(std::move(e));
-        defer_cv_.wait_for(lk, kPause, [&] { return sweeper_stop_; });
     }
 }
 

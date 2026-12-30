@@ -13,7 +13,6 @@
 
 #include <atomic>
 #include <cstring>
-#include <ctime>
 #include <memory>
 #include <string>
 #include <chrono>
@@ -662,10 +661,7 @@ TEST_F(NodeDataFixture, DramEvictionPrunesArtLeaf) {
         return {};
     };
 
-    // Lookup helper that returns the server_handle on a hit (for
-    // explicit Release later — leaking the handle would keep the
-    // leaf's refcount above baseline and G-2 would correctly refuse
-    // to evict it).
+    // Returns the server_handle on a hit, otherwise 0.
     auto lookup_handle = [&](uint32_t lo) -> uint64_t {
         ::grpc::ClientContext lctx;
         kvcache::proto::LookupRequest lreq;
@@ -699,36 +695,18 @@ TEST_F(NodeDataFixture, DramEvictionPrunesArtLeaf) {
         ASSERT_EQ(seal_prefix(lo), "") << "seal #" << i << " failed";
     }
 
-    // Phase G-2: with the canary still pinned by `canary_h` the
-    // sweeper must NOT evict it — Lookup keeps hitting. We probe
-    // with lookup+immediate-release so the probe itself doesn't bump
-    // the long-term refcount.
-    auto probe_hit = [&]() -> bool {
-        uint64_t h = lookup_handle(canary_lo);
-        if (h) { release_handle(h); return true; }
-        return false;
-    };
-    EXPECT_TRUE(probe_hit())
-        << "G-2: canary with live holder must not be evicted yet";
-
-    // Nothing can be done about it until somebody lets go of an entry.
-    const std::clock_t cpu = std::clock();
-    std::this_thread::sleep_for(std::chrono::milliseconds(500));
-    EXPECT_LT(static_cast<double>(std::clock() - cpu) / CLOCKS_PER_SEC, 0.2)
-        << "the sweeper keeps a CPU busy while it waits";
-
-    // Drop the only long-term hold. The sweeper wakes on Release and
-    // the next tick claims the leaf.
+    // Its data has gone, so nobody may be told that it is there, whoever
+    // still holds a handle to it.
+    EXPECT_EQ(lookup_handle(canary_lo), 0u);
+    std::vector<uint8_t>          dst(kBytesPerSeal);
+    ::grpc::ClientContext         fctx;
+    kvcache::proto::FetchRequest  freq;
+    kvcache::proto::FetchResponse fresp;
+    freq.set_server_handle(canary_h);
+    freq.set_dst_iova(reinterpret_cast<uint64_t>(dst.data()));
+    freq.set_dst_bytes(dst.size());
+    EXPECT_EQ(stub_->Fetch(&fctx, freq, &fresp).error_code(), ::grpc::StatusCode::NOT_FOUND);
     release_handle(canary_h);
-
-    // Wait up to 1s for the sweeper to claim the deferred leaf.
-    bool evicted = false;
-    for (int i = 0; i < 40; ++i) {
-        if (!probe_hit()) { evicted = true; break; }
-        std::this_thread::sleep_for(std::chrono::milliseconds(25));
-    }
-    EXPECT_TRUE(evicted)
-        << "G-2: canary should have been swept after all holders Released";
 }
 
 // Somebody writes a prefix again and again while a client holds what it has

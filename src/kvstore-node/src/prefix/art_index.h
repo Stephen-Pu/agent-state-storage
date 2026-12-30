@@ -138,9 +138,7 @@ class ArtIndex {
     // sits at exactly `path` and returns it (nullptr if the path is
     // empty, the walk fails, or what sits at the terminal slot is an
     // inner node, not a leaf). Unlike Lookup() this does NOT do
-    // longest-prefix-match — partial matches return nullptr. Used by
-    // the deferred-eviction sweeper to (re)check whether a previously
-    // observed leaf is still the one the path points at.
+    // longest-prefix-match — partial matches return nullptr.
     LeafData* LookupByPath(std::span<const ChunkHash> path,
                             const ReaderGuard& guard) const;
 

@@ -331,9 +331,9 @@ bool ArtWal::Remove(std::span<const ChunkHash> path, std::string* err, const Lea
         auto g = art_->EnterRead();
         if (art_->LookupByPath(path, g) != only) return false;
     }
-    if (wal_fd_ >= 0) {
-        if (!AppendRemoveLocked(path, err)) return false;
-    }
+    // Unlike an insert, a removal goes ahead without its record: the entry has
+    // no data any more, and at worst a restart brings it back.
+    if (wal_fd_ >= 0) AppendRemoveLocked(path, err);
     return art_->Remove(path, only);
 }
 

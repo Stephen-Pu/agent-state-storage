@@ -544,9 +544,9 @@ class ForwardedHandle : public ::testing::Test {
         ::grpc::Status Publish(::grpc::ServerContext* c, const kvcache::proto::PublishRequest* q,
                                kvcache::proto::PublishResponse* r) override {
             const bool from_node = c->client_metadata().count("x-kvcache-forwarded") > 0;
-            if (from_node) std::this_thread::sleep_for(before);
+            if (from_node) std::this_thread::sleep_for(before.load());
             const auto s = impl->Publish(c, q, r);
-            if (from_node) std::this_thread::sleep_for(after);
+            if (from_node) std::this_thread::sleep_for(after.load());
             return s;
         }
         ::grpc::Status Seal(::grpc::ServerContext* c, const kvcache::proto::SealRequest* q,
@@ -554,9 +554,10 @@ class ForwardedHandle : public ::testing::Test {
             ++seals;
             return impl->Seal(c, q, r);
         }
-        NodeDataServiceImpl*      impl = nullptr;
-        std::chrono::milliseconds before{0}, after{0};
-        std::atomic<int>          seals{0};
+        using Pause = std::atomic<std::chrono::milliseconds>;
+        NodeDataServiceImpl* impl = nullptr;
+        Pause                before{std::chrono::milliseconds(0)}, after{std::chrono::milliseconds(0)};
+        std::atomic<int>     seals{0};
     };
 
     struct Node {
