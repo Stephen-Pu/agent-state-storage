@@ -63,7 +63,7 @@
 <path d="M380 256H432" fill="none" stroke="#F87171" stroke-width="1.6" opacity=".4"/><path d="M380 256H432" fill="none" stroke="#F87171" stroke-width="3.2" class="spark"/>
 <text x="466" y="296" text-anchor="middle" font-size="13" class="m" fill="#F87171">crash</text>
 <path d="M346 238C386 144 546 144 586 238" fill="none" stroke="#34D399" stroke-width="1.6" opacity=".4"/><path d="M346 238C386 144 546 144 586 238" fill="none" stroke="#34D399" stroke-width="3.2" class="spark"/>
-<text x="466" y="152" text-anchor="middle" font-size="13.5" class="m" fill="#34D399">resume from s2 · no tool call replayed</text>
+<text x="466" y="152" text-anchor="middle" font-size="13.5" class="m" fill="#34D399">resume from s2 · state restored</text>
 <path d="M366 272C436.0 272 436.0 336 506 336" fill="none" stroke="#A78BFA" stroke-width="1.6" opacity=".4"/><path d="M366 272C436.0 272 436.0 336 506 336" fill="none" stroke="#A78BFA" stroke-width="3.2" class="spark slow"/>
 <rect x="506" y="320" width="68" height="32" rx="16" fill="#0B1121" stroke="#3A4767" stroke-width="1.5"/><circle cx="519" cy="336" r="4.3" fill="#A78BFA"/><circle cx="533" cy="336" r="4.3" fill="#F472B6"/><circle cx="547" cy="336" r="4.3" fill="#F59E0B"/><circle cx="561" cy="336" r="4.3" fill="#22D3EE"/>
 <text x="584" y="341" font-size="13" class="d m">f1</text>
