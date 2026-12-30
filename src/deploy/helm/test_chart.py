@@ -164,5 +164,35 @@ class Ports(unittest.TestCase):
                          {"grpc": (9090, "grpc"), "metrics": (8080, "metrics")})
 
 
+class Monitoring(unittest.TestCase):
+    """The kinds of the Prometheus operator exist only where it is installed."""
+
+    KINDS = ("ServiceMonitor", "PrometheusRule")
+
+    def created(self, *settings, operator):
+        cmd = ["helm", "template", "rel", str(CHART), "--set", PLAINTEXT]
+        for s in settings:
+            cmd += ["--set", s]
+        if operator:
+            for kind in self.KINDS:
+                cmd += ["--api-versions", "monitoring.coreos.com/v1/" + kind]
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        kinds = [d["kind"] for d in yaml.safe_load_all(r.stdout) if d]
+        return [k for k in self.KINDS if k in kinds]
+
+    def test_installs_without_the_prometheus_operator(self):
+        self.assertEqual(self.created(operator=False), [])
+
+    def test_is_on_with_the_prometheus_operator(self):
+        self.assertEqual(self.created(operator=True), list(self.KINDS))
+
+    def test_can_be_turned_off(self):
+        off = "observability.prometheus.serviceMonitor.enabled=false"
+        self.assertEqual(self.created(off, operator=True), [])
+        off = "observability.prometheus.rules.enabled=false"
+        self.assertEqual(self.created(off, operator=True), ["ServiceMonitor"])
+
+
 if __name__ == "__main__":
     unittest.main()

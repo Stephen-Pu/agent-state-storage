@@ -1,0 +1,4 @@
+{{- if and .Values.observability.prometheus.serviceMonitor.enabled (not (.Capabilities.APIVersions.Has "monitoring.coreos.com/v1/ServiceMonitor")) }}
+This cluster has no Prometheus operator, so there is no monitoring and no alerts.
+Install the operator and run `helm upgrade` to add them.
+{{- end }}

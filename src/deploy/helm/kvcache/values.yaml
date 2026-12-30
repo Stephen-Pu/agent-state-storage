@@ -91,6 +91,8 @@ operator:
 
 # ---- Observability ----
 observability:
+  # These need the Prometheus operator. In a cluster without it they are left out;
+  # run `helm upgrade` after you have installed it.
   prometheus:
     serviceMonitor:
       enabled: true

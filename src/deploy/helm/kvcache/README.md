@@ -8,7 +8,7 @@ Components installed:
 - `kvstore-node` (DaemonSet, labeled GPU hosts)
 - `kvagent`      (sidecar in engine pods — typically injected by mutating webhook)
 - `kvcache-operator` (Deployment; manages `KVCacheCluster` / `KVCacheTenant` CRDs)
-- ServiceMonitors, Grafana dashboards (5 panels per LLD §6.2)
+- ServiceMonitor and alert rules, if the cluster has the Prometheus operator
 
 ## Install
 
