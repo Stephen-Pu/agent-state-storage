@@ -64,7 +64,9 @@ void Usage(const char* argv0) {
         "       [--cold-base-url URL]\n"
         "       [--state-dir DIR]\n"
         "environment: KVCACHE_TLS_PEER_NAME, the name in the certificates of other\n"
-        "       nodes (default: the address they advertise)\n",
+        "       nodes (default: the address they advertise)\n"
+        "       KVCACHE_KV_FORWARDING=off: register with etcd, but serve cached KV\n"
+        "       from this node only (default: on)\n",
         argv0);
 }
 
@@ -136,6 +138,16 @@ int Run(int argc, char** argv) {
         std::fprintf(stderr,
             "kvstore-node: mTLS configured (ca=%s cert=%s key=%s)\n",
             tls_ca.c_str(), tls_cert.c_str(), tls_key.c_str());
+    }
+    // Not a flag: a node that does not know it must still start when the chart
+    // or the operator is newer.
+    bool forward_kv = true;
+    if (const char* v = std::getenv("KVCACHE_KV_FORWARDING")) {
+        forward_kv = std::strcmp(v, "off") != 0;
+        if (forward_kv && std::strcmp(v, "on") != 0) {
+            std::fprintf(stderr, "kvstore-node: KVCACHE_KV_FORWARDING is '%s', not on or off\n", v);
+            return 2;
+        }
     }
     o.grpc_port    = static_cast<uint16_t>(std::atoi(grpc_port_s.c_str()));
     o.metrics_port = static_cast<uint16_t>(std::atoi(metrics_port_s.c_str()));
@@ -312,7 +324,7 @@ int Run(int argc, char** argv) {
                          eerr.c_str());
         }
     }
-    if (etcd) {
+    if (etcd && forward_kv) {
         ring      = std::make_unique<kvcache::node::routing::HrwRing>();
         directory = std::make_unique<kvcache::node::cluster::NodeDirectory>(etcd.get(), ring.get());
         svc.EnableForwarding(node_id, ring.get(), directory.get());
@@ -369,7 +381,7 @@ int Run(int argc, char** argv) {
     // These may wait for etcd, so the node serves already.
     if (etcd) {
         std::string cerr;
-        if (!directory->Start(&cerr)) {
+        if (directory && !directory->Start(&cerr)) {
             std::fprintf(stderr, "kvstore-node: directory start failed: %s\n", cerr.c_str());
         }
         kvcache::node::cluster::NodeRegistrar::Options ro;
@@ -384,7 +396,7 @@ int Run(int argc, char** argv) {
             std::fprintf(stderr, "kvstore-node: registered as '%s' at %s:%u\n",
                          node_id.c_str(), advertise_host.c_str(), grpc.BoundPort());
         }
-        if (registrar && !publisher->Start(&cerr)) {
+        if (registrar && publisher && !publisher->Start(&cerr)) {
             std::fprintf(stderr, "kvstore-node: bloom publisher start failed: %s\n",
                          cerr.c_str());
         }
