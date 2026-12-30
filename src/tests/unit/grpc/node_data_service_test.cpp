@@ -731,6 +731,59 @@ TEST_F(NodeDataFixture, DramEvictionPrunesArtLeaf) {
         << "G-2: canary should have been swept after all holders Released";
 }
 
+// Somebody writes a prefix again and again while a client holds what it has
+// looked up before. The index has long freed that entry when the client is done.
+TEST_F(NodeDataFixture, HandleOutlivesTheEntryItStandsFor) {
+    constexpr std::size_t kBytes = 4096;
+    const auto            tokens = RangeTokens(91000, 2 * kChunkTokens);
+    auto write = [&](uint8_t mark) {
+        ::grpc::ClientContext           c1, c2, c3;
+        kvcache::proto::ReserveRequest  q1;
+        kvcache::proto::ReserveResponse r1;
+        *q1.mutable_locator() = BuildLocator(tenant_id_, model_id_, tokens, kBytes);
+        q1.set_bytes(kBytes);
+        ASSERT_TRUE(stub_->Reserve(&c1, q1, &r1).ok());
+        std::memset(reinterpret_cast<void*>(r1.slot_iova()), mark, kBytes);
+        kvcache::proto::PublishRequest  q2;
+        kvcache::proto::PublishResponse r2;
+        q2.set_server_handle(r1.server_handle());
+        q2.set_watermark(kBytes);
+        ASSERT_TRUE(stub_->Publish(&c2, q2, &r2).ok());
+        kvcache::proto::SealRequest  q3;
+        kvcache::proto::SealResponse r3;
+        q3.set_server_handle(r1.server_handle());
+        for (uint32_t t : tokens) q3.add_tokens(t);
+        ASSERT_TRUE(stub_->Seal(&c3, q3, &r3).ok());
+    };
+    write('A');
+    ::grpc::ClientContext          c1, c2, c3;
+    kvcache::proto::LookupRequest  look;
+    kvcache::proto::LookupResponse found;
+    look.set_tenant_id(tenant_id_);
+    look.set_model_id_hash(ModelIdHash(model_id_));
+    look.set_tenant_id_hash(TenantIdHash(tenant_id_));
+    for (uint32_t t : tokens) look.add_tokens(t);
+    ASSERT_TRUE(stub_->Lookup(&c1, look, &found).ok());
+    ASSERT_TRUE(found.hit());
+
+    for (int i = 0; i < 200; ++i) write('B');
+
+    // Data is kept by prefix, and the same prefix has the same data, so the
+    // handle gives what was written last. It must be from one write only.
+    std::string                   dst(kBytes, '-');
+    kvcache::proto::FetchRequest  fetch;
+    kvcache::proto::FetchResponse fetched;
+    fetch.set_server_handle(found.server_handle());
+    fetch.set_dst_iova(reinterpret_cast<uint64_t>(dst.data()));
+    fetch.set_dst_bytes(dst.size());
+    ASSERT_TRUE(stub_->Fetch(&c2, fetch, &fetched).ok());
+    EXPECT_EQ(dst, std::string(kBytes, 'B'));
+    kvcache::proto::ReleaseRequest  release;
+    kvcache::proto::ReleaseResponse released;
+    release.set_server_handle(found.server_handle());
+    EXPECT_TRUE(stub_->Release(&c3, release, &released).ok());
+}
+
 TEST(KvAbiM3, OpenFromHashesAndMrRoundTrip) {
     kv_ctx_t* ctx = nullptr;
     ASSERT_EQ(kv_ctx_open_from_hashes(KVCACHE_ABI_VERSION,

@@ -83,7 +83,7 @@ class ArtWal {
                                     std::string* err = nullptr);
 
     bool Remove(std::span<const ChunkHash> path,
-                 std::string* err = nullptr);
+                 std::string* err = nullptr, const LeafData* only = nullptr);
 
     // ---- reader API: forward to the wrapped ArtIndex -------------------
 

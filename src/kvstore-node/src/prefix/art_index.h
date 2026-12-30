@@ -37,6 +37,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -53,7 +54,9 @@ using ChunkHash = std::array<uint8_t, 8>;
 // LeafData is what the prefix engine attaches to each sealed prefix entry.
 // Pointers handed out by Lookup are valid for the lifetime of the reader's
 // ReaderGuard (see below).
-struct LeafData {
+// The index and everybody who keeps an entry beyond a ReaderGuard own it
+// together: take shared_from_this() while the guard is there.
+struct LeafData : std::enable_shared_from_this<LeafData> {
     kv_locator_t                locator;
     uint32_t                    tier_residency_bitmap;
     Refcount                    refcount;
@@ -91,8 +94,9 @@ class ArtIndex {
 
     // Remove a leaf at exactly `path`. The freed node is retired through the
     // EpochManager — concurrent readers that observed the leaf keep working
-    // until they exit their guard.
-    bool Remove(std::span<const ChunkHash> path);
+    // until they exit their guard. With `only`, nothing happens unless that is
+    // the entry at `path`, so it cannot hit one that has replaced it.
+    bool Remove(std::span<const ChunkHash> path, const LeafData* only = nullptr);
 
     // ---- reader API ----
 
@@ -150,8 +154,7 @@ class ArtIndex {
 
     // ---- maintenance ----
     // Run a pass of epoch-protected reclamation. Returns the number of
-    // retired nodes freed. Typically called by a background sweeper or
-    // by tests; never required for correctness.
+    // retired nodes freed. Writers do this by themselves now and then.
     std::size_t RunReclaim() const { return epochs_.Reclaim(); }
 
     EpochManager& epoch_manager() const noexcept { return epochs_; }
@@ -162,11 +165,17 @@ class ArtIndex {
     // by allocating internal node types declared in art_index_internal.h.
     friend class ArtSnapshot;
 
+    // For writers: free `old` once no reader can see it any more.
+    void RetireNode(ArtNode* old);
+    void RetireData(std::shared_ptr<LeafData> old);
+    void Retire(std::function<void()> deleter);
+
     mutable std::mutex            writer_mu_;
     mutable EpochManager          epochs_;
     std::unique_ptr<ArtInner256>  root_;
     std::atomic<std::size_t>      leaf_count_{0};
     std::atomic<std::size_t>      node_count_{0};
+    std::size_t                   retires_ = 0;  // guarded by writer_mu_
 };
 
 }  // namespace kvcache::node::prefix

@@ -59,8 +59,15 @@ struct ArtInner256 : ArtNode {
     // position (e.g. Insert([A, B]) after Insert([A])). Atomic raw
     // pointer (not unique_ptr) so writers can atomic-swap on Replace
     // and readers see a fully-published store via acquire.
-    // Memory: 8 bytes per Inner — cheap.
-    std::atomic<LeafData*>  embedded_leaf{nullptr};
+    std::atomic<LeafData*>    embedded_leaf{nullptr};
+    std::shared_ptr<LeafData> embedded_owner;  // of the same; for writers only
+
+    // Returns what was there before, for the caller to retire.
+    std::shared_ptr<LeafData> SetEmbedded(std::shared_ptr<LeafData> data) {
+        embedded_leaf.store(data.get(), std::memory_order_release);
+        embedded_owner.swap(data);
+        return data;
+    }
 
     ArtInner256() : ArtNode(ArtNodeTag::Inner256) {
         for (auto& c : children) c.store(nullptr, std::memory_order_relaxed);
@@ -73,13 +80,11 @@ struct ArtInner256 : ArtNode {
             ArtNode* p = c.load(std::memory_order_relaxed);
             delete p;
         }
-        // D-5: free the embedded leaf data (raw owned pointer).
-        delete embedded_leaf.load(std::memory_order_relaxed);
     }
 };
 
 struct ArtLeaf : ArtNode {
-    std::unique_ptr<LeafData> data;
+    std::shared_ptr<LeafData> data;  // does not change once readers can see it
     ArtLeaf() : ArtNode(ArtNodeTag::Leaf) {}
 };
 

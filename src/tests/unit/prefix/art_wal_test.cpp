@@ -370,3 +370,30 @@ TEST(ArtWalTest, CorruptSnapshotLogsWarnAndContinuesWithEmptyArt) {
     }
     EXPECT_TRUE(found) << "expected an [art_wal] snapshot-ignored Warn";
 }
+
+TEST(ArtWalTest, RemovalMeantForAReplacedEntryIsNotLogged) {
+    TempPair t;
+    ArtWal::Options o{t.snap, t.wal, true};
+    std::string err;
+    auto w = ArtWal::Open(o, &err);
+    ASSERT_NE(w, nullptr) << err;
+    const auto path = PathFor(6, 1);
+    auto at = [&](ArtWal& wal) {
+        auto g = wal.art().EnterRead();
+        auto* leaf = wal.art().LookupByPath(path, g);
+        return leaf ? leaf->shared_from_this() : nullptr;
+    };
+    w->Insert(path, MakeLeaf(1));
+    const auto first = at(*w);
+    w->Insert(path, MakeLeaf(2));
+    const uint64_t bytes = at(*w)->bytes_total;
+    ASSERT_NE(bytes, first->bytes_total);
+    EXPECT_FALSE(w->Remove(path, &err, first.get()));
+    EXPECT_EQ(w->wal_record_count(), 2u);
+    w = ArtWal::Open(o, &err);
+    ASSERT_NE(at(*w), nullptr) << "the replay has removed the newer entry";
+    EXPECT_EQ(at(*w)->bytes_total, bytes);
+    EXPECT_TRUE(w->Remove(path, &err, at(*w).get()));
+    w = ArtWal::Open(o, &err);
+    EXPECT_EQ(at(*w), nullptr);
+}

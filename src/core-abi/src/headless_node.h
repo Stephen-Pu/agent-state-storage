@@ -254,8 +254,8 @@ class HeadlessNode {
         kv_locator_t locator;
         // For ingest:
         uint64_t ingest_handle = 0;
-        // For read:
-        node::prefix::LeafData* leaf = nullptr;
+        // For read. The index may have dropped or replaced it since.
+        std::shared_ptr<node::prefix::LeafData> leaf;
         // Phase Q-5 — captured at Reserve / Lookup time so the
         // matching Seal/Fetch reproduces the same namespace
         // fingerprint and lands on the right ART subtree.
@@ -366,9 +366,9 @@ class HeadlessNode {
     struct DeferredEvict {
         std::vector<node::prefix::ChunkHash> path;
         // Identity of the leaf we deferred. If a later Seal replaces
-        // the leaf at this path, the new leaf has a different
-        // address; the sweeper drops the entry without acting.
-        node::prefix::LeafData* leaf = nullptr;
+        // the leaf at this path, the sweeper drops the entry without
+        // acting. Held, so that the new one cannot get its address.
+        std::shared_ptr<node::prefix::LeafData> leaf;
         // Locator captured at defer time so the EVICT event we
         // eventually publish carries something useful for subscribers.
         kv_locator_t locator{};
@@ -382,9 +382,12 @@ class HeadlessNode {
     std::condition_variable                  defer_cv_;
     std::thread                              sweeper_;
 
-    // True if the leaf was claimed and removed; false if it was
-    // deferred or already gone. Publishes the EVICT event on success.
-    bool TryEvictNow(std::span<const node::prefix::ChunkHash> path);
+    std::shared_ptr<node::prefix::LeafData> LeafAt(
+        std::span<const node::prefix::ChunkHash> path) const;
+    // Removes `leaf` from `path`, and publishes the EVICT event, unless a
+    // newer one is there. False if somebody still holds it.
+    bool TryEvictNow(std::span<const node::prefix::ChunkHash> path,
+                     node::prefix::LeafData& leaf);
     void SweeperLoop();
 };
 

@@ -324,12 +324,17 @@ ArtIndex::InsertResult ArtWal::Insert(std::span<const ChunkHash> path,
     return art_->Insert(path, std::move(leaf));
 }
 
-bool ArtWal::Remove(std::span<const ChunkHash> path, std::string* err) {
+bool ArtWal::Remove(std::span<const ChunkHash> path, std::string* err, const LeafData* only) {
     std::lock_guard<std::mutex> lk(mu_);
+    // Before the record is written: a replay would remove whatever is there.
+    if (only) {
+        auto g = art_->EnterRead();
+        if (art_->LookupByPath(path, g) != only) return false;
+    }
     if (wal_fd_ >= 0) {
         if (!AppendRemoveLocked(path, err)) return false;
     }
-    return art_->Remove(path);
+    return art_->Remove(path, only);
 }
 
 bool ArtWal::AppendLocked(const std::vector<uint8_t>& rec, std::string* err) {
