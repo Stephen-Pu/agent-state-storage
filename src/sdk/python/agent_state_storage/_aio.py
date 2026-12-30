@@ -156,4 +156,9 @@ class AsyncClient:
         return (await self._call(self._stub.StatBlob, pb.StatBlobRequest(tenant=self.tenant, name=name))).exists
 
     async def delete_blob(self, name: str) -> bool:
+        """Delete the blob; whether there was one.
+
+        After an error the blob may be gone or not. Retry only when no one else writes
+        this name: a retry also deletes what was stored there in the meantime.
+        """
         return (await self._call(self._stub.DeleteBlob, pb.DeleteBlobRequest(tenant=self.tenant, name=name))).existed

@@ -30,6 +30,8 @@ class BlobStore {
         // False with *err set on an I/O error or once the blob would exceed
         // kMaxBlobBytes; the writer is then unusable.
         virtual bool Write(const char* data, std::size_t n, std::string* err) = 0;
+        // False with *err set if the blob may not survive a crash. The old one
+        // may then be replaced already.
         virtual bool Commit(std::string* err) = 0;
     };
 
@@ -44,10 +46,14 @@ class BlobStore {
     bool Read(const std::string& tenant, const std::string& name,
               const std::function<bool(const char*, std::size_t)>& sink, std::string* err) const;
 
-    std::optional<uint64_t> Size(const std::string& tenant, const std::string& name) const;
+    // The size, or nullopt if the blob does not exist or, with *err set, cannot
+    // be checked.
+    std::optional<uint64_t> Size(const std::string& tenant, const std::string& name,
+                                 std::string* err) const;
 
-    // True if a blob was deleted.
-    bool Delete(const std::string& tenant, const std::string& name);
+    // True if a blob was deleted, false if there was none. With *err set it is
+    // unknown whether the blob is gone.
+    bool Delete(const std::string& tenant, const std::string& name, std::string* err);
 
    private:
     friend class DiskWriter;
