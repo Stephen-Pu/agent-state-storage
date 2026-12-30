@@ -28,6 +28,7 @@ import (
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -59,6 +60,9 @@ type KVCacheTenantReconciler struct {
 // +kubebuilder:rbac:groups=kvcache.io,resources=kvcachetenants,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=kvcache.io,resources=kvcachetenants/status,verbs=get;update;patch
 
+// Each condition names the generation of the spec it is about. One of an older
+// generation is not about the current spec: after a refused change, for example,
+// etcd still has what was published before.
 const (
 	validatedConditionType           = "Validated"
 	publishedConditionType           = "Published"
@@ -74,7 +78,7 @@ func (r *KVCacheTenantReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	reason, msg := validateTenant(ctx, r.Client, &tenant)
 	validated := metav1.Condition{
 		Type:               validatedConditionType,
-		LastTransitionTime: metav1.Now(),
+		ObservedGeneration: tenant.Generation,
 	}
 	if reason == "" {
 		validated.Status = metav1.ConditionTrue
@@ -84,7 +88,7 @@ func (r *KVCacheTenantReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		validated.Reason = reason
 		validated.Message = msg
 	}
-	changed := replaceCondition(&tenant.Status.Conditions, validated)
+	changed := meta.SetStatusCondition(&tenant.Status.Conditions, validated)
 
 	// Publish step: only when validation succeeded and at least one
 	// publisher is wired in. Failures surface as a False condition with
@@ -103,7 +107,7 @@ func (r *KVCacheTenantReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			if r.Publisher != nil {
 				pubCond := metav1.Condition{
 					Type:               publishedConditionType,
-					LastTransitionTime: metav1.Now(),
+					ObservedGeneration: tenant.Generation,
 				}
 				if err := r.Publisher.Publish(ctx, &cluster, &tenant); err != nil {
 					pubCond.Status = metav1.ConditionFalse
@@ -114,7 +118,7 @@ func (r *KVCacheTenantReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 					pubCond.Status = metav1.ConditionTrue
 					pubCond.Reason = "Published"
 				}
-				if replaceCondition(&tenant.Status.Conditions, pubCond) {
+				if meta.SetStatusCondition(&tenant.Status.Conditions, pubCond) {
 					changed = true
 				}
 			}
@@ -122,7 +126,7 @@ func (r *KVCacheTenantReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			if r.IdentityPublisher != nil {
 				idCond := metav1.Condition{
 					Type:               identitiesPublishedConditionType,
-					LastTransitionTime: metav1.Now(),
+					ObservedGeneration: tenant.Generation,
 				}
 				if err := r.IdentityPublisher.PublishIdentities(ctx, &cluster, &tenant); err != nil {
 					idCond.Status = metav1.ConditionFalse
@@ -134,7 +138,7 @@ func (r *KVCacheTenantReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 					idCond.Reason = "Published"
 					idCond.Message = fmt.Sprintf("%d identities", len(tenant.Spec.AllowedIdentities))
 				}
-				if replaceCondition(&tenant.Status.Conditions, idCond) {
+				if meta.SetStatusCondition(&tenant.Status.Conditions, idCond) {
 					changed = true
 				}
 			}
@@ -238,22 +242,4 @@ func validateTenant(ctx context.Context, c client.Client,
 	}
 
 	return "", ""
-}
-
-// replaceCondition writes `next` into `conds`. Returns true iff the
-// effective status / reason / message changed (and an update should be
-// issued).
-func replaceCondition(conds *[]metav1.Condition, next metav1.Condition) bool {
-	for i, c := range *conds {
-		if c.Type != next.Type {
-			continue
-		}
-		if c.Status == next.Status && c.Reason == next.Reason && c.Message == next.Message {
-			return false
-		}
-		(*conds)[i] = next
-		return true
-	}
-	*conds = append(*conds, next)
-	return true
 }
