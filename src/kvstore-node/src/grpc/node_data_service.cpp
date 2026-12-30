@@ -20,7 +20,9 @@
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -93,6 +95,26 @@ uint64_t HashTenantBytes16(const std::string& s) {
     }
 }
 
+// More than any call takes that only waits for memory or a transfer.
+constexpr std::chrono::seconds kPeerTimeout{10};
+
+std::chrono::system_clock::time_point PeerDeadline() {
+    return std::chrono::system_clock::now() + kPeerTimeout;
+}
+
+// For passing a call on to another node, which must not pass it on again. Ends
+// with the call it is for, and at `deadline` in any case: a peer that stands
+// still would otherwise hold the thread for good.
+std::unique_ptr<::grpc::ClientContext> PeerContext(
+    const ::grpc::ServerContext*          context,
+    std::chrono::system_clock::time_point deadline = PeerDeadline()) {
+    auto c = context ? ::grpc::ClientContext::FromServerContext(*context)
+                     : std::make_unique<::grpc::ClientContext>();
+    c->AddMetadata("x-kvcache-forwarded", "1");
+    c->set_deadline(deadline);
+    return c;
+}
+
 void FromProtoLocator(const kvcache::proto::Locator& in, kv_locator_t* out) {
     std::memset(out, 0, sizeof(*out));
     const std::string& tid = in.tenant_id();
@@ -136,6 +158,7 @@ void ToProtoLocator(const kv_locator_t& in, kvcache::proto::Locator* out) {
 
 // Phase Q-1 — per-peer stub cache entry.
 struct NodeDataServiceImpl::PeerStub {
+    std::string                                  target;
     std::shared_ptr<::grpc::Channel>             channel;
     std::unique_ptr<kvcache::proto::NodeData::Stub> stub;
 };
@@ -273,14 +296,16 @@ std::string NodeDataServiceImpl::ForwardOwnerForHandle(
 
 std::shared_ptr<NodeDataServiceImpl::PeerStub>
 NodeDataServiceImpl::GetPeerStub(const std::string& node_id) {
+    const auto ep = directory_ ? directory_->Resolve(node_id) : std::nullopt;
+    // A node that is replaced keeps its name but may get another address. One
+    // that is not in the directory right now may still be where it was.
+    const auto usable = [&](const PeerStub& p) { return !ep || p.target == ep->dial_target; };
     {
         std::lock_guard<std::mutex> lk(stub_mu_);
         auto it = stubs_.find(node_id);
-        if (it != stubs_.end()) return it->second;
+        if (it != stubs_.end() && usable(*it->second)) return it->second;
     }
-    if (!directory_) return nullptr;
-    auto ep = directory_->Resolve(node_id);
-    if (!ep.has_value()) return nullptr;
+    if (!ep) return nullptr;
 
     // Phase N-2 — pick channel credentials. mTLS is the production
     // path (EnableMtlsClient called); the insecure fallback is for
@@ -298,15 +323,15 @@ NodeDataServiceImpl::GetPeerStub(const std::string& node_id) {
     }
     auto stub  = kvcache::proto::NodeData::NewStub(channel);
     auto entry = std::make_shared<PeerStub>();
+    entry->target  = ep->dial_target;
     entry->channel = std::move(channel);
     entry->stub    = std::move(stub);
 
     std::lock_guard<std::mutex> lk(stub_mu_);
     // Resolve the race: keep the first inserted entry.
-    auto it = stubs_.find(node_id);
-    if (it != stubs_.end()) return it->second;
-    stubs_.emplace(node_id, entry);
-    return entry;
+    auto& cached = stubs_[node_id];
+    if (!cached || !usable(*cached)) cached = entry;
+    return cached;
 }
 
 std::size_t NodeDataServiceImpl::CachedCtxCount() const {
@@ -482,9 +507,8 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
                 return {::grpc::StatusCode::UNAVAILABLE,
                          "Lookup forward: peer '" + owner + "' unreachable"};
             }
-            ::grpc::ClientContext fctx;
-            fctx.AddMetadata(kForwardedHeader, "1");
-            auto status = peer->stub->Lookup(&fctx, *request, response);
+            const auto fctx = PeerContext(context);
+            auto status = peer->stub->Lookup(fctx.get(), *request, response);
             // Phase Q-2 — remember (handle → owner) so subsequent
             // Fetch/Release on this read handle also forwards here.
             if (status.ok() && response->hit() &&
@@ -545,15 +569,15 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
                     reinterpret_cast<const uint8_t*>(tokens_bytes.data()),
                     tokens_bytes.size()),
                 /*k=*/ ring_->NodeCount());
+            const auto probe_until = PeerDeadline();  // for all of them
             for (const auto& peer_id : ranked) {
                 if (peer_id == self_node_id_) continue;
                 if (!directory_->PeerMaybeHas(peer_id, skey)) continue;
                 auto peer = GetPeerStub(peer_id);
                 if (!peer) continue;  // try next peer
-                ::grpc::ClientContext fctx;
-                fctx.AddMetadata(kForwardedHeader, "1");
+                const auto fctx = PeerContext(context, probe_until);
                 auto status =
-                    peer->stub->Lookup(&fctx, *request, response);
+                    peer->stub->Lookup(fctx.get(), *request, response);
                 // A successful forward (hit OR clean miss) ends the
                 // probe — even a peer that bloom-says-maybe and
                 // actually-says-miss is authoritative for itself.
@@ -668,9 +692,8 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
                 return {::grpc::StatusCode::UNAVAILABLE,
                          "Reserve forward: peer '" + owner + "' unreachable"};
             }
-            ::grpc::ClientContext fctx;
-            fctx.AddMetadata(kForwardedHeader, "1");
-            auto status = peer->stub->Reserve(&fctx, *request, response);
+            const auto fctx = PeerContext(context);
+            auto status = peer->stub->Reserve(fctx.get(), *request, response);
             if (status.ok() && response->server_handle() != 0) {
                 RememberForwardedHandle(response->server_handle(), owner);
                 RememberLease(response->server_handle(), ttl);
@@ -760,9 +783,8 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
         auto peer = GetPeerStub(owner);
         if (!peer) return {::grpc::StatusCode::UNAVAILABLE,
                             "Publish forward: peer '" + owner + "' down"};
-        ::grpc::ClientContext fctx;
-        fctx.AddMetadata("x-kvcache-forwarded", "1");
-        return peer->stub->Publish(&fctx, *request, response);
+        const auto fctx = PeerContext(context);
+        return peer->stub->Publish(fctx.get(), *request, response);
     }
     // Phase N-5 — verify handle ownership for direct calls.
     if (tenant_cert_binding_enabled_.load(std::memory_order_relaxed) &&
@@ -794,9 +816,8 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
         auto peer = GetPeerStub(owner);
         if (!peer) return {::grpc::StatusCode::UNAVAILABLE,
                             "Fetch forward: peer '" + owner + "' down"};
-        ::grpc::ClientContext fctx;
-        fctx.AddMetadata("x-kvcache-forwarded", "1");
-        return peer->stub->Fetch(&fctx, *request, response);
+        const auto fctx = PeerContext(context);
+        return peer->stub->Fetch(fctx.get(), *request, response);
     }
     // Phase N-5 — verify handle ownership for direct calls.
     if (tenant_cert_binding_enabled_.load(std::memory_order_relaxed) &&
@@ -865,9 +886,8 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
         auto peer = GetPeerStub(owner);
         if (!peer) return {::grpc::StatusCode::UNAVAILABLE,
                             "Seal forward: peer '" + owner + "' down"};
-        ::grpc::ClientContext fctx;
-        fctx.AddMetadata("x-kvcache-forwarded", "1");
-        auto status = peer->stub->Seal(&fctx, *request, response);
+        const auto fctx = PeerContext(context);
+        auto status = peer->stub->Seal(fctx.get(), *request, response);
         if (status.ok()) ForgetForwardedHandle(request->server_handle());
         return status;
     }
@@ -927,9 +947,8 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
         auto peer = GetPeerStub(owner);
         if (!peer) return {::grpc::StatusCode::UNAVAILABLE,
                             "Release forward: peer '" + owner + "' down"};
-        ::grpc::ClientContext fctx;
-        fctx.AddMetadata("x-kvcache-forwarded", "1");
-        auto status = peer->stub->Release(&fctx, *request, response);
+        const auto fctx = PeerContext(context);
+        auto status = peer->stub->Release(fctx.get(), *request, response);
         if (status.ok()) ForgetForwardedHandle(request->server_handle());
         return status;
     }

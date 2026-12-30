@@ -11,6 +11,7 @@
 #include <grpcpp/grpcpp.h>
 
 #include <array>
+#include <chrono>
 #include <cstring>
 
 #include "kvcache/kv_errors.h"
@@ -64,6 +65,7 @@ int GrpcReplicaSource::Fetch(const kv_locator_t& locator,
 
     kvcache::proto::ReplicaFetchResponse resp;
     ::grpc::ClientContext ctx;
+    ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(30));
     ::grpc::Status st = stub_->ReplicaFetch(&ctx, req, &resp);
 
     if (!st.ok()) {
