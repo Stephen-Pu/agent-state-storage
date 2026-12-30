@@ -35,24 +35,19 @@ std::size_t DramTier::GhostSize() const noexcept {
     std::lock_guard lk(mu_); return a1out_.size();
 }
 
+DramTier::LookupResult DramTier::Resident(const Entry& e) {
+    return {e.q == Queue::Am ? HitWhere::kAm : HitWhere::kA1in,
+            e.data->data(), e.data->size(), e.data};
+}
+
 DramTier::LookupResult DramTier::Lookup(const DramKey& key) {
     std::lock_guard lk(mu_);
     auto it = index_.find(key);
     if (it != index_.end()) {
         Entry& e = *it->second;
-        LookupResult r{};
-        r.data       = e.data.data();
-        r.data_bytes = e.data.size();
-        if (e.q == Queue::Am) {
-            // LRU promote within Am.
-            am_.splice(am_.begin(), am_, it->second);
-            it->second = am_.begin();
-            r.where = HitWhere::kAm;
-        } else {
-            // 2Q: hit while in A1in does NOT promote.
-            r.where = HitWhere::kA1in;
-        }
-        return r;
+        // LRU promote within Am. 2Q: hit while in A1in does NOT promote.
+        if (e.q == Queue::Am) am_.splice(am_.begin(), am_, it->second);
+        return Resident(e);
     }
     // Not in cache; check ghost.
     if (ghost_index_.find(key) != ghost_index_.end()) {
@@ -67,28 +62,24 @@ DramTier::LookupResult DramTier::Peek(const DramKey& key) const {
     std::lock_guard lk(mu_);
     auto it = index_.find(key);
     if (it == index_.end()) return {};
-    const Entry& e = *it->second;
-    LookupResult r{};
-    r.data       = e.data.data();
-    r.data_bytes = e.data.size();
-    r.where      = (e.q == Queue::Am) ? HitWhere::kAm : HitWhere::kA1in;
-    return r;
+    return Resident(*it->second);
 }
 
 void DramTier::Insert(const DramKey& key, const uint8_t* data, std::size_t n,
                       uint16_t state_kind) {
+    auto bytes = std::make_shared<const std::vector<uint8_t>>(data, data + n);
     std::lock_guard lk(mu_);
     // If already resident, replace in place (keep its queue).
     auto cur = index_.find(key);
     if (cur != index_.end()) {
         Entry& e = *cur->second;
-        const std::size_t old = e.data.size();
+        const std::size_t old = e.data->size();
         if (e.q == Queue::A1in) {
             a1in_bytes_used_ = a1in_bytes_used_ - old + n;
         } else {
             am_bytes_used_   = am_bytes_used_   - old + n;
         }
-        e.data.assign(data, data + n);
+        e.data.swap(bytes);  // the old ones go after the lock
         e.state_kind = state_kind;
         EvictToFit(0);
         return;
@@ -104,11 +95,11 @@ void DramTier::Insert(const DramKey& key, const uint8_t* data, std::size_t n,
     }
     EvictToFit(n);
     if (target == Queue::Am) {
-        am_.push_front(Entry{key, Queue::Am, std::vector<uint8_t>(data, data + n), state_kind});
+        am_.push_front(Entry{key, Queue::Am, std::move(bytes), state_kind});
         index_[key] = am_.begin();
         am_bytes_used_ += n;
     } else {
-        a1in_.push_front(Entry{key, Queue::A1in, std::vector<uint8_t>(data, data + n), state_kind});
+        a1in_.push_front(Entry{key, Queue::A1in, std::move(bytes), state_kind});
         index_[key] = a1in_.begin();
         a1in_bytes_used_ += n;
     }
@@ -133,10 +124,10 @@ bool DramTier::Erase(const DramKey& key) {
     }
     Entry& e = *it->second;
     if (e.q == Queue::A1in) {
-        a1in_bytes_used_ -= e.data.size();
+        a1in_bytes_used_ -= e.data->size();
         a1in_.erase(it->second);
     } else {
-        am_bytes_used_   -= e.data.size();
+        am_bytes_used_   -= e.data->size();
         am_.erase(it->second);
     }
     index_.erase(it);
@@ -190,7 +181,7 @@ void DramTier::EvictToFit(std::size_t incoming_bytes) {
         }
         if (!found) break;  // nothing evictable this pass → stop, no hang
         const DramKey evicted_key = it->key;
-        a1in_bytes_used_ -= it->data.size();
+        a1in_bytes_used_ -= it->data->size();
         GhostInsert(it->key);
         index_.erase(it->key);
         a1in_.erase(it);
@@ -221,7 +212,7 @@ void DramTier::EvictToFit(std::size_t incoming_bytes) {
             }
             if (found) {
                 const DramKey evicted_key = it->key;
-                am_bytes_used_ -= it->data.size();
+                am_bytes_used_ -= it->data->size();
                 index_.erase(it->key);
                 am_.erase(it);
                 if (on_evict_) on_evict_(evicted_key);
@@ -238,7 +229,7 @@ void DramTier::EvictToFit(std::size_t incoming_bytes) {
             }
             if (found) {
                 const DramKey evicted_key = it->key;
-                a1in_bytes_used_ -= it->data.size();
+                a1in_bytes_used_ -= it->data->size();
                 GhostInsert(it->key);
                 index_.erase(it->key);
                 a1in_.erase(it);
