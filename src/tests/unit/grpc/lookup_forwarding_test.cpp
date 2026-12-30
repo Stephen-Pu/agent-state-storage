@@ -544,7 +544,17 @@ class ForwardedHandle : public ::testing::Test {
         ::grpc::Status Publish(::grpc::ServerContext* c, const kvcache::proto::PublishRequest* q,
                                kvcache::proto::PublishResponse* r) override {
             const bool from_node = c->client_metadata().count("x-kvcache-forwarded") > 0;
-            if (from_node) std::this_thread::sleep_for(before.load());
+            if (from_node) {
+                deadline         = c->deadline();
+                const auto start = std::chrono::steady_clock::now();
+                while (std::chrono::steady_clock::now() - start < before.load()) {
+                    if (c->IsCancelled()) {
+                        gave_up = true;
+                        return ::grpc::Status::CANCELLED;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+            }
             const auto s = impl->Publish(c, q, r);
             if (from_node) std::this_thread::sleep_for(after.load());
             return s;
@@ -558,6 +568,9 @@ class ForwardedHandle : public ::testing::Test {
         NodeDataServiceImpl* impl = nullptr;
         Pause                before{std::chrono::milliseconds(0)}, after{std::chrono::milliseconds(0)};
         std::atomic<int>     seals{0};
+        // Of the last forwarded Publish.
+        std::atomic<bool>                                  gave_up{false};
+        std::atomic<std::chrono::system_clock::time_point> deadline{};
     };
 
     struct Node {
@@ -1008,4 +1021,64 @@ TEST(SketchPublishing, SealAddsTokensToPublisher) {
     server.reset();
     svc.reset();
     kv_ctx_close(ctx);
+}
+
+TEST_F(ForwardedHandle, CallEndsWhenTheClientGivesUp) {
+    const uint64_t h    = Reserve(75000);
+    owner_->slow.before = std::chrono::seconds(5);
+    ::grpc::ClientContext c;
+    c.set_deadline(std::chrono::system_clock::now() + std::chrono::milliseconds(300));
+    kvcache::proto::PublishRequest req;
+    req.set_server_handle(h);
+    req.set_watermark(kBytes);
+    kvcache::proto::PublishResponse resp;
+    EXPECT_EQ(front_->stub->Publish(&c, req, &resp).error_code(),
+              ::grpc::StatusCode::DEADLINE_EXCEEDED);
+    EXPECT_TRUE(WaitFor([&] { return owner_->slow.gave_up.load(); }))
+        << "the node still waits for its peer";
+}
+
+// Or a peer that stands still would keep a thread here for good.
+TEST_F(ForwardedHandle, CallToAPeerHasALimit) {
+    const uint64_t h = Reserve(76000);
+    ASSERT_TRUE(Publish(h, /*forwarded=*/false).ok());
+    EXPECT_LT(owner_->slow.deadline.load(),
+              std::chrono::system_clock::now() + std::chrono::seconds(20));
+}
+
+// It may have lost its registration only, so a write that has begun goes on.
+TEST_F(ForwardedHandle, PeerThatIsNotRegisteredIsStillUsed) {
+    const uint64_t h = Reserve(78000);
+    owner_->registrar->Stop();
+    ASSERT_TRUE(WaitFor([&] { return !dir_.Resolve(owner_->id); }));
+    EXPECT_TRUE(Publish(h, /*forwarded=*/false).ok());
+    EXPECT_TRUE(Seal(h, 78000).ok());
+}
+
+// As a pod does that is replaced: the same name, but another address.
+TEST_F(ForwardedHandle, PeerIsFoundAtItsNewAddress) {
+    ASSERT_NE(Reserve(77000), 0u);
+    Node* const owner = owner_;
+    owner->registrar->Stop();
+    owner->server->Stop();
+    GrpcServer::Options so;
+    so.bind_host        = "127.0.0.1";
+    so.port             = 0;
+    auto       moved    = std::make_unique<GrpcServer>(so, &owner->slow);
+    const auto old_port = owner->server->BoundPort();
+    ASSERT_TRUE(moved->Ok());
+    ASSERT_NE(moved->BoundPort(), old_port);
+    owner->server = std::move(moved);
+    NodeRegistrar::Options ro{};
+    ro.node_id        = owner->id;
+    ro.advertise_host = "127.0.0.1";
+    ro.grpc_port      = owner->server->BoundPort();
+    owner->registrar  = std::make_unique<NodeRegistrar>(&etcd_, ro);
+    std::string err;
+    ASSERT_TRUE(owner->registrar->Start(&err)) << err;
+    ASSERT_TRUE(WaitFor([&] {
+        const auto ep = dir_.Resolve(owner->id);
+        return ep && ep->grpc_port == ro.grpc_port && dir_.NodeCount() == 2;
+    }));
+    EXPECT_NE(Reserve(77000), 0u);
 }
