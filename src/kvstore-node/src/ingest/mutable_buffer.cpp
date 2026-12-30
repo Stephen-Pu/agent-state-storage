@@ -16,7 +16,11 @@ MutableBufferPool::~MutableBufferPool() { StopSweeper(); }
 
 void MutableBufferPool::StopSweeper() {
     if (sweeper_.joinable()) {
-        stop_.store(true, std::memory_order_release);
+        {
+            std::lock_guard lk(stop_mu_);
+            stop_ = true;
+        }
+        stop_cv_.notify_all();
         sweeper_.join();
     }
 }
@@ -110,9 +114,8 @@ void MutableBufferPool::SweepOnce() {
 }
 
 void MutableBufferPool::SweeperLoop() {
-    while (!stop_.load(std::memory_order_acquire)) {
-        std::this_thread::sleep_for(opts_.sweep_interval);
-        if (stop_.load(std::memory_order_acquire)) break;
+    std::unique_lock lk(stop_mu_);
+    while (!stop_cv_.wait_for(lk, opts_.sweep_interval, [this] { return stop_; })) {
         SweepOnce();
     }
 }

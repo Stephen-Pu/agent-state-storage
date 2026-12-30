@@ -13,6 +13,7 @@
 
 #include <atomic>
 #include <cstring>
+#include <ctime>
 #include <memory>
 #include <string>
 #include <chrono>
@@ -709,6 +710,12 @@ TEST_F(NodeDataFixture, DramEvictionPrunesArtLeaf) {
     };
     EXPECT_TRUE(probe_hit())
         << "G-2: canary with live holder must not be evicted yet";
+
+    // Nothing can be done about it until somebody lets go of an entry.
+    const std::clock_t cpu = std::clock();
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    EXPECT_LT(static_cast<double>(std::clock() - cpu) / CLOCKS_PER_SEC, 0.2)
+        << "the sweeper keeps a CPU busy while it waits";
 
     // Drop the only long-term hold. The sweeper wakes on Release and
     // the next tick claims the leaf.
