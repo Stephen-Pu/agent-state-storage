@@ -475,6 +475,10 @@ target_link_libraries(test_kvtensor_abi PRIVATE kvcache)
 kvcache_add_test(test_stored_bytes abi/stored_bytes_test.cpp)
 target_link_libraries(test_stored_bytes PRIVATE kvcache)
 
+# Handles of different node processes never coincide.
+kvcache_add_test(test_node_handle abi/node_handle_test.cpp)
+target_link_libraries(test_node_handle PRIVATE kvcache)
+
 # Phase ABI-1 — BuildCtxOptions is pure (no HeadlessNode singleton), so the
 # test compiles the TU directly instead of linking the kvcache dylib. Needs
 # the core-abi + kvstore-node src include paths for ctx_options.h /

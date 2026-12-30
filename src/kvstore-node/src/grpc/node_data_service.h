@@ -195,6 +195,9 @@ class NodeDataServiceImpl final : public kvcache::proto::NodeData::Service {
     // lazily opened. Exposed for tests; cheap O(1) lookup under a lock.
     std::size_t CachedCtxCount() const;
 
+    // Handles this service keeps an entry for, its own and those of peers.
+    std::size_t TrackedHandles() const;
+
     // Phase K-6 — RPC arrival counters for tests. Each handler bumps
     // these BEFORE any forwarding decision, so the count reflects
     // "this service was actually called", whether or not it served
@@ -303,7 +306,9 @@ class NodeDataServiceImpl final : public kvcache::proto::NodeData::Service {
 
     void RememberForwardedHandle(uint64_t handle, std::string owner);
     void ForgetForwardedHandle(uint64_t handle);
-    std::string ForwardOwnerForHandle(uint64_t handle) const;
+    // Empty: serve the call here.
+    std::string ForwardOwnerForHandle(::grpc::ServerContext* context,
+                                      uint64_t handle) const;
 
     // Resolve a key (tenant_id + model_id_hash + tokens) -> primary
     // node id under the current HRW snapshot. Empty if ring/directory

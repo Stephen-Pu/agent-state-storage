@@ -260,7 +260,10 @@ void NodeDataServiceImpl::ForgetForwardedHandle(uint64_t handle) {
     forwarded_handles_.erase(handle);
 }
 
-std::string NodeDataServiceImpl::ForwardOwnerForHandle(uint64_t handle) const {
+std::string NodeDataServiceImpl::ForwardOwnerForHandle(
+    ::grpc::ServerContext* context, uint64_t handle) const {
+    // The node that forwarded this call to us has already found the owner.
+    if (IsForwardedCall(context)) return {};
     std::lock_guard<std::mutex> lk(fwd_handle_mu_);
     auto it = forwarded_handles_.find(handle);
     if (it == forwarded_handles_.end()) return {};
@@ -308,6 +311,11 @@ NodeDataServiceImpl::GetPeerStub(const std::string& node_id) {
 std::size_t NodeDataServiceImpl::CachedCtxCount() const {
     std::lock_guard<std::mutex> lk(mu_);
     return cache_.size();
+}
+
+std::size_t NodeDataServiceImpl::TrackedHandles() const {
+    std::scoped_lock lk(mu_, fwd_handle_mu_);
+    return handle_to_ctx_.size() + forwarded_handles_.size();
 }
 
 kv_ctx_t* NodeDataServiceImpl::GetOrOpenCtx(uint64_t tenant_hash,
@@ -698,7 +706,7 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
     // Phase Q-2 — if this handle was minted on a peer via a forwarded
     // Reserve, route Publish to the same peer.
     if (const std::string owner =
-            ForwardOwnerForHandle(request->server_handle());
+            ForwardOwnerForHandle(context, request->server_handle());
         !owner.empty() && owner != self_node_id_) {
         auto peer = GetPeerStub(owner);
         if (!peer) return {::grpc::StatusCode::UNAVAILABLE,
@@ -732,7 +740,7 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
     const kvcache::proto::FetchRequest* request,
     kvcache::proto::FetchResponse*      response) {
     if (const std::string owner =
-            ForwardOwnerForHandle(request->server_handle());
+            ForwardOwnerForHandle(context, request->server_handle());
         !owner.empty() && owner != self_node_id_) {
         auto peer = GetPeerStub(owner);
         if (!peer) return {::grpc::StatusCode::UNAVAILABLE,
@@ -802,14 +810,16 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
     const kvcache::proto::SealRequest* request,
     kvcache::proto::SealResponse*      response) {
     if (const std::string owner =
-            ForwardOwnerForHandle(request->server_handle());
+            ForwardOwnerForHandle(context, request->server_handle());
         !owner.empty() && owner != self_node_id_) {
         auto peer = GetPeerStub(owner);
         if (!peer) return {::grpc::StatusCode::UNAVAILABLE,
                             "Seal forward: peer '" + owner + "' down"};
         ::grpc::ClientContext fctx;
         fctx.AddMetadata("x-kvcache-forwarded", "1");
-        return peer->stub->Seal(&fctx, *request, response);
+        auto status = peer->stub->Seal(&fctx, *request, response);
+        if (status.ok()) ForgetForwardedHandle(request->server_handle());
+        return status;
     }
     // Phase N-5 — verify handle ownership for direct calls.
     if (tenant_cert_binding_enabled_.load(std::memory_order_relaxed) &&
@@ -852,6 +862,7 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
                                     tokens.data(), tokens.size());
         }
     }
+    ForgetHandle(request->server_handle());  // sealing ended it
     response->mutable_locator();  // empty Locator; Phase H-3 fills in if needed
     return ::grpc::Status::OK;
 }
@@ -861,7 +872,7 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
     const kvcache::proto::ReleaseRequest* request,
     kvcache::proto::ReleaseResponse*      response) {
     if (const std::string owner =
-            ForwardOwnerForHandle(request->server_handle());
+            ForwardOwnerForHandle(context, request->server_handle());
         !owner.empty() && owner != self_node_id_) {
         auto peer = GetPeerStub(owner);
         if (!peer) return {::grpc::StatusCode::UNAVAILABLE,
