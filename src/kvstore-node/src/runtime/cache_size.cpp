@@ -1,5 +1,10 @@
 #include "runtime/cache_size.h"
 
+#include <cstdlib>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
+
 #include <unistd.h>
 
 #include <algorithm>
@@ -124,6 +129,16 @@ bool ReadCacheSize(const std::function<const char*(const char*)>& getenv,
     }
     *out = size;
     return true;
+}
+
+void GiveBackLargeBlocks() {
+#ifdef __GLIBC__
+    // A threshold that has been set stays where it is.
+    mallopt(M_MMAP_THRESHOLD, 1 << 20);
+    // Each such block may be a mapping of its own. Linux allows a process 65530,
+    // and threads need some. Further blocks come from the heap.
+    mallopt(M_MMAP_MAX, 32768);
+#endif
 }
 
 }  // namespace kvcache::node::runtime

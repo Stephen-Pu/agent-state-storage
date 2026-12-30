@@ -272,6 +272,7 @@ int Run(int argc, char** argv) {
     cfg.tenant_id      = "kvstore-node-default";
     cfg.model_id       = "kvstore-node-default";
     cfg.flags          = 0;
+    kvcache::node::runtime::GiveBackLargeBlocks();
     // The first open decides the sizes for every later one.
     kv_ctx_tuning_t tuning{};
     tuning.pinned_pool_bytes   = cache.write_buffer_bytes;

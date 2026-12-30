@@ -31,4 +31,9 @@ uint64_t MemoryLimit();
 bool ReadCacheSize(const std::function<const char*(const char*)>& getenv,
                    uint64_t memory_bytes, CacheSize* out, std::string* err);
 
+// Call once, before the first entry. An evicted entry then gives its memory back
+// to the system. By default glibc soon takes blocks of up to 32 MiB from its
+// heap, where they leave holes: a cache of 1 GiB took 2 GiB.
+void GiveBackLargeBlocks();
+
 }  // namespace kvcache::node::runtime

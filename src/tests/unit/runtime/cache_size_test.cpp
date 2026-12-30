@@ -1,5 +1,10 @@
 #include "runtime/cache_size.h"
 
+#include <cstdlib>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
+
 #include <gtest/gtest.h>
 
 #include <filesystem>
@@ -8,6 +13,9 @@
 #include <string>
 
 using kvcache::node::runtime::CacheSize;
+#ifdef __GLIBC__
+using kvcache::node::runtime::GiveBackLargeBlocks;
+#endif
 using kvcache::node::runtime::MemoryLimit;
 using kvcache::node::runtime::ParseBytes;
 using kvcache::node::runtime::ReadCacheSize;
@@ -161,3 +169,17 @@ TEST(MemoryLimit, WorksInAContainerThatSeesOnlyItsOwnGroup) {
     v1.Put("sys/fs/cgroup/memory/memory.limit_in_bytes", "2147483648\n");
     EXPECT_EQ(MemoryLimit(v1.dir.string(), 7 * kGi), 2 * kGi);
 }
+
+#ifdef __GLIBC__
+TEST(GiveBackLargeBlocks, HoldsAfterALargerBlockWasFreed) {
+    GiveBackLargeBlocks();
+    // This is what makes glibc keep blocks of up to that size.
+    void* volatile large = std::malloc(30u << 20);
+    std::free(large);
+    const auto     mapped = mallinfo2().hblks;
+    void* volatile entry  = std::malloc(2u << 20);
+    EXPECT_EQ(mallinfo2().hblks, mapped + 1);
+    std::free(entry);
+    EXPECT_EQ(mallinfo2().hblks, mapped);
+}
+#endif
