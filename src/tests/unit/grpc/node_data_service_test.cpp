@@ -421,97 +421,65 @@ TEST_F(NodeDataFixture, LookupOpensPerTenantModelCtx) {
     EXPECT_EQ(svc_->CachedCtxCount(), 2u);
 }
 
-// Phase M-3 B — Reserve populates the NIXL RemoteMrDescriptor when the
-// pinned tier's MR is exportable; Fetch round-trips it back through
-// ImportRemoteMr. With the loopback backend used in this test the
-// slot MR isn't registered, so the descriptor field is allowed to be
-// empty — the assertion is structural (proto field present + handler
-// does not error). The active wire path is the import side: we feed a
-// hand-rolled descriptor minted via kv_export_mr on a buffer we
-// registered ourselves, and confirm the Fetch handler imports it
-// without rejecting the request.
-TEST_F(NodeDataFixture, FetchAcceptsRemoteMrDescriptor) {
-    // First do a Reserve so the response field even exists in the
-    // generated proto; we don't assert on its content (loopback may
-    // legitimately leave it empty).
-    const auto tokens = RangeTokens(12000, 2 * kChunkTokens);
-    const std::size_t bytes_total = tokens.size() * 64;
-    ::grpc::ClientContext rctx;
-    kvcache::proto::ReserveRequest rreq;
-    *rreq.mutable_locator() = BuildLocator(tenant_id_, model_id_, tokens,
-                                             bytes_total);
-    rreq.set_bytes(bytes_total);
-    kvcache::proto::ReserveResponse rresp;
-    ASSERT_TRUE(stub_->Reserve(&rctx, rreq, &rresp).ok());
+// This node uses the loopback backend, which reaches only its own memory. A
+// client may not name a place there, not even with a valid descriptor.
+TEST_F(NodeDataFixture, FetchDoesNotWriteIntoTheNode) {
+    constexpr std::size_t           kBytes = 2048;
+    const auto                      tokens = RangeTokens(12000, 2 * kChunkTokens);
+    ::grpc::ClientContext           c1, c2, c3, c4;
+    kvcache::proto::ReserveRequest  q1;
+    kvcache::proto::ReserveResponse r1;
+    *q1.mutable_locator() = BuildLocator(tenant_id_, model_id_, tokens, kBytes);
+    q1.set_bytes(kBytes);
+    ASSERT_TRUE(stub_->Reserve(&c1, q1, &r1).ok());
+    kvcache::proto::PublishRequest  q2;
+    kvcache::proto::PublishResponse r2;
+    q2.set_server_handle(r1.server_handle());
+    q2.set_watermark(kBytes);
+    ASSERT_TRUE(stub_->Publish(&c2, q2, &r2).ok());
+    kvcache::proto::SealRequest  q3;
+    kvcache::proto::SealResponse r3;
+    q3.set_server_handle(r1.server_handle());
+    for (uint32_t t : tokens) q3.add_tokens(t);
+    ASSERT_TRUE(stub_->Seal(&c3, q3, &r3).ok());
+    kvcache::proto::LookupRequest  q4;
+    kvcache::proto::LookupResponse r4;
+    q4.set_tenant_id(tenant_id_);
+    q4.set_model_id_hash(ModelIdHash(model_id_));
+    q4.set_tenant_id_hash(TenantIdHash(tenant_id_));
+    for (uint32_t t : tokens) q4.add_tokens(t);
+    ASSERT_TRUE(stub_->Lookup(&c4, q4, &r4).ok());
+    ASSERT_TRUE(r4.hit());
 
-    // The remote_mr_descriptor field exists in the response; structural check.
-    (void)rresp.remote_mr_descriptor();
-
-    // Drive an explicit Fetch with an empty descriptor — fallback path
-    // through dst_iova should still succeed.
-    ::grpc::ClientContext pctx;
-    kvcache::proto::PublishRequest preq;
-    preq.set_server_handle(rresp.server_handle());
-    preq.set_watermark(bytes_total);
-    kvcache::proto::PublishResponse presp;
-    ASSERT_TRUE(stub_->Publish(&pctx, preq, &presp).ok());
-
-    ::grpc::ClientContext sctx;
-    kvcache::proto::SealRequest sreq;
-    sreq.set_server_handle(rresp.server_handle());
-    for (uint32_t t : tokens) sreq.add_tokens(t);
-    kvcache::proto::SealResponse sresp;
-    ASSERT_TRUE(stub_->Seal(&sctx, sreq, &sresp).ok());
-
-    // Re-Lookup to mint a read handle.
-    ::grpc::ClientContext lctx;
-    kvcache::proto::LookupRequest lreq;
-    lreq.set_tenant_id(tenant_id_);
-    lreq.set_model_id_hash(ModelIdHash(model_id_));
-    lreq.set_tenant_id_hash(TenantIdHash(tenant_id_));
-    for (uint32_t t : tokens) lreq.add_tokens(t);
-    kvcache::proto::LookupResponse lresp;
-    ASSERT_TRUE(stub_->Lookup(&lctx, lreq, &lresp).ok());
-    ASSERT_TRUE(lresp.hit());
-
-    // Send a Fetch with an empty descriptor — must NOT fail just
-    // because the new field exists.
-    std::vector<uint8_t> dst_buf(bytes_total, 0);
-    ::grpc::ClientContext fctx;
-    kvcache::proto::FetchRequest freq;
-    freq.set_server_handle(lresp.server_handle());
-    freq.set_dst_iova(reinterpret_cast<uint64_t>(dst_buf.data()));
-    freq.set_dst_bytes(dst_buf.size());
-    freq.set_dst_mr_key(0);
-    // dst_remote_mr_descriptor intentionally left empty.
-    kvcache::proto::FetchResponse fresp;
-    auto fs = stub_->Fetch(&fctx, freq, &fresp);
-    EXPECT_TRUE(fs.ok()) << fs.error_message();
-
-    // One of a buffer in this process: the node must leave it registered.
-    uint32_t key = 0;
-    ASSERT_EQ(kv_register_local_mr(ctx_, dst_buf.data(), dst_buf.size(), &key), KV_OK);
+    std::string buffer(kBytes, '-');
+    uint32_t    key = 0;
+    ASSERT_EQ(kv_register_local_mr(ctx_, buffer.data(), buffer.size(), &key), KV_OK);
     std::string desc(64, '\0');
     std::size_t desc_len = 0;
     ASSERT_EQ(kv_export_mr(ctx_, key, reinterpret_cast<uint8_t*>(desc.data()), desc.size(),
                            &desc_len), KV_OK);
     desc.resize(desc_len);
-    for (int i = 0; i < 2; ++i) {
-        ::grpc::ClientContext        c;
-        kvcache::proto::FetchRequest q = freq;
-        q.set_dst_remote_mr_descriptor(desc);
-        EXPECT_TRUE(stub_->Fetch(&c, q, &fresp).ok()) << i;
+    for (const std::string& target : {desc, std::string(), std::string("\x01\x02\x03", 3)}) {
+        ::grpc::ClientContext         c;
+        kvcache::proto::FetchRequest  q;
+        kvcache::proto::FetchResponse r;
+        q.set_server_handle(r4.server_handle());
+        q.set_dst_bytes(kBytes);
+        q.set_dst_remote_mr_descriptor(target);
+        EXPECT_EQ(stub_->Fetch(&c, q, &r).error_code(), ::grpc::StatusCode::INVALID_ARGUMENT)
+            << target.size();
     }
-    EXPECT_EQ(kv_unregister_local_mr(ctx_, key), KV_OK);
+    EXPECT_EQ(buffer, std::string(kBytes, '-'));
 
-    // A malformed descriptor must surface as an error, not a crash —
-    // proves the handler actually parses the field.
-    ::grpc::ClientContext fctx2;
-    kvcache::proto::FetchRequest freq2 = freq;
-    freq2.set_dst_remote_mr_descriptor(std::string("\x01\x02\x03", 3));
-    kvcache::proto::FetchResponse fresp2;
-    auto fs2 = stub_->Fetch(&fctx2, freq2, &fresp2);
-    EXPECT_FALSE(fs2.ok());
+    // The buffer is still registered, and its owner can fetch into it.
+    kv_buffer_desc_t dst{};
+    dst.addr             = buffer.data();
+    dst.len              = buffer.size();
+    dst.mr_key           = key;
+    kv_completion_t done = 0;
+    EXPECT_EQ(kv_fetch(ctx_, r4.server_handle(), nullptr, 0, dst, &done), KV_OK);
+    EXPECT_EQ(buffer, std::string(kBytes, '\0'));
+    EXPECT_EQ(kv_unregister_local_mr(ctx_, key), KV_OK);
 }
 
 // Phase M-3 — direct exercise of the new C ABI surfaces.
@@ -521,10 +489,10 @@ TEST_F(NodeDataFixture, FetchAcceptsRemoteMrDescriptor) {
 //     callers can hand it over the wire.
 // Phase M-5 — HeadlessNode::Fetch honours a pre-registered dst.mr_key.
 //
-// Drives a full Reserve → Publish → Seal → Lookup → Fetch through the
-// gRPC service with the destination buffer registered up-front via the
-// new kv_register_local_mr C ABI. Asserts:
-//   * Fetch succeeds with dst_mr_key != 0.
+// Writes and looks up through the gRPC service, then fetches as an engine in
+// this process does, with the destination buffer registered up-front via
+// kv_register_local_mr. Asserts:
+//   * Fetch succeeds with mr_key != 0.
 //   * The same key is still valid after the Fetch completes (the
 //     handler did NOT unregister it — the second Fetch in a row would
 //     fail under the old "register & unregister per call" semantics
@@ -582,25 +550,21 @@ TEST_F(NodeDataFixture, FetchHonoursPreRegisteredDstMrKey) {
     ASSERT_NE(dst_key, 0u);
 
     auto issue_fetch = [&]() {
-        ::grpc::ClientContext fctx;
-        kvcache::proto::FetchRequest freq;
-        freq.set_server_handle(lresp.server_handle());
-        freq.set_dst_iova(reinterpret_cast<uint64_t>(dst.data()));
-        freq.set_dst_bytes(dst.size());
-        freq.set_dst_mr_key(dst_key);  // <-- pre-registered
-        kvcache::proto::FetchResponse fresp;
-        return stub_->Fetch(&fctx, freq, &fresp);
+        kv_buffer_desc_t to{};
+        to.addr              = dst.data();
+        to.len               = dst.size();
+        to.mr_key            = dst_key;  // <-- pre-registered
+        kv_completion_t done = 0;
+        return kv_fetch(ctx_, lresp.server_handle(), nullptr, 0, to, &done);
     };
 
     // Two Fetches back-to-back with the same pre-registered dst key
     // — the second proves the handler did not silently unregister it.
-    auto s1 = issue_fetch();
-    EXPECT_TRUE(s1.ok()) << s1.error_message();
+    EXPECT_EQ(issue_fetch(), KV_OK);
     EXPECT_EQ(std::memcmp(dst.data(), slot, bytes_total), 0);
 
     std::fill(dst.begin(), dst.end(), 0);
-    auto s2 = issue_fetch();
-    EXPECT_TRUE(s2.ok()) << s2.error_message();
+    EXPECT_EQ(issue_fetch(), KV_OK);
     EXPECT_EQ(std::memcmp(dst.data(), slot, bytes_total), 0)
         << "second fetch with the same dst key produced wrong bytes — "
            "handler probably unregistered the key after the first call";
@@ -707,13 +671,11 @@ TEST_F(NodeDataFixture, DramEvictionPrunesArtLeaf) {
     // still holds a handle to it.
     EXPECT_EQ(lookup_handle(canary_lo), 0u);
     std::vector<uint8_t>          dst(kBytesPerSeal);
-    ::grpc::ClientContext         fctx;
-    kvcache::proto::FetchRequest  freq;
-    kvcache::proto::FetchResponse fresp;
-    freq.set_server_handle(canary_h);
-    freq.set_dst_iova(reinterpret_cast<uint64_t>(dst.data()));
-    freq.set_dst_bytes(dst.size());
-    EXPECT_EQ(stub_->Fetch(&fctx, freq, &fresp).error_code(), ::grpc::StatusCode::NOT_FOUND);
+    kv_buffer_desc_t              to{};
+    kv_completion_t               done = 0;
+    to.addr = dst.data();
+    to.len  = dst.size();
+    EXPECT_EQ(kv_fetch(ctx_, canary_h, nullptr, 0, to, &done), KV_E_NOT_FOUND);
     release_handle(canary_h);
 }
 
@@ -742,7 +704,7 @@ TEST_F(NodeDataFixture, HandleOutlivesTheEntryItStandsFor) {
         ASSERT_TRUE(stub_->Seal(&c3, q3, &r3).ok());
     };
     write('A');
-    ::grpc::ClientContext          c1, c2, c3;
+    ::grpc::ClientContext          c1, c3;
     kvcache::proto::LookupRequest  look;
     kvcache::proto::LookupResponse found;
     look.set_tenant_id(tenant_id_);
@@ -757,12 +719,11 @@ TEST_F(NodeDataFixture, HandleOutlivesTheEntryItStandsFor) {
     // Data is kept by prefix, and the same prefix has the same data, so the
     // handle gives what was written last. It must be from one write only.
     std::string                   dst(kBytes, '-');
-    kvcache::proto::FetchRequest  fetch;
-    kvcache::proto::FetchResponse fetched;
-    fetch.set_server_handle(found.server_handle());
-    fetch.set_dst_iova(reinterpret_cast<uint64_t>(dst.data()));
-    fetch.set_dst_bytes(dst.size());
-    ASSERT_TRUE(stub_->Fetch(&c2, fetch, &fetched).ok());
+    kv_buffer_desc_t              to{};
+    kv_completion_t               done = 0;
+    to.addr = dst.data();
+    to.len  = dst.size();
+    ASSERT_EQ(kv_fetch(ctx_, found.server_handle(), nullptr, 0, to, &done), KV_OK);
     EXPECT_EQ(dst, std::string(kBytes, 'B'));
     kvcache::proto::ReleaseRequest  release;
     kvcache::proto::ReleaseResponse released;

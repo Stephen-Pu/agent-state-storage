@@ -299,6 +299,10 @@ int kv_import_remote_mr(kv_ctx_t*      ctx,
  * loopback backend, kv_import_remote_mr returns the key that its owner uses. */
 int kv_forget_remote_mr(kv_ctx_t* ctx, uint32_t mr_key);
 
+/* 1 if the key is of a region in another process, 0 if not. With the loopback
+ * backend it is always 0, also for a key from kv_import_remote_mr. */
+int kv_is_remote_mr(kv_ctx_t* ctx, uint32_t mr_key);
+
 /* Register a local memory region with the ctx's NIXL backend.
  * Engines typically register a long-lived fetch destination buffer
  * once at startup and pass the resulting key in

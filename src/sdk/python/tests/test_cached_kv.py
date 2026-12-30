@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 from concurrent.futures import ThreadPoolExecutor
 
+import grpc
 import pytest
 
 from cached_kv import CachedKv
@@ -41,3 +42,49 @@ def test_every_slot_has_a_place_of_its_own(tcp_node):
     cache = CachedKv(tcp_node.address)
     slots = [cache.reserve(e, 4096) for e in range(8)]
     assert sorted(s[6] for s in slots) == [i * 4096 * KiB for i in range(8)]
+
+
+@pytest.mark.parametrize("backend", ["loopback", "tcp"])
+def test_no_read_writes_into_the_node(fresh_node, monkeypatch, backend):
+    fresh_node.stop()
+    monkeypatch.setenv("KVCACHE_NIXL_BACKEND", backend)
+    fresh_node.start()
+    cache = CachedKv(fresh_node.address)
+    cache.write(1, 4096)
+    other = cache.reserve(2, 4096)
+    targets = {
+        "nothing": {},
+        "an address in the node": {"address": other[2]},
+        "no valid address": {"address": 4096},
+        "a region of the node": {"address": 1, "region": other[4]},
+        "a slot of the node": {"address": 1, "descriptor": other[5]},
+    }
+    accepted = []
+    for name, target in targets.items():
+        try:
+            cache.fetch_into(1, 4096, **target)
+            accepted.append(name)
+        except grpc.RpcError as e:
+            assert e.code() != grpc.StatusCode.UNAVAILABLE, name  # the node has gone
+    assert accepted == []
+    assert cache.has(1)
+
+
+def test_nobody_reads_what_another_tenant_has_left(tcp_node):
+    size = 4096
+    a, b = CachedKv(tcp_node.address, "a"), CachedKv(tcp_node.address, "b")
+    for e in range(16):  # more than there are slots
+        a.write(e, size, b"a" * size)
+    for e in range(16):
+        b.write(e, size)  # reserves and publishes, but sends nothing
+    assert [b.read(e, size) for e in range(16)] == [bytes(size)] * 16
+
+
+def test_no_entry_is_longer_than_its_slot(tcp_node):
+    cache = CachedKv(tcp_node.address)
+    slot = cache.reserve(1, 100)
+    for size in (101, 5 << 20, 1 << 40):
+        with pytest.raises(grpc.RpcError) as e:
+            cache.publish(slot, size)
+        assert e.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+    cache.publish(slot, 100)

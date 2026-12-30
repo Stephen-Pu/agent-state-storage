@@ -840,29 +840,29 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
     kv_ctx_t* ctx = CtxForHandle(request->server_handle());
     if (!ctx) return {::grpc::StatusCode::FAILED_PRECONDITION, "no ctx"};
     kv_buffer_desc_t dst{};
-    dst.addr     = reinterpret_cast<void*>(request->dst_iova());
     dst.len      = request->dst_bytes();
     dst.mem_type = 0;  // KV_MEM_HOST
-    dst.mr_key   = request->dst_mr_key();
 
-    // Phase M-3 B — if the client supplied a RemoteMrDescriptor for
-    // its destination buffer, import it through the NIXL backend and
-    // use the resulting local key as dst.mr_key. The legacy in-process
-    // path (dst_iova + dst_mr_key) stays the fallback so existing
-    // callers keep working.
+    // The client says where it wants the bytes. That must be in its own
+    // process: in this one, they would replace something of another client.
     struct Imported {
         kv_ctx_t* ctx;
         uint32_t  key = 0;
         ~Imported() { if (key != 0) kv_forget_remote_mr(ctx, key); }
     } imported{ctx};
     const std::string& rmd = request->dst_remote_mr_descriptor();
-    if (!rmd.empty()) {
-        int rc = kv_import_remote_mr(ctx,
-                                       reinterpret_cast<const uint8_t*>(rmd.data()),
-                                       rmd.size(), &imported.key);
-        if (rc != KV_OK) return ToGrpcStatus(rc, "kv_import_remote_mr");
-        dst.mr_key = imported.key;
+    if (rmd.empty()) {
+        return {::grpc::StatusCode::INVALID_ARGUMENT,
+                "Fetch: dst_remote_mr_descriptor is missing"};
     }
+    int rc = kv_import_remote_mr(ctx, reinterpret_cast<const uint8_t*>(rmd.data()),
+                                 rmd.size(), &imported.key);
+    if (rc != KV_OK) return ToGrpcStatus(rc, "kv_import_remote_mr");
+    if (!kv_is_remote_mr(ctx, imported.key)) {
+        return {::grpc::StatusCode::INVALID_ARGUMENT,
+                "Fetch: dst_remote_mr_descriptor describes memory of this node"};
+    }
+    dst.mr_key = imported.key;
 
     // The proto carries `repeated Range ranges`; the C ABI takes a flat
     // C array. We translate them 1:1 — empty list means "whole prefix".
@@ -879,7 +879,7 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
         ranges.push_back(out);
     }
     kv_completion_t cid = 0;
-    int rc = kv_fetch(ctx, request->server_handle(),
+    rc = kv_fetch(ctx, request->server_handle(),
                         ranges.empty() ? nullptr : ranges.data(),
                         ranges.size(), dst, &cid);
     if (rc != KV_OK) return ToGrpcStatus(rc, "kv_fetch");

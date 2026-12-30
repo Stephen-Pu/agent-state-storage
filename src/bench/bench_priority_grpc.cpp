@@ -144,9 +144,8 @@ void RunClass(NodeData::Stub* stub,
         kvcache::proto::FetchRequest freq;
         freq.set_server_handle(handle);
         freq.set_priority(prio);
-        // Empty dst — server falls back to legacy in-process path
-        // (the service shares HeadlessNode with the seeder, so the
-        // bytes are reachable without MR-export gymnastics).
+        // TODO: the server refuses this, as it did before: it does not say
+        // where the bytes go. So the numbers are of calls that move no data.
         kvcache::proto::FetchResponse fresp;
         auto fs = stub->Fetch(&fctx, freq, &fresp);
 

@@ -34,13 +34,15 @@ class CachedKv:
         return self._call("Reserve", _data(1, locator), _number(2, size))
 
     def write(self, entry: int, size: int, content: bytes | None = None) -> None:
-        """Without `content` the entry has whatever was in the memory."""
+        """Without `content` nothing is sent, and the entry is all zeros."""
         slot = self.reserve(entry, size)
         if content is not None:
             self.put(slot, content)
-        handle = _fixed64(1, slot[1])
-        self._call("Publish", handle, _number(2, size))
-        self._call("Seal", handle, _data(2, self._tokens(entry)))
+        self.publish(slot, size)
+        self._call("Seal", _fixed64(1, slot[1]), _data(2, self._tokens(entry)))
+
+    def publish(self, slot: dict[int, int | bytes], size: int) -> None:
+        self._call("Publish", _fixed64(1, slot[1]), _number(2, size))
 
     @staticmethod
     def put(slot: dict[int, int | bytes], content: bytes) -> None:
@@ -85,14 +87,20 @@ class CachedKv:
             port = server.getsockname()[1]
             here = struct.pack("<H9sHIQ", 9, b"127.0.0.1", port, 1, size)
             try:
-                self._call("Fetch", _fixed64(1, found[3]), _number(3, 1), _number(4, size),
-                           _data(7, here))
+                self._call("Fetch", _fixed64(1, found[3]), _number(4, size), _data(7, here))
             finally:
                 with socket.create_connection(("127.0.0.1", port)) as s:
                     s.sendall(bytes(21))
                 thread.join()
         self._call("Release", _fixed64(1, found[3]))
         return bytes(got)
+
+    def fetch_into(self, entry: int, size: int, address: int = 0, region: int = 0,
+                   descriptor: bytes = b"") -> None:
+        """Ask for the entry at any place. `address` and `region` are fields that
+        the node had once."""
+        self._call("Fetch", _fixed64(1, self._lookup(entry)[3]), _number(3, address),
+                   _number(4, size), _number(5, region), _data(7, descriptor))
 
     @staticmethod
     def _tokens(entry: int) -> bytes:
