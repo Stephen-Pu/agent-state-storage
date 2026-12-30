@@ -87,6 +87,33 @@ std::size_t DecodeBody(const uint8_t* p, std::size_t n, std::vector<Mutation>* o
     return off;
 }
 
+// The file ends `n` bytes into a record that claims a body of `claim` bytes. Is
+// what is there the beginning of such a body? A damaged block can start like one
+// by chance; hardly any does with a key of a sensible length.
+bool IsCutShort(const uint8_t* p, std::size_t n, std::size_t claim) {
+    constexpr std::size_t kLongestKey = 1u << 20;
+    if (claim + 4 <= n) return false;  // nothing is missing
+    if (n < 4) return true;
+    const uint32_t count = GetU32(p);
+    std::size_t off = 4;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (off >= claim) return false;
+        if (off >= n) return true;
+        const uint8_t op = p[off++];
+        if (op != Mutation::kPut && op != Mutation::kDel) return false;
+        for (int field = 0; field < 2; ++field) {  // key, value
+            if (claim - off < 4) return false;
+            if (n - off < 4) return true;
+            const uint32_t len = GetU32(p + off);
+            off += 4;
+            if (len > claim - off || (field == 0 && len > kLongestKey)) return false;
+            if (len > n - off) return true;
+            off += len;
+        }
+    }
+    return off == claim;
+}
+
 bool WriteAll(int fd, const char* p, std::size_t n, std::string* err) {
     while (n > 0) {
         const ssize_t w = ::write(fd, p, n);
@@ -142,9 +169,9 @@ std::unique_ptr<OrderedLogStore> OrderedLogStore::Open(const std::string& path, 
     }
     if (!existed) FsyncParentDir(path);
 
-    // Replay every complete record. A bad record at the end is a torn append
-    // and is truncated; a bad record with more data after it is corruption,
-    // and Open refuses rather than delete what follows.
+    // Replay every complete record. An append that a crash cut off is truncated.
+    // Any other bad record is damage, and Open refuses rather than delete it and
+    // what follows.
     std::vector<uint8_t> buf;
     if (!persist::ReadWholeFile(s->fd_, path, &buf, err)) return nullptr;
 
@@ -157,11 +184,10 @@ std::unique_ptr<OrderedLogStore> OrderedLogStore::Open(const std::string& path, 
         // own, so a damaged length does not make the record unreadable.
         const std::size_t blen = DecodeBody(body, buf.size() - off - 8, &batch);
         if (blen == 0 || Crc32(body, blen) != GetU32(body + blen)) {
-            if (!persist::IsTornTail(buf, off, rec_len, kMinRecord)) {
-                if (err) {
-                    *err = path + " is corrupt at offset " + std::to_string(off) +
-                           " with more data after it; refusing to truncate";
-                }
+            const bool cut_short =
+                rec_len >= kMinRecord && IsCutShort(body, buf.size() - off - 4, rec_len - 8);
+            if (!persist::IsTornTail(buf, off, rec_len, kMinRecord, cut_short)) {
+                if (err) *err = persist::DamagedLog(path, off, rec_len, buf.size());
                 return nullptr;
             }
             break;
@@ -174,6 +200,7 @@ std::unique_ptr<OrderedLogStore> OrderedLogStore::Open(const std::string& path, 
         off += blen + 8;
     }
     if (off < buf.size()) {
+        persist::WarnTornTail(path, off, buf.size());
         if (::ftruncate(s->fd_, static_cast<off_t>(off)) != 0) {
             if (err) *err = std::string("ftruncate: ") + std::strerror(errno);
             return nullptr;
@@ -241,7 +268,6 @@ bool OrderedLogStore::MaybeCompactLocked(std::string* err) {
     std::vector<Mutation> chunk;
     std::size_t chunk_bytes = 0;
     auto flush = [&]() {
-        if (chunk.empty()) return;
         const std::string rec = EncodeRecord(chunk);
         ok = ok && WriteAll(tfd, rec.data(), rec.size(), err);
         written += rec.size();
@@ -253,6 +279,9 @@ bool OrderedLogStore::MaybeCompactLocked(std::string* err) {
         chunk_bytes += k.size() + v.size();
         if (chunk_bytes >= (1u << 20)) flush();
     }
+    if (!chunk.empty()) flush();
+    // An empty record at the end. A bad last record can be an append that did
+    // not finish; this way none of the records above is ever the last.
     flush();
     if (ok && ::fsync(tfd) != 0) {
         if (err) *err = std::string("fsync: ") + std::strerror(errno);
