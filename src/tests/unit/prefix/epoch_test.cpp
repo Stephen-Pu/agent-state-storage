@@ -110,3 +110,53 @@ TEST(EpochManagerTest, ActiveReadersCount) {
     }
     EXPECT_EQ(mgr.ActiveReaders(), 0u);
 }
+
+// A server starts and ends threads all the time, so over its life there are
+// more of them than can read at once.
+TEST(EpochManagerTest, ThreadsThatHaveEndedTakeNoSlot) {
+    EpochManager mgr;
+    for (std::size_t i = 0; i < 2 * EpochManager::kMaxReaders + 10; ++i) {
+        std::thread([&mgr] { EpochGuard g(mgr); }).join();
+    }
+    EXPECT_EQ(mgr.ActiveReaders(), 0u);
+}
+
+TEST(EpochManagerTest, MoreReadersThanSlotsWaitForOne) {
+    EpochManager            mgr;
+    std::vector<EpochGuard> held;
+    for (std::size_t i = 0; i < EpochManager::kMaxReaders; ++i) held.emplace_back(mgr);
+    std::atomic<int>         done{0};
+    std::vector<std::thread> waiting;
+    for (int i = 0; i < 20; ++i) {
+        waiting.emplace_back([&] {
+            EpochGuard g(mgr);
+            ++done;
+        });
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    EXPECT_EQ(done, 0);
+    held.pop_back();
+    for (auto& t : waiting) t.join();
+    EXPECT_EQ(done, 20);
+    held.clear();
+    EXPECT_EQ(mgr.ActiveReaders(), 0u);
+}
+
+// The end of one read must not take the protection from another.
+TEST(EpochManagerTest, TwoReadsOfOneThreadAreSeparate) {
+    EpochManager mgr;
+    EpochGuard   outer(mgr);
+    { EpochGuard inner(mgr); }
+    int run_count = 0;
+    mgr.Retire([&] { ++run_count; });
+    EXPECT_EQ(mgr.Reclaim(), 0u) << "the outer read is still under way";
+    EXPECT_EQ(run_count, 0);
+    // It may also end on another thread.
+    std::thread([g = std::move(outer), &mgr]() mutable {
+        EpochGuard last(mgr);
+        last = std::move(g);  // ends the read that `last` stood for
+        EXPECT_EQ(mgr.ActiveReaders(), 1u);
+        EXPECT_EQ(mgr.Reclaim(), 0u);
+    }).join();
+    EXPECT_EQ(mgr.Reclaim(), 1u);
+}
