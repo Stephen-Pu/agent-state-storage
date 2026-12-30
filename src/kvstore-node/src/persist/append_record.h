@@ -23,7 +23,7 @@ namespace kvcache::node::persist {
 inline bool AppendRecord(int fd, const void* rec, std::size_t n, int (*sync)(int), bool* broken,
                          std::string* err) {
     if (*broken) {
-        if (err) *err = "log is read-only: an earlier failed append could not be undone";
+        if (err) *err = "log is read-only after an earlier write error, until a restart";
         return false;
     }
     const off_t end = ::lseek(fd, 0, SEEK_END);

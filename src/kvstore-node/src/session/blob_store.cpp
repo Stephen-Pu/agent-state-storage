@@ -12,6 +12,7 @@
 #include <random>
 
 #include "b3_facade.h"
+#include "persist/directory.h"
 
 namespace kvcache::node::session {
 
@@ -71,19 +72,14 @@ class DiskWriter final : public BlobStore::Writer {
         }
         ::close(fd_);
         fd_ = -1;
+        const auto dir = persist::Directory::Of(final_);
+        if (!dir.IsOpen(err)) return false;
         if (::rename(tmp_.c_str(), final_.c_str()) != 0) {
             if (err) *err = Errno("rename");
             return false;
         }
         committed_ = true;
-        // Make the rename itself durable.
-        const std::string dir = std::filesystem::path(final_).parent_path().string();
-        const int dfd = ::open(dir.c_str(), O_RDONLY);
-        if (dfd >= 0) {
-            ::fsync(dfd);
-            ::close(dfd);
-        }
-        return true;
+        return dir.Sync(err);
     }
 
    private:
@@ -142,6 +138,7 @@ std::unique_ptr<BlobStore> BlobStore::Open(const std::string& dir, std::string* 
         if (err) *err = "create " + dir + ": " + ec.message();
         return nullptr;
     }
+    if (!persist::Directory::Of(dir).Sync(err)) return nullptr;
     // Remove temp files a crash left behind.
     for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
         const std::string fname = e.path().filename().string();
@@ -239,7 +236,8 @@ bool BlobStore::Read(const std::string& tenant, const std::string& name,
     return ok;
 }
 
-std::optional<uint64_t> BlobStore::Size(const std::string& tenant, const std::string& name) const {
+std::optional<uint64_t> BlobStore::Size(const std::string& tenant, const std::string& name,
+                                        std::string* err) const {
     if (dir_.empty()) {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = mem_.find(MemKey(tenant, name));
@@ -247,16 +245,27 @@ std::optional<uint64_t> BlobStore::Size(const std::string& tenant, const std::st
         return it->second->size();
     }
     struct stat st {};
-    if (::stat(PathFor(tenant, name).c_str(), &st) != 0) return std::nullopt;
+    if (::stat(PathFor(tenant, name).c_str(), &st) != 0) {
+        if (errno != ENOENT && err) *err = Errno("stat");
+        return std::nullopt;
+    }
     return static_cast<uint64_t>(st.st_size);
 }
 
-bool BlobStore::Delete(const std::string& tenant, const std::string& name) {
+bool BlobStore::Delete(const std::string& tenant, const std::string& name, std::string* err) {
     if (dir_.empty()) {
         std::lock_guard<std::mutex> lk(mu_);
         return mem_.erase(MemKey(tenant, name)) > 0;
     }
-    return ::unlink(PathFor(tenant, name).c_str()) == 0;
+    const auto dir = persist::Directory(dir_);
+    if (!dir.IsOpen(err)) return false;
+    const bool existed = ::unlink(PathFor(tenant, name).c_str()) == 0;
+    if (!existed && errno != ENOENT) {
+        if (err) *err = Errno("unlink");
+        return false;
+    }
+    // Also when there was no blob: an earlier delete may have failed here.
+    return dir.Sync(err) && existed;
 }
 
 }  // namespace kvcache::node::session

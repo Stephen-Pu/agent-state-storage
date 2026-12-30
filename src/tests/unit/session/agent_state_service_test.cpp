@@ -1,11 +1,15 @@
 // M1 — agentstate.v1 service over a real in-process gRPC server.
 #include "session/agent_state_service.h"
 
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <gtest/gtest.h>
 #include <grpcpp/grpcpp.h>
 #include <grpcpp/security/credentials.h>
 
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <memory>
 #include <set>
@@ -433,6 +437,64 @@ std::string Slurp(const std::string& path) {
 bool Sh(const std::string& cmd) { return std::system((cmd + " >/dev/null 2>&1").c_str()) == 0; }
 
 }  // namespace
+
+// "No such blob" must mean that there is none, not that the disk failed.
+TEST(AgentStateServiceDisk, FailedBlobDeleteOrStatIsAnError) {
+    if (::geteuid() == 0) GTEST_SKIP() << "permissions do not stop root";
+    const std::string dir = (std::filesystem::temp_directory_path() /
+                             ("agent_state_disk_" + std::to_string(::getpid()))).string();
+    std::string err;
+    auto store = OrderedLogStore::Open("", &err);
+    auto blobs = BlobStore::Open(dir, &err);
+    ASSERT_NE(blobs, nullptr) << err;
+    AgentStateServiceImpl svc(store.get(), blobs.get());
+    ::grpc::ServerBuilder b;
+    int port = 0;
+    b.AddListeningPort("127.0.0.1:0", ::grpc::InsecureServerCredentials(), &port);
+    b.RegisterService(&svc);
+    auto server = b.BuildAndStart();
+    ASSERT_TRUE(server);
+    auto stub = asv1::AgentState::NewStub(::grpc::CreateChannel(
+        "127.0.0.1:" + std::to_string(port), ::grpc::InsecureChannelCredentials()));
+
+    auto remove = [&](bool* existed) {
+        ::grpc::ClientContext ctx;
+        asv1::DeleteBlobRequest req;
+        req.set_tenant("t");
+        req.set_name("n");
+        asv1::DeleteBlobResponse resp;
+        auto st  = stub->DeleteBlob(&ctx, req, &resp);
+        *existed = resp.existed();
+        return st;
+    };
+    auto stat = [&](bool* exists) {
+        ::grpc::ClientContext ctx;
+        asv1::StatBlobRequest req;
+        req.set_tenant("t");
+        req.set_name("n");
+        asv1::StatBlobResponse resp;
+        auto st = stub->StatBlob(&ctx, req, &resp);
+        *exists = resp.exists();
+        return st;
+    };
+
+    auto w = blobs->Create("t", "n", &err);
+    ASSERT_TRUE(w && w->Write("x", 1, &err) && w->Commit(&err)) << err;
+    bool there = false;
+    ::chmod(dir.c_str(), 0500);
+    EXPECT_EQ(remove(&there).error_code(), ::grpc::StatusCode::INTERNAL);
+    ::chmod(dir.c_str(), 0600);
+    EXPECT_EQ(stat(&there).error_code(), ::grpc::StatusCode::INTERNAL);
+    ::chmod(dir.c_str(), 0700);
+    EXPECT_TRUE(stat(&there).ok());
+    EXPECT_TRUE(there);
+    EXPECT_TRUE(remove(&there).ok());
+    EXPECT_TRUE(there);
+    EXPECT_TRUE(remove(&there).ok());
+    EXPECT_FALSE(there);
+    server->Shutdown();
+    std::filesystem::remove_all(dir);
+}
 
 TEST(AgentStateServiceTls, TlsTenantComesFromCertificate) {
     if (!OpensslAvailable()) GTEST_SKIP() << "openssl(1) not on PATH";

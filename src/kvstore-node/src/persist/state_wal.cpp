@@ -9,6 +9,7 @@
 #include <cstring>
 
 #include "persist/append_record.h"
+#include "persist/directory.h"
 #include "persist/read_file.h"
 #include "persist/torn_tail.h"
 
@@ -117,6 +118,8 @@ std::unique_ptr<StateWal> StateWal::Open(const std::string& path, std::string* e
         if (err) *err = std::string("state_wal open(append) ") + path + ": " + std::strerror(errno);
         return nullptr;
     }
+    // Without this a crash can remove a new log with all that is acknowledged.
+    if (!Directory::Of(path).Sync(err)) return nullptr;
     return self;
 }
 

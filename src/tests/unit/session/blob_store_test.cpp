@@ -69,7 +69,7 @@ TEST_P(BlobStoreDisk, RoundTripLargeBlob) {
     const std::string data = Pattern(5u << 20);
     ASSERT_TRUE(Put("t1", "ws/snap-1.tar", data));
     EXPECT_EQ(Read("t1", "ws/snap-1.tar").value_or(""), data);
-    EXPECT_EQ(store_->Size("t1", "ws/snap-1.tar").value_or(0), data.size());
+    EXPECT_EQ(store_->Size("t1", "ws/snap-1.tar", nullptr).value_or(0), data.size());
 }
 
 TEST_P(BlobStoreDisk, UncommittedWriterLeavesNoBlob) {
@@ -80,7 +80,7 @@ TEST_P(BlobStoreDisk, UncommittedWriterLeavesNoBlob) {
         ASSERT_TRUE(w->Write("abc", 3, &err));
     }  // destroyed without Commit
     EXPECT_FALSE(Read("t1", "half").has_value());
-    EXPECT_FALSE(store_->Size("t1", "half").has_value());
+    EXPECT_FALSE(store_->Size("t1", "half", nullptr).has_value());
     if (!dir_.empty()) {
         // No temp files left behind.
         std::size_t files = 0;
@@ -122,8 +122,8 @@ TEST_P(BlobStoreDisk, SurvivesReopen) {
 
 TEST_P(BlobStoreDisk, DeleteThenMissing) {
     ASSERT_TRUE(Put("t1", "gone", "x"));
-    EXPECT_TRUE(store_->Delete("t1", "gone"));
-    EXPECT_FALSE(store_->Delete("t1", "gone"));
+    EXPECT_TRUE(store_->Delete("t1", "gone", nullptr));
+    EXPECT_FALSE(store_->Delete("t1", "gone", nullptr));
     std::string err;
     EXPECT_FALSE(store_->Read("t1", "gone", [](const char*, std::size_t) { return true; }, &err));
     EXPECT_TRUE(err.empty());  // not found is not an error
@@ -132,7 +132,7 @@ TEST_P(BlobStoreDisk, DeleteThenMissing) {
 TEST_P(BlobStoreDisk, EmptyBlobIsAllowed) {
     ASSERT_TRUE(Put("t1", "empty", ""));
     EXPECT_EQ(Read("t1", "empty").value_or("missing"), "");
-    EXPECT_EQ(store_->Size("t1", "empty").value_or(99), 0u);
+    EXPECT_EQ(store_->Size("t1", "empty", nullptr).value_or(99), 0u);
 }
 
 INSTANTIATE_TEST_SUITE_P(Modes, BlobStoreDisk, ::testing::Values(false, true),

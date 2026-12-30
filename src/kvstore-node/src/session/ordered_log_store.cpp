@@ -11,6 +11,7 @@
 #include <cstring>
 
 #include "persist/append_record.h"
+#include "persist/directory.h"
 #include "persist/read_file.h"
 #include "persist/torn_tail.h"
 
@@ -128,17 +129,6 @@ bool WriteAll(int fd, const char* p, std::size_t n, std::string* err) {
     return true;
 }
 
-// Make a create or rename in `path`'s directory durable.
-void FsyncParentDir(const std::string& path) {
-    const auto slash = path.find_last_of('/');
-    const std::string dir = slash == std::string::npos ? "." : path.substr(0, slash + 1);
-    const int dfd = ::open(dir.c_str(), O_RDONLY);
-    if (dfd >= 0) {
-        ::fsync(dfd);
-        ::close(dfd);
-    }
-}
-
 bool PrefixMatches(const std::string& key, const std::string& prefix) {
     return key.size() >= prefix.size() && key.compare(0, prefix.size(), prefix) == 0;
 }
@@ -152,7 +142,6 @@ std::unique_ptr<OrderedLogStore> OrderedLogStore::Open(const std::string& path, 
     if (path.empty()) return s;
 
     s->path_ = path;
-    const bool existed = ::access(path.c_str(), F_OK) == 0;
     s->fd_   = ::open(path.c_str(), O_RDWR | O_CREAT, 0600);
     if (s->fd_ < 0) {
         if (err) *err = "open " + path + ": " + std::strerror(errno);
@@ -167,7 +156,8 @@ std::unique_ptr<OrderedLogStore> OrderedLogStore::Open(const std::string& path, 
         }
         return nullptr;
     }
-    if (!existed) FsyncParentDir(path);
+    // Without this a crash can remove a new log with all that is acknowledged.
+    if (!persist::Directory::Of(path).Sync(err)) return nullptr;
 
     // Replay every complete record. An append that a crash cut off is truncated.
     // Any other bad record is damage, and Open refuses rather than delete it and
@@ -249,6 +239,8 @@ bool OrderedLogStore::MaybeCompactLocked(std::string* err) {
     if (fd_ < 0) return true;
     if (log_bytes_ <= std::max(compact_min_bytes_, 2 * live_bytes_)) return true;
 
+    const auto dir = persist::Directory::Of(path_);
+    if (!dir.IsOpen(err)) return false;
     const std::string tmp = path_ + ".compact";
     const int tfd = ::open(tmp.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
     if (tfd < 0) {
@@ -296,13 +288,21 @@ bool OrderedLogStore::MaybeCompactLocked(std::string* err) {
         ::unlink(tmp.c_str());
         return false;
     }
-    FsyncParentDir(path_);
     // Keep appending through the compacted file's own descriptor: no reopen
     // that could fail and leave us writing to the unlinked old log.
     ::close(fd_);
     fd_        = tfd;
     log_bytes_ = written;
     ::lseek(fd_, static_cast<off_t>(log_bytes_), SEEK_SET);
+    // A crash may now bring the old log back. It has everything acknowledged so
+    // far, but would not have what we append from here on.
+    std::string serr;
+    if (!dir.Sync(&serr)) {
+        broken_ = true;
+        std::fprintf(stderr, "%s: no more writes until a restart: %s\n", path_.c_str(), serr.c_str());
+        if (err) *err = serr;
+        return false;
+    }
     return true;
 }
 

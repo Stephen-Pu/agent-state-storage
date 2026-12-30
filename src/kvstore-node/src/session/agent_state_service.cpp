@@ -358,10 +358,12 @@ Status AgentStateServiceImpl::StatBlob(Ctx* ctx, const asv1::StatBlobRequest* re
                                        asv1::StatBlobResponse* resp) {
     std::string tenant;
     if (auto st = ResolveTenant(ctx, req->tenant(), &tenant); !st.ok()) return st;
-    if (auto size = blobs_->Size(tenant, req->name())) {
+    std::string err;
+    if (auto size = blobs_->Size(tenant, req->name(), &err)) {
         resp->set_exists(true);
         resp->set_size(*size);
     }
+    if (!err.empty()) return Internal("stat blob", err);
     return Status::OK;
 }
 
@@ -369,7 +371,9 @@ Status AgentStateServiceImpl::DeleteBlob(Ctx* ctx, const asv1::DeleteBlobRequest
                                          asv1::DeleteBlobResponse* resp) {
     std::string tenant;
     if (auto st = ResolveTenant(ctx, req->tenant(), &tenant); !st.ok()) return st;
-    resp->set_existed(blobs_->Delete(tenant, req->name()));
+    std::string err;
+    resp->set_existed(blobs_->Delete(tenant, req->name(), &err));
+    if (!err.empty()) return Internal("delete blob", err);
     return Status::OK;
 }
 
