@@ -37,6 +37,7 @@
 #include <cstdint>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -244,6 +245,16 @@ class NodeDataServiceImpl final : public kvcache::proto::NodeData::Service {
     // resolved (the kv_ctx_t* doesn't expose them externally).
     struct HandleHashes { uint64_t tenant_hash; uint64_t model_hash; };
     std::unordered_map<uint64_t, HandleHashes> handle_to_hashes_;
+
+    // Slots that are reserved and not sealed yet. The client may be gone, so
+    // one that has not been used for its ttl is given up when slots run out.
+    struct Reservation {
+        kv_ctx_t*                             ctx;
+        std::chrono::seconds                  ttl;
+        std::chrono::steady_clock::time_point expires;
+    };
+    std::unordered_map<uint64_t, Reservation> reservations_;
+    bool ReleaseExpiredReservations();  // true if it freed a slot
 
     // Phase N-5 — handle→owner-CN binding. When tenant cert binding
     // is on, Reserve / Lookup record the minting peer's cert CN here;
