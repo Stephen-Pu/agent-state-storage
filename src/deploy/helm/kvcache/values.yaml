@@ -78,9 +78,10 @@ node:
       bytes: "1Ti"
     cold:
       enabled: false
-  # tcp | ucx | loopback. "ucx" (RDMA) needs a node image built with
-  # -DKVCACHE_ENABLE_UCX=ON; the standard image exits with it.
-  nixlBackend: "tcp"
+  # A second way to the cached KV, next to gRPC: loopback (none) | tcp | ucx.
+  # "tcp" has no authentication and no encryption. "ucx" (RDMA) needs a node
+  # image built with -DKVCACHE_ENABLE_UCX=ON; the standard image exits with it.
+  nixlBackend: "loopback"
   resources:
     requests: { cpu: "4",   memory: "150Gi" }
     limits:   { cpu: "8",   memory: "300Gi" }

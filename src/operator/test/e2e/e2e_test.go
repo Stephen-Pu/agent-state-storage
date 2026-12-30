@@ -170,7 +170,6 @@ func sampleCluster(ns string) *kvcachev1alpha1.KVCacheCluster {
 		Spec: kvcachev1alpha1.KVCacheClusterSpec{
 			NodeReplicas: 3,
 			Image:        "ghcr.io/stephen-pu/kvcache:e2e",
-			NixlBackend:  "tcp",
 			Tier: kvcachev1alpha1.TierSpec{
 				PinnedBytes: "1Gi",
 				DramBytes:   "1Gi",

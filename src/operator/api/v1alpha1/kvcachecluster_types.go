@@ -19,8 +19,10 @@ type KVCacheClusterSpec struct {
 	// Tier capacities — apply per node.
 	Tier TierSpec `json:"tier"`
 
-	// NIXL backend selection (LLD §3.5, D-NET-1).
-	// +kubebuilder:validation:Enum=ucx;gdr;gds;tcp;nvlink;loopback
+	// A second way to the cached KV, next to gRPC. "loopback", also the default:
+	// none. "tcp" has no authentication and no encryption. "ucx" (RDMA) needs a
+	// node image that is built with it.
+	// +kubebuilder:validation:Enum=loopback;tcp;ucx
 	NixlBackend string `json:"nixlBackend,omitempty"`
 
 	// Bring-your-own etcd. When false (default) the operator creates an

@@ -40,7 +40,7 @@ spec:
                     enableCold:   {type: boolean}
                 nixlBackend:
                   type: string
-                  enum: [ucx, gdr, gds, tcp, nvlink, loopback]
+                  enum: [loopback, tcp, ucx]
                 byoEtcd:
                   type: boolean
                 etcdEndpoints:

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import socket
+import struct
 from concurrent.futures import ThreadPoolExecutor
 
 import grpc
@@ -88,3 +90,20 @@ def test_no_entry_is_longer_than_its_slot(tcp_node):
             cache.publish(slot, size)
         assert e.value.code() == grpc.StatusCode.INVALID_ARGUMENT
     cache.publish(slot, 100)
+
+
+def test_node_without_a_transport_connects_to_nobody(fresh_node):
+    cache = CachedKv(fresh_node.address)
+    cache.write(1, 4096)
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        here = struct.pack("<H9sHIQ", 9, b"127.0.0.1", server.getsockname()[1], 1, 4096)
+        with pytest.raises(grpc.RpcError):
+            cache.fetch_into(1, 4096, descriptor=here)
+        server.settimeout(0.5)
+        with pytest.raises(TimeoutError):
+            server.accept()
+    assert "memory transport" not in fresh_node.log()
+
+
+def test_tcp_transport_comes_with_a_warning(tcp_node):
+    assert "WARNING: the tcp memory transport" in tcp_node.log()
