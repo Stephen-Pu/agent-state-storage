@@ -286,6 +286,64 @@ int Run(int argc, char** argv) {
         // The listener requires client certs: take the tenant from them.
         agent_state.EnableCertTenant(nullptr);
     }
+
+    // ---- Phase Q-1: optional cluster registration + fan-out, part 1 --
+    // Calls arrive as soon as `grpc` exists, and the service reads what is
+    // set here without a lock. So nothing may be set later. Declared before
+    // `grpc`, so that these outlive the last call.
+    std::unique_ptr<kvcache::node::cluster::HttpEtcdClient> etcd;
+    std::unique_ptr<kvcache::node::routing::HrwRing>        ring;
+    std::unique_ptr<kvcache::node::cluster::NodeDirectory>  directory;
+    std::unique_ptr<kvcache::node::cluster::NodeRegistrar>  registrar;
+    std::unique_ptr<kvcache::node::cluster::BloomPublisher> publisher;
+    if (!node_id.empty() && !etcd_endpoints.empty() && !advertise_host.empty()) {
+        kvcache::node::cluster::HttpEtcdClient::Options eo;
+        eo.endpoint = etcd_endpoints;
+        // The in-cluster etcd StatefulSet may still be pulling its image when
+        // this pod starts. Serve meanwhile; the registrar, the directory and
+        // the publisher each keep trying until etcd is there.
+        eo.require_reply = false;
+        std::string eerr;
+        etcd = kvcache::node::cluster::HttpEtcdClient::Create(eo, &eerr);
+        if (!etcd) {
+            std::fprintf(stderr, "kvstore-node: --etcd-endpoints: %s; running single-node\n",
+                         eerr.c_str());
+        }
+    }
+    if (etcd) {
+        ring      = std::make_unique<kvcache::node::routing::HrwRing>();
+        directory = std::make_unique<kvcache::node::cluster::NodeDirectory>(etcd.get(), ring.get());
+        svc.EnableForwarding(node_id, ring.get(), directory.get());
+        std::fprintf(stderr, "kvstore-node: cross-node Lookup fan-out enabled\n");
+
+        // Phase N-2 — dial peers with the TLS material the server listens
+        // with, so that forwarding is encrypted and mutually authenticated.
+        if (!tls_ca.empty() && !tls_cert.empty() && !tls_key.empty()) {
+            std::string terr;
+            auto creds = kvcache::node::grpc_server::PeerCredentials(
+                tls_ca, tls_cert, tls_key, grpc_opts.tls_refresh_sec, &terr);
+            if (!creds) {
+                std::fprintf(stderr, "kvstore-node: %s\n", terr.c_str());
+                kv_ctx_close(ctx);
+                return 1;
+            }
+            // Not a flag: a node that does not know it must still start when
+            // the operator is newer.
+            const char* peer_name = std::getenv("KVCACHE_TLS_PEER_NAME");
+            svc.EnableMtlsClient(std::move(creds), peer_name ? peer_name : "");
+            std::fprintf(stderr, "kvstore-node: peer-stub mTLS enabled\n");
+        }
+
+        // Phase K-8 — bloom sketch, under the registrar's lease so that it
+        // disappears with the node.
+        kvcache::node::cluster::BloomPublisher::Options bo;
+        bo.node_id = node_id;
+        bo.lease   = [&registrar] { return registrar->Lease(); };  // set before Start()
+        publisher  = std::make_unique<kvcache::node::cluster::BloomPublisher>(etcd.get(), bo);
+        svc.EnableSketchPublishing(publisher.get());
+        std::fprintf(stderr, "kvstore-node: bloom-sketch fan-out enabled\n");
+    }
+
     kvcache::node::grpc_server::GrpcServer grpc(
         grpc_opts, std::vector<::grpc::Service*>{&svc, &agent_state});
     if (!grpc.Ok()) {
@@ -307,102 +365,28 @@ int Run(int argc, char** argv) {
             grpc_opts.bind_host.c_str(), static_cast<unsigned>(grpc.BoundPort()));
     }
 
-    // ---- Phase Q-1: optional cluster registration + fan-out ---------
-    std::unique_ptr<kvcache::node::cluster::HttpEtcdClient>     etcd;
-    std::unique_ptr<kvcache::node::routing::HrwRing>            ring;
-    std::unique_ptr<kvcache::node::cluster::NodeDirectory>      directory;
-    std::unique_ptr<kvcache::node::cluster::NodeRegistrar>      registrar;
-    // Phase K-8 — bloom-sketch publisher. Lives next to the registrar
-    // so it can reuse the same node identity + (eventually) the same
-    // etcd lease.
-    std::unique_ptr<kvcache::node::cluster::BloomPublisher>     publisher;
-    if (!node_id.empty() && !etcd_endpoints.empty() &&
-        !advertise_host.empty()) {
-        kvcache::node::cluster::HttpEtcdClient::Options eo;
-        eo.endpoint = etcd_endpoints;
-        // The in-cluster etcd StatefulSet may still be pulling its image when
-        // this pod starts. Serve meanwhile; the registrar, the directory and
-        // the publisher below each keep trying until etcd is there.
-        eo.require_reply = false;
-        std::string eerr;
-        etcd = kvcache::node::cluster::HttpEtcdClient::Create(eo, &eerr);
-        if (!etcd) {
-            std::fprintf(stderr, "kvstore-node: --etcd-endpoints: %s; running single-node\n",
-                         eerr.c_str());
-        } else {
-            ring      = std::make_unique<kvcache::node::routing::HrwRing>();
-            directory = std::make_unique<
-                kvcache::node::cluster::NodeDirectory>(etcd.get(), ring.get());
-            std::string dirr;
-            if (!directory->Start(&dirr)) {
-                std::fprintf(stderr,
-                    "kvstore-node: directory start failed: %s\n", dirr.c_str());
-                directory.reset();
-            }
-            kvcache::node::cluster::NodeRegistrar::Options ro;
-            ro.node_id        = node_id;
-            ro.advertise_host = advertise_host;
-            ro.grpc_port      = grpc.BoundPort();
-            registrar = std::make_unique<
-                kvcache::node::cluster::NodeRegistrar>(etcd.get(), ro);
-            std::string rerr;
-            if (!registrar->Start(&rerr)) {
-                std::fprintf(stderr,
-                    "kvstore-node: node registrar failed: %s\n", rerr.c_str());
-                registrar.reset();
-            } else if (registrar->Lease() != kvcache::node::cluster::kNoLease) {
-                std::fprintf(stderr,
-                    "kvstore-node: registered as '%s' at %s:%u\n",
-                    node_id.c_str(), advertise_host.c_str(),
-                    grpc.BoundPort());
-            }
-            if (directory) {
-                svc.EnableForwarding(node_id, ring.get(), directory.get());
-                std::fprintf(stderr,
-                    "kvstore-node: cross-node Lookup fan-out enabled\n");
-
-                // Phase N-2 — re-use the same TLS material the server
-                // listens with for OUTBOUND peer dials, so cross-node
-                // forwarding is encrypted + mutually-authenticated
-                // instead of falling through to InsecureChannel.
-                if (!tls_ca.empty() && !tls_cert.empty() && !tls_key.empty()) {
-                    std::string terr;
-                    auto creds = kvcache::node::grpc_server::PeerCredentials(
-                        tls_ca, tls_cert, tls_key, grpc_opts.tls_refresh_sec, &terr);
-                    if (!creds) {
-                        std::fprintf(stderr, "kvstore-node: %s\n", terr.c_str());
-                        kv_ctx_close(ctx);
-                        return 1;
-                    }
-                    // Not a flag: a node that does not know it must still start when
-                    // the operator is newer.
-                    const char* peer_name = std::getenv("KVCACHE_TLS_PEER_NAME");
-                    svc.EnableMtlsClient(std::move(creds), peer_name ? peer_name : "");
-                    std::fprintf(stderr,
-                        "kvstore-node: peer-stub mTLS enabled\n");
-                }
-            }
-
-            // Phase K-8 — bloom publisher. Bound to the same lease as
-            // the NodeRegistrar so it dies with the node identity.
-            if (registrar) {
-                kvcache::node::cluster::BloomPublisher::Options bo;
-                bo.node_id = node_id;
-                bo.lease   = [r = registrar.get()] { return r->Lease(); };
-                publisher = std::make_unique<
-                    kvcache::node::cluster::BloomPublisher>(etcd.get(), bo);
-                std::string berr;
-                if (!publisher->Start(&berr)) {
-                    std::fprintf(stderr,
-                        "kvstore-node: bloom publisher start failed: %s\n",
-                        berr.c_str());
-                    publisher.reset();
-                } else {
-                    svc.EnableSketchPublishing(publisher.get());
-                    std::fprintf(stderr,
-                        "kvstore-node: bloom-sketch fan-out enabled\n");
-                }
-            }
+    // ---- Phase Q-1: optional cluster registration, part 2 ------------
+    // These may wait for etcd, so the node serves already.
+    if (etcd) {
+        std::string cerr;
+        if (!directory->Start(&cerr)) {
+            std::fprintf(stderr, "kvstore-node: directory start failed: %s\n", cerr.c_str());
+        }
+        kvcache::node::cluster::NodeRegistrar::Options ro;
+        ro.node_id        = node_id;
+        ro.advertise_host = advertise_host;
+        ro.grpc_port      = grpc.BoundPort();
+        registrar = std::make_unique<kvcache::node::cluster::NodeRegistrar>(etcd.get(), ro);
+        if (!registrar->Start(&cerr)) {
+            std::fprintf(stderr, "kvstore-node: node registrar failed: %s\n", cerr.c_str());
+            registrar.reset();
+        } else if (registrar->Lease() != kvcache::node::cluster::kNoLease) {
+            std::fprintf(stderr, "kvstore-node: registered as '%s' at %s:%u\n",
+                         node_id.c_str(), advertise_host.c_str(), grpc.BoundPort());
+        }
+        if (registrar && !publisher->Start(&cerr)) {
+            std::fprintf(stderr, "kvstore-node: bloom publisher start failed: %s\n",
+                         cerr.c_str());
         }
     }
 #endif
@@ -411,6 +395,7 @@ int Run(int argc, char** argv) {
     if (!rt.Ok()) {
         std::fprintf(stderr, "kvstore-node: %s\n", rt.error().c_str());
 #if defined(KVCACHE_HAVE_GRPC)
+        grpc.Stop();
         kv_ctx_close(ctx);
 #endif
         return 1;
