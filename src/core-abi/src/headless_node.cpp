@@ -379,7 +379,7 @@ int HeadlessNode::Lookup(const char* /*tenant_id*/,
         // / Release on this handle stay scoped (and a future audit
         // hook can read it without re-deriving).
         handles_[h] = HandleState{HandleKind::kRead, r.leaf->locator,
-                                   0, r.leaf, tenant_hash, model_id_hash};
+                                   0, r.leaf->shared_from_this(), tenant_hash, model_id_hash};
     }
     *out_handle = h;
     return KV_OK;
@@ -996,21 +996,16 @@ void HeadlessNode::OnDramEvict(const node::tier::DramKey& key) {
     }
     if (path.empty()) return;
 
-    if (TryEvictNow({path.data(), path.size()})) return;
+    auto leaf = LeafAt({path.data(), path.size()});
+    if (!leaf || TryEvictNow({path.data(), path.size()}, *leaf)) return;
 
     // Couldn't claim — there are outstanding holders. Queue for the
-    // sweeper; record the current leaf pointer + locator so the
-    // sweeper can recognise "leaf replaced" vs "still the same leaf,
-    // still has holders".
-    node::prefix::ArtIndex& art_ref = art_wal_ ? art_wal_->art() : *art_;
-    auto g = art_ref.EnterRead();
-    auto* leaf = art_ref.LookupByPath({path.data(), path.size()}, g);
-    if (!leaf) return;  // already gone by some other path
-
+    // sweeper; record the leaf so the sweeper can recognise "leaf
+    // replaced" vs "still the same leaf, still has holders".
     DeferredEvict entry;
     entry.path    = std::move(path);
-    entry.leaf    = leaf;
     entry.locator = leaf->locator;
+    entry.leaf    = std::move(leaf);
     {
         std::lock_guard lk(mu_defer_);
         deferred_evicts_.push_back(std::move(entry));
@@ -1019,36 +1014,27 @@ void HeadlessNode::OnDramEvict(const node::tier::DramKey& key) {
     defer_cv_.notify_one();
 }
 
-// Atomic claim + Remove + EVICT publish for a single path. Returns
-// true on success (leaf was at refcount 1 and we evicted it), false
-// if the path no longer maps to a leaf or the leaf has live holders.
+std::shared_ptr<node::prefix::LeafData> HeadlessNode::LeafAt(
+    std::span<const node::prefix::ChunkHash> path) const {
+    const node::prefix::ArtIndex& art_ref = art_wal_ ? art_wal_->art() : *art_;
+    auto  g    = art_ref.EnterRead();
+    auto* leaf = art_ref.LookupByPath(path, g);
+    return leaf ? leaf->shared_from_this() : nullptr;
+}
+
 bool HeadlessNode::TryEvictNow(
-    std::span<const node::prefix::ChunkHash> path) {
-    node::prefix::ArtIndex& art_ref = art_wal_ ? art_wal_->art() : *art_;
-    node::prefix::LeafData* leaf = nullptr;
-    kv_locator_t loc{};
-    {
-        auto g = art_ref.EnterRead();
-        leaf = art_ref.LookupByPath(path, g);
-        if (!leaf) return false;
-        loc = leaf->locator;
-    }
-    // Atomic claim: only proceed if no Lookup-acquired holders.
-    if (!leaf->refcount.TryEvict()) return false;
-
-    // We now own the right to remove. From this point on a racing
-    // Lookup that wants this leaf will see refcount == 0 and bail
-    // via TryAcquireIfNonZero.
-    bool removed = art_wal_
-        ? art_wal_->Remove(path)
-        : art_->Remove(path);
-    if (!removed) return false;
-
-    if (events_) {
+    std::span<const node::prefix::ChunkHash> path, node::prefix::LeafData& leaf) {
+    // Atomic claim: only proceed if no Lookup-acquired holders. From this
+    // point on a racing Lookup that wants this leaf will see refcount == 0
+    // and bail via TryAcquireIfNonZero.
+    if (!leaf.refcount.TryEvict()) return false;
+    const bool removed = art_wal_ ? art_wal_->Remove(path, nullptr, &leaf)
+                                  : art_->Remove(path, &leaf);
+    if (removed && events_) {
         node::prefix::Event ev{};
         ev.type    = node::prefix::EventType::Evict;
         ev.tier    = node::prefix::Tier::Dram;
-        ev.locator = loc;
+        ev.locator = leaf.locator;
         events_->Publish(ev);
     }
     return true;
@@ -1074,21 +1060,12 @@ void HeadlessNode::SweeperLoop() {
 
         std::vector<DeferredEvict> still_pending;
         still_pending.reserve(work.size());
-        node::prefix::ArtIndex& art_ref =
-            art_wal_ ? art_wal_->art() : *art_;
         for (auto& e : work) {
-            // Check identity: if the leaf at path is no longer the one
-            // we deferred, a fresh Seal replaced it — drop entry.
-            bool drop_replaced = false;
-            {
-                auto g = art_ref.EnterRead();
-                auto* cur = art_ref.LookupByPath(
-                    {e.path.data(), e.path.size()}, g);
-                if (cur != e.leaf) drop_replaced = true;
-            }
-            if (drop_replaced) continue;
+            // If the leaf at path is no longer the one we deferred, a
+            // fresh Seal replaced it — drop entry.
+            if (LeafAt({e.path.data(), e.path.size()}) != e.leaf) continue;
 
-            if (!TryEvictNow({e.path.data(), e.path.size()})) {
+            if (!TryEvictNow({e.path.data(), e.path.size()}, *e.leaf)) {
                 still_pending.push_back(std::move(e));
             }
         }

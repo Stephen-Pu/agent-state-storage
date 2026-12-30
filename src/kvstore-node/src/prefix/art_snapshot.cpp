@@ -243,8 +243,7 @@ ArtNode* DeserializeNode(Cursor& c, ArtSnapshot::ReadStats& stats) {
         if (has_emb) {
             auto data = ReadLeafPayload(c);
             if (!data) return nullptr;
-            inner->embedded_leaf.store(
-                data.release(), std::memory_order_relaxed);
+            inner->SetEmbedded(std::move(data));
             stats.leaves++;
         }
         return inner.release();

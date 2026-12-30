@@ -25,13 +25,12 @@ std::size_t EpochManager::EnterRead() noexcept {
     for (std::size_t i = first;; ++i) {
         auto&    epoch = slots_[i % kMaxReaders].epoch;
         uint64_t free  = kQuiescent;
-        // seq_cst ordering ensures every later load by this thread (i.e. the
-        // tree-walk's children.load(acquire)) is sequenced after this publish,
-        // so Reclaim() running concurrently will see this witness before
-        // freeing anything we might be about to read.
         if (epoch.load(std::memory_order_relaxed) == kQuiescent &&
             epoch.compare_exchange_strong(free, global_epoch_.load(std::memory_order_seq_cst),
                                           std::memory_order_seq_cst)) {
+            // Pairs with the one in Reclaim(): either that sees this slot taken,
+            // or we see the tree without what it frees.
+            std::atomic_thread_fence(std::memory_order_seq_cst);
             first = i;
             return i % kMaxReaders;
         }
@@ -68,10 +67,11 @@ uint64_t EpochManager::MinActiveEpochLocked() const noexcept {
 }
 
 std::size_t EpochManager::Reclaim() {
-    // Snapshot min epoch without holding retired_mu_.
-    const uint64_t safe = MinActiveEpochLocked();
-
+    // Nothing may be retired between the look at the readers and the walk: a
+    // reader that came in between could still see it.
     std::lock_guard lk(retired_mu_);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    const uint64_t safe = MinActiveEpochLocked();
     std::size_t freed = 0;
     // Safety condition: retire_at <= min_active. Reasoning — a reader that
     // observed `global_epoch == X` has, by the acquire/release pairing on

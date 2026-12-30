@@ -145,3 +145,97 @@ TEST(ArtConcurrentTest, ReaderHoldingLeafIsSafeAcrossWriterRemove) {
     g = ArtIndex::ReaderGuard{};  // assign default-constructed — releases epoch
     EXPECT_EQ(art.RunReclaim(), 1u);
 }
+
+// A prefix that is in the index stays findable while others change around it.
+class StaysFindable : public ::testing::Test {
+   protected:
+    using Path = std::vector<ChunkHash>;
+
+    // Looks `path` up on several threads while `write` runs `rounds` times.
+    template <class F>
+    void Run(const Path& path, int rounds, F write) {
+        std::atomic<bool>        stop{false};
+        std::atomic<uint64_t>    lookups{0}, missed{0};
+        std::vector<std::thread> readers;
+        for (int t = 0; t < 4; ++t) {
+            readers.emplace_back([&] {
+                while (!stop) {
+                    auto g = art_.EnterRead();
+                    const auto r = art_.Lookup({path.data(), path.size()}, g);
+                    if (!r.leaf || r.leaf->bytes_total != 7) ++missed;
+                    ++lookups;
+                }
+            });
+        }
+        for (int i = 0; i < rounds; ++i) write(i);
+        stop = true;
+        for (auto& r : readers) r.join();
+        EXPECT_EQ(missed, 0u) << "of " << lookups << " lookups";
+    }
+    void Insert(const Path& p, uint64_t bytes) { art_.Insert({p.data(), p.size()}, MakeLeaf(bytes)); }
+
+    ArtIndex art_;
+};
+
+TEST_F(StaysFindable, WhileALongerPrefixIsAdded) {
+    // Only the first longer prefix changes the entry, so take a new one each time.
+    std::atomic<int>         round{0};
+    std::atomic<bool>        stop{false};
+    std::atomic<uint64_t>    missed{0};
+    constexpr int            kRounds = 20000;
+    auto path = [](int i) { return Path{MakeHash(static_cast<uint8_t>(i), static_cast<uint8_t>(i >> 8))}; };
+    Insert(path(0), 7);
+    std::vector<std::thread> readers;
+    for (int t = 0; t < 4; ++t) {
+        readers.emplace_back([&] {
+            while (!stop) {
+                const Path p = path(round);
+                auto g = art_.EnterRead();
+                const auto r = art_.Lookup({p.data(), p.size()}, g);
+                if (!r.leaf || r.leaf->bytes_total != 7) ++missed;
+            }
+        });
+    }
+    for (int i = 0; i < kRounds; ++i) {
+        Path longer = path(i);
+        longer.push_back(MakeHash(1));
+        Insert(longer, 8);
+        if (i + 1 < kRounds) {
+            Insert(path(i + 1), 7);
+            round = i + 1;
+        }
+    }
+    stop = true;
+    for (auto& r : readers) r.join();
+    EXPECT_EQ(missed, 0u);
+}
+
+// Prefixes whose hashes begin with the same byte are in one list.
+TEST_F(StaysFindable, WhileANeighbourIsReplaced) {
+    Insert({MakeHash(1, 1)}, 5);
+    Insert({MakeHash(1, 2)}, 7);
+    Run({MakeHash(1, 2)}, 100000, [&](int) { Insert({MakeHash(1, 1)}, 5); });
+}
+
+// What has been replaced or removed is freed while the index is in use.
+TEST_F(StaysFindable, AndMemoryDoesNotGrow) {
+    Insert({MakeHash(2)}, 7);
+    Run({MakeHash(2)}, 50000, [&](int i) {
+        const Path p{MakeHash(1), MakeHash(static_cast<uint8_t>(i))};
+        if (i % 3 == 2) art_.Remove({p.data(), p.size()});
+        else Insert(p, 5);
+    });
+    EXPECT_LT(art_.epoch_manager().PendingRetires(), 1000u);
+}
+
+// Reclaiming at any moment must not free what a reader can see.
+TEST_F(StaysFindable, WhileMemoryIsReclaimed) {
+    std::atomic<bool> stop{false};
+    std::thread       reclaim([&] {
+        while (!stop) art_.RunReclaim();
+    });
+    Insert({MakeHash(1)}, 7);
+    Run({MakeHash(1)}, 100000, [&](int) { Insert({MakeHash(1)}, 7); });
+    stop = true;
+    reclaim.join();
+}

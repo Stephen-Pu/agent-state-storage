@@ -246,3 +246,25 @@ TEST(ArtIndexTest, ChainSurvivesDenseFirstByteCollisions) {
     }
     EXPECT_EQ(art.LeafCount(), kCount);
 }
+
+// An eviction that was decided for one entry must not hit its successor.
+TEST(ArtIndexTest, RemovesOnlyTheEntryMeant) {
+    ArtIndex art;
+    std::vector<ChunkHash> p{H(1)}, longer{H(1), H(2)};
+    auto at = [&] {
+        auto g = art.EnterRead();
+        return art.LookupByPath({p.data(), p.size()}, g)->shared_from_this();
+    };
+    for (bool has_children : {false, true}) {
+        if (has_children) art.Insert({longer.data(), longer.size()}, MakeLeaf(3));
+        art.Insert({p.data(), p.size()}, MakeLeaf(10));
+        const auto first = at();
+        art.Insert({p.data(), p.size()}, MakeLeaf(20));
+        EXPECT_FALSE(art.Remove({p.data(), p.size()}, first.get()));
+        EXPECT_EQ(at()->bytes_total, 20u);
+        EXPECT_EQ(first->bytes_total, 10u) << "whoever holds an entry keeps it";
+        EXPECT_TRUE(art.Remove({p.data(), p.size()}, at().get()));
+        auto g = art.EnterRead();
+        EXPECT_EQ(art.LookupByPath({p.data(), p.size()}, g), nullptr);
+    }
+}
