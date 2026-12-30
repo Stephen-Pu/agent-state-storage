@@ -140,7 +140,9 @@ class VllmKVConnector:
         result = self._cx.lookup(token_ids)
         self.release(request_id)
         # Only a value that has exactly the matched tokens can be loaded: the
-        # order of its bytes is up to the engine, so it cannot be cut.
+        # order of its bytes is up to the engine, so it cannot be cut. The
+        # compressed mode takes one token after the other, which can be cut;
+        # its shape is known once the value is decoded.
         if result is not None and not self._compress and (
                 self._cx.stored_bytes(result.handle)
                 != result.matched_tokens * self._bytes_per_token):
@@ -223,12 +225,17 @@ class VllmKVConnector:
             # A6 — the async fetch has landed the codec blob; decode it and
             # copy the decompressed matched-prefix KV into the engine buffer
             # the worker handed us in start_load_kv.
-            floats, _shape = self._cx.decompress_kv(bytes(entry.comp_buf))
-            decoded = array.array("f", floats).tobytes()
+            blob, dst = bytes(entry.comp_buf), entry.dst_buffer
+            entry.comp_buf = entry.dst_buffer = None
+            floats, (n_tokens, elems) = self._cx.decompress_kv(blob)
+            if (elems * 4 != self._bytes_per_token
+                    or n_tokens < entry.matched_tokens):
+                raise ValueError(
+                    f"the cached value has {n_tokens} tokens of {elems} "
+                    f"floats, not {entry.matched_tokens} of "
+                    f"{self._bytes_per_token // 4}")
             n_bytes = entry.matched_tokens * self._bytes_per_token
-            entry.dst_buffer[:n_bytes] = decoded[:n_bytes]
-            entry.comp_buf = None
-            entry.dst_buffer = None
+            dst[:n_bytes] = array.array("f", floats).tobytes()[:n_bytes]
         if entry:
             entry.finished_load = True
 

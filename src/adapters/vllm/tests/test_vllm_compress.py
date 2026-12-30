@@ -98,6 +98,51 @@ def test_compressed_stored_smaller_than_raw():
         conn.release("seed")
 
 
+@pytest.mark.parametrize("written_with", [BYTES_PER_TOKEN // 2, BYTES_PER_TOKEN * 2])
+def test_compressed_value_of_another_shape_raises(written_with):
+    tokens = list(range(84000, 84000 + 2 * CHUNK))
+    model = f"vllm-zc-shape-{written_with}"
+    with VllmKVConnector("vllm-zc", model, written_with, compress=True) as other, \
+            VllmKVConnector("vllm-zc", model, BYTES_PER_TOKEN, compress=True) as conn:
+        other.save("seed", tokens, array.array("f", [1.0] * (32 * written_with // 4)).tobytes())
+        assert conn.get_num_new_matched_tokens("r", tokens, 0) == 32
+        dst = bytearray(b"\xee" * (32 * BYTES_PER_TOKEN))
+        cid = conn.start_load_kv("r", dst)
+        with pytest.raises(ValueError, match=f"{written_with // 4} floats"):
+            conn.wait_for_layer_load("r", cid)
+        assert dst == b"\xee" * (32 * BYTES_PER_TOKEN)  # not shorter either
+        assert conn.get_finished(["r"]) == (set(), set())
+
+
+def test_compressed_value_with_too_few_tokens_raises():
+    tokens = list(range(86000, 86000 + 2 * CHUNK))
+    with VllmKVConnector("vllm-zc", "vllm-zc-few", BYTES_PER_TOKEN, compress=True) as conn:
+        blob = conn._cx.compress_kv([1.0] * (CHUNK * ELEMS), CHUNK, ELEMS)
+        r = conn._cx.reserve(conn._cx.make_locator(tokens), len(blob))
+        conn._cx.write_into_slot(r.slot_addr, blob)
+        conn._cx.publish(r.handle, len(blob))
+        conn._cx.seal(r.handle, tokens)
+        assert conn.get_num_new_matched_tokens("r", tokens, 0) == 32
+        dst = bytearray(b"\xee" * (32 * BYTES_PER_TOKEN))
+        with pytest.raises(ValueError, match="has 16 tokens"):
+            conn.wait_for_layer_load("r", conn.start_load_kv("r", dst))
+        assert dst == b"\xee" * (32 * BYTES_PER_TOKEN)
+
+
+# The compressed mode takes one token after the other, so an end can be cut off.
+def test_compressed_prompt_that_does_not_fill_its_last_chunk():
+    tokens = list(range(85000, 85040))
+    with VllmKVConnector("vllm-zc", "vllm-zc-tail", BYTES_PER_TOKEN, compress=True) as conn:
+        payload = _smooth_kv_bytes(40)
+        conn.save("seed", tokens, payload)
+        assert conn.get_num_new_matched_tokens("r", tokens, 0) == 32
+        dst = bytearray(b"\xee" * (40 * BYTES_PER_TOKEN))
+        conn.wait_for_layer_load("r", conn.start_load_kv("r", dst))
+        want, got = array.array("f", payload)[:32 * ELEMS], array.array("f", bytes(dst))[:32 * ELEMS]
+        assert max(abs(a - b) for a, b in zip(want, got)) < 0.01
+        assert dst[32 * BYTES_PER_TOKEN:] == b"\xee" * (8 * BYTES_PER_TOKEN)
+
+
 def test_compress_requires_fp32_aligned():
     with pytest.raises(ValueError):
         VllmKVConnector(tenant_id="t", model_id="m",
