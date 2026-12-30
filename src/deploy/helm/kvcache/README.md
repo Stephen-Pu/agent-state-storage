@@ -10,6 +10,20 @@ Components installed:
 - `kvcache-operator` (Deployment; manages `KVCacheCluster` / `KVCacheTenant` CRDs)
 - ServiceMonitors, Grafana dashboards (5 panels per LLD §6.2)
 
+## Agent session state
+
+Each `kvstore-node` pod keeps agent session state (`agentstate.v1`) in
+`node.state.hostPath` on its host, `/var/lib/kvcache-state` by default.
+
+- It survives pod restarts, `helm upgrade` and `helm uninstall`. To erase it,
+  delete the directory on each host.
+- It is not replicated. A client must keep talking to the node that holds its
+  session, and losing the host's disk loses the sessions on it.
+- When the disk is full, session writes fail; data already acknowledged stays.
+- `node.state.enabled=false` keeps it in memory only: a pod restart erases it.
+- Upgrading from a chart without `node.state`: use `--reset-then-reuse-values`
+  (Helm 3.14+). `--reuse-values` drops the new defaults and the upgrade fails.
+
 TODO(stephen):
 - `Chart.yaml`, `values.yaml`
 - templates: `cp-sts.yaml`, `etcd-sts.yaml`, `node-ds.yaml`, `operator-dep.yaml`

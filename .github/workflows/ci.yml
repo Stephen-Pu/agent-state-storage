@@ -391,5 +391,6 @@ jobs:
       - uses: azure/setup-helm@v4
         with: { version: "v3.14.0" }
       - run: helm lint src/deploy/helm/kvcache
+      - run: pip install pyyaml && python3 src/deploy/helm/test_chart.py
       - run: helm template kvcache src/deploy/helm/kvcache > /tmp/rendered.yaml
       - run: head -40 /tmp/rendered.yaml

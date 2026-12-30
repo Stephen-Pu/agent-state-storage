@@ -163,7 +163,7 @@ GitHub Actions (`.github/workflows/ci.yml`) runs these jobs on every push and PR
 | `go-kvctl`           | ~30 s  | `go vet`, `go build`                           |
 | `python-adapter`     | ~3 min | Build `libkvcache.so` + pytest E2E             |
 | `python-sdk`         | ~5 min | Ubuntu 24.04: `kvstore-node` with gRPC, agent-state ctest, SDK + integrations pytest |
-| `helm-lint`          | ~30 s  | `helm lint` + `helm template`                  |
+| `helm-lint`          | ~30 s  | `helm lint` + chart tests + `helm template`    |
 
 Total wall-clock ≈ 5 minutes (jobs run in parallel).
 
