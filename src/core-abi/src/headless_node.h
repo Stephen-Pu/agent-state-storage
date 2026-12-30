@@ -264,7 +264,11 @@ class HeadlessNode {
 
     mutable std::mutex mu_;
     std::unordered_map<kv_handle_t, HandleState> handles_;
-    std::atomic<kv_handle_t> next_handle_{1};
+    // Starts at a random number: a node that forwards calls keeps the handles
+    // of its peers next to its own, and a handle from before a restart must
+    // not name something that was handed out after it.
+    static kv_handle_t       FirstHandle();
+    std::atomic<kv_handle_t> next_handle_{FirstHandle()};
 
     // SS-2 spine spike, Task 5 / B-plane spike, Task 2 — state_kind-keyed
     // ValuePolicy registry. Registered with SK_KV -> ValuePolicyKv and

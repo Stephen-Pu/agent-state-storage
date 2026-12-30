@@ -69,6 +69,11 @@ class Node:
                 self._proc.wait()
         self._proc = None
 
+    def kill(self) -> None:
+        """End the process without giving it a chance to clean up."""
+        self._proc.kill()
+        self._proc.wait()
+
     def log(self) -> str:
         return self._log.read_text()
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import pathlib
 
 import pytest
 
@@ -99,3 +100,40 @@ async def test_remote_snapshot_spec_uses_the_client(aclient):
     await snapshot.persist(io.BytesIO(b"tar bytes"), dependencies=deps)
     assert await snapshot.restorable(dependencies=deps)
     assert (await snapshot.restore(dependencies=deps)).read() == b"tar bytes"
+
+
+async def test_branches_keep_their_own_workspace(aclient):
+    """The recipe in the module's documentation, with a real sandbox."""
+    unix_local = pytest.importorskip("agents.sandbox.sandboxes.unix_local")
+    snapshots = AgentStateSnapshotClient(aclient)
+    sandboxes = unix_local.UnixLocalSandboxClient(
+        dependencies=Dependencies.with_values({"agent-state": snapshots})
+    )
+    file = pathlib.Path("config.txt")
+
+    async def run(snapshot, text: bytes | None = None) -> bytes:
+        """Start a sandbox from `snapshot`, write `text`, save; return what was there before."""
+        restored = await snapshots.exists(snapshot.id)
+        sandbox = await sandboxes.create(snapshot=snapshot)
+        try:
+            await sandbox.start()
+            before = (await sandbox.read(file)).read() if restored else b""
+            if text is not None:
+                await sandbox.write(file, io.BytesIO(text))
+            await sandbox.stop()
+            return before
+        finally:
+            await sandboxes.delete(sandbox)
+
+    base = RemoteSnapshotSpec(client_dependency_key="agent-state").build("ws")
+    await run(base, b"base")
+
+    branches = []
+    for name in ("ws-a", "ws-b"):
+        await snapshots.upload(name, await snapshots.download(base.id))
+        branches.append(base.model_copy(update={"id": name}))
+    for branch in branches:
+        assert await run(branch, b"result of " + branch.id.encode()) == b"base"
+
+    assert await run(base) == b"base"
+    assert [await run(b) for b in branches] == [b"result of ws-a", b"result of ws-b"]

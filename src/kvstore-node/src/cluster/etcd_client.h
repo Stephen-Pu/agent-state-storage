@@ -224,6 +224,9 @@ class HttpEtcdClient final : public IEtcdClient {
                                                     std::string* err);
     ~HttpEtcdClient() override;
 
+    // The URLs that a client with this Options::endpoint sends requests to.
+    static std::vector<std::string> SplitEndpoints(const std::string& list);
+
     std::string Backend() const override { return "http-etcd"; }
 
     bool Put(const std::string&, const std::string&, LeaseId, Revision*, std::string*) override;
