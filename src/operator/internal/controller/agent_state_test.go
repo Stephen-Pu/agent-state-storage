@@ -204,9 +204,11 @@ func TestUnchangedStatusIsNotWritten(t *testing.T) {
 // The API server silently drops fields that the CRD does not list, so a setting
 // missing there has no effect and gives no error.
 func TestCrdsListEveryField(t *testing.T) {
-	for _, path := range []string{
-		"../../config/crd/kvcacheclusters.kvcache.io.yaml",
-		"../../../deploy/k8s/crd/kvcache.io_kvcacheclusters.yaml",
+	for path, kind := range map[string]struct{ spec, status any }{
+		"../../config/crd/kvcacheclusters.kvcache.io.yaml": {
+			kvcachev1alpha1.KVCacheClusterSpec{}, kvcachev1alpha1.KVCacheClusterStatus{}},
+		"../../config/crd/kvcachetenants.kvcache.io.yaml": {
+			kvcachev1alpha1.KVCacheTenantSpec{}, kvcachev1alpha1.KVCacheTenantStatus{}},
 	} {
 		raw, err := os.ReadFile(path)
 		if err != nil {
@@ -251,8 +253,8 @@ func TestCrdsListEveryField(t *testing.T) {
 			}
 		}
 		root := crd.Spec.Versions[0].Schema.OpenAPIV3Schema
-		check("spec", reflect.TypeOf(kvcachev1alpha1.KVCacheClusterSpec{}), root.Properties["spec"])
-		check("status", reflect.TypeOf(kvcachev1alpha1.KVCacheClusterStatus{}), root.Properties["status"])
+		check("spec", reflect.TypeOf(kind.spec), root.Properties["spec"])
+		check("status", reflect.TypeOf(kind.status), root.Properties["status"])
 	}
 }
 
