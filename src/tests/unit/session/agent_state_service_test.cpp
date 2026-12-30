@@ -22,6 +22,7 @@
 #include "grpc/node_data_service.h"
 #include "kvcache/kv_abi.h"
 #include "node.grpc.pb.h"
+#include "security/identity_check.h"
 
 namespace asv1 = ::agentstate::v1;
 using kvcache::node::grpc_server::GrpcServer;
@@ -525,6 +526,12 @@ TEST(AgentStateServiceTls, TlsTenantComesFromCertificate) {
     auto blobs = BlobStore::Open("", &err);
     AgentStateServiceImpl svc(store.get(), blobs.get());
     svc.EnableCertTenant(nullptr);
+    kvcache::node::security::MtlsRegistry  list;
+    std::vector<std::string>               differences;
+    kvcache::node::security::IdentityCheck check(
+        &list, [] { return true; },
+        [&](const std::string& line) { differences.push_back(line); });
+    svc.SetIdentityCheck(&check);
     GrpcServer::Options o;
     o.bind_host         = "127.0.0.1";
     o.port              = 0;
@@ -557,13 +564,25 @@ TEST(AgentStateServiceTls, TlsTenantComesFromCertificate) {
     EXPECT_TRUE(append("").ok());  // empty = the certificate's tenant
     EXPECT_EQ(append("other").error_code(), ::grpc::StatusCode::PERMISSION_DENIED);
 
-    // Both successful appends landed under the cert's tenant.
+    // Nobody is listed, but both requests were served. The one that was refused
+    // anyway is no difference.
+    ASSERT_EQ(differences.size(), 2u);
+    for (const auto& d : differences) EXPECT_NE(d.find("(session): CN 'acme' would be refused"), std::string::npos) << d;
+    kvcache::node::security::Identity id;
+    id.tenant = "0123";
+    list.UpsertMapping("acme", id);
+    EXPECT_TRUE(append("").ok());
+    ASSERT_EQ(differences.size(), 3u);
+    EXPECT_NE(differences[2].find("would get the data of tenant '0123'"), std::string::npos)
+        << differences[2];
+
+    // All three successful appends landed under the cert's tenant.
     ::grpc::ClientContext ctx;
     asv1::GetItemsRequest req;
     req.set_session("s");
     asv1::GetItemsResponse resp;
     ASSERT_TRUE(stub->GetItems(&ctx, req, &resp).ok());
-    EXPECT_EQ(resp.items_size(), 2);
+    EXPECT_EQ(resp.items_size(), 3);
     server.Stop();
     Sh("rm -rf " + d);
 }

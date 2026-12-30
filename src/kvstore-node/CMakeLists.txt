@@ -49,6 +49,7 @@ set(NODE_CORE_SRCS
     src/qos/priority_ctx.cpp
     # security
     src/security/mtls.cpp
+    src/security/identity_check.cpp         # compares allowedIdentities, refuses nothing
     src/security/rbac.cpp
     src/security/audit.cpp
     src/security/boundary_guard.cpp         # A10 — BoundaryGuard

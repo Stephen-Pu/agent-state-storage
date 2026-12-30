@@ -7,7 +7,7 @@
 //
 //	/kvcache/identities/<cluster>/<tenantID>/<safe-id>
 //
-// The node-side IdentityWatcher does a GetPrefix on "/kvcache/identities/"
+// The node-side IdentityWatcher does a GetPrefix on "/kvcache/identities/<cluster>/"
 // (it ignores the key suffix and keys the MtlsRegistry off the JSON value's
 // spiffe_id / cn fields), so the deeper per-tenant nesting here is invisible
 // to it — it exists only so the publisher can scope a GetPrefix to *this

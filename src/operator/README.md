@@ -47,12 +47,39 @@ in the per-cluster etcd, and `allowedIdentities` to
 `observedGeneration` with `.metadata.generation`: only when they are equal is the
 condition about the current spec.
 
-**Published does not mean enforced.** Nothing reads these entries yet: no quota,
-no priority and no `allowedIdentities` of a `KVCacheTenant` has an effect on the
-nodes or the control plane. A node with mTLS takes the tenant of the agent session
+**Published does not mean enforced.** No quota, no priority and no
+`allowedIdentities` of a `KVCacheTenant` has an effect on what the nodes or the
+control plane do. A node with mTLS takes the tenant of the agent session
 API from the client certificate (SPIFFE path, else CN): any certificate that the
 cluster's CA signed is accepted as the tenant it names. Deleting a `KVCacheTenant` leaves its entries in
 etcd, and `deletionPending` erases nothing.
+
+### What would change if the list counted
+
+A node compares each request with `allowedIdentities` and refuses nothing. The
+counter `kvcache_identity_check_total` on its metrics port says what would happen
+if only the list counted. It has the label `api` (`session` or `kv`) and:
+
+| `result` | Meaning |
+|---|---|
+| `same` | Nothing would change |
+| `refused` | The identity is not listed, is listed for several tenants, or for another one than the request names |
+| `other_data` | The request would be served, but with the data of another tenant. **The client would get no error.** This happens when it names no tenant, and its certificate has another name than the `tenantID` that lists it |
+| `not_read` | The node has not read the list from etcd yet |
+
+The log of the node says once for each difference which identity it is about
+(`identity check`). Two things to know when you read the numbers:
+
+- A `tenantID` has 32 hex digits, and data is stored today under the name in the
+  certificate. So a listed identity counts as `refused` or `other_data` unless its
+  certificate carries the `tenantID`. A way to connect the two names is planned.
+- Zero differences can also mean that nobody called, or that no request was compared
+  (`not_read`). Only `same` says that a request was compared and nothing would
+  change. The counter does not tell tenants apart, so it cannot show that each of
+  them called. For cached KV only `Lookup` and `Reserve` count, on the node that the
+  client calls.
+
+An identity stays on the list after its `KVCacheTenant` is deleted.
 
 Membership status (`.status.nodesActive` etc.) is sourced from the
 in-cluster etcd's `/nodes/` prefix when reachable; the operator falls

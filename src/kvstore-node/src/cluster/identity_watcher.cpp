@@ -3,12 +3,17 @@
 
 #include <nlohmann/json.hpp>
 
+#include <unordered_map>
+#include <utility>
+
 namespace kvcache::node::cluster {
 
-IdentityWatcher::IdentityWatcher(IEtcdClient& etcd,
-                                 security::MtlsRegistry& registry,
-                                 std::string prefix)
-    : etcd_(etcd), registry_(registry), prefix_(std::move(prefix)) {}
+IdentityWatcher::IdentityWatcher(IEtcdClient& etcd, security::MtlsRegistry& registry)
+    : IdentityWatcher(etcd, registry, Options{}) {}
+
+IdentityWatcher::IdentityWatcher(IEtcdClient& etcd, security::MtlsRegistry& registry,
+                                 Options opts)
+    : etcd_(etcd), registry_(registry), opts_(std::move(opts)) {}
 
 IdentityWatcher::~IdentityWatcher() { Stop(); }
 
@@ -41,40 +46,68 @@ std::optional<IdentityWatcher::Entry> IdentityWatcher::ParseEntry(
     return e;
 }
 
-void IdentityWatcher::Apply(const Entry& e) {
-    if (!e.spiffe_id.empty()) registry_.UpsertSpiffeMapping(e.spiffe_id, e.identity);
-    if (!e.cn.empty())        registry_.UpsertMapping(e.cn, e.identity);
-}
-
-void IdentityWatcher::Remove(const Entry& e) {
-    if (!e.spiffe_id.empty()) registry_.RemoveSpiffeMapping(e.spiffe_id);
-    if (!e.cn.empty())        registry_.RemoveMapping(e.cn);
-}
-
-bool IdentityWatcher::Start() {
+bool IdentityWatcher::Read() {
     std::string err;
-    auto kvs = etcd_.GetPrefix(prefix_, &err);
-    if (!err.empty()) return false;  // fail safe — keep existing mappings
+    const auto  kvs = etcd_.GetPrefix(opts_.prefix, &err);
+    if (!err.empty()) return false;
+    std::unordered_map<std::string, security::Identity> by_cn, by_spiffe;
+    const auto add = [](auto* table, const std::string& name, const security::Identity& id) {
+        if (name.empty()) return;
+        const auto [it, inserted] = table->emplace(name, id);
+        if (!inserted && it->second.tenant != id.tenant) it->second.tenant.clear();
+    };
     for (const auto& kv : kvs) {
-        if (auto e = ParseEntry(kv.value)) Apply(*e);
+        const auto e = ParseEntry(kv.value);
+        if (!e) continue;
+        add(&by_cn, e->cn, e->identity);
+        add(&by_spiffe, e->spiffe_id, e->identity);
     }
-
-    handle_ = etcd_.WatchPrefix(prefix_, [this](const WatchEvent& ev) {
-        if (ev.type == WatchEventType::kPut) {
-            if (auto e = ParseEntry(ev.kv.value)) Apply(*e);
-        } else {  // kDelete — use prev_kv to know what to remove
-            if (auto e = ParseEntry(ev.prev_kv.value)) Remove(*e);
-        }
-    });
-    watching_ = true;
+    registry_.Replace(std::move(by_cn), std::move(by_spiffe));
+    has_read_.store(true, std::memory_order_release);
     return true;
 }
 
-void IdentityWatcher::Stop() {
-    if (watching_) {
-        etcd_.Unwatch(handle_);
-        watching_ = false;
+bool IdentityWatcher::Start() {
+    if (worker_.joinable()) return HasRead();
+    handle_ = etcd_.WatchPrefix(opts_.prefix, [this](const WatchEvent&) {
+        // etcd clients may hold their own lock here, and take it in every call.
+        {
+            std::lock_guard lk(mu_);
+            changed_ = true;
+        }
+        cv_.notify_all();
+    });
+    const bool complete = Read();
+    worker_ = std::thread([this, complete] { WorkerLoop(complete); });
+    return complete;
+}
+
+void IdentityWatcher::WorkerLoop(bool complete) {
+    for (;;) {
+        {
+            std::unique_lock lk(mu_);
+            const auto       ready = [&] { return stop_ || changed_; };
+            if (complete) {
+                cv_.wait(lk, ready);
+            } else {
+                cv_.wait_for(lk, opts_.retry_period, [&] { return stop_; });
+            }
+            if (stop_) return;
+            changed_ = false;
+        }
+        complete = Read();
     }
+}
+
+void IdentityWatcher::Stop() {
+    if (!worker_.joinable()) return;
+    {
+        std::lock_guard lk(mu_);
+        stop_ = true;
+    }
+    cv_.notify_all();
+    worker_.join();
+    etcd_.Unwatch(handle_);
 }
 
 }  // namespace kvcache::node::cluster

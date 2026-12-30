@@ -26,6 +26,7 @@
 #include "session/ordered_log_store.h"
 
 namespace kvcache::node::security {
+class IdentityCheck;
 class MtlsRegistry;
 }
 
@@ -46,6 +47,10 @@ class AgentStateServiceImpl final : public asv1::AgentState::Service {
     // Resolve the tenant from the client certificate from now on. Call only
     // when the server requires client certificates. `registry` may be null.
     void EnableCertTenant(const security::MtlsRegistry* registry);
+
+    // Records for each request what the list of identities would do with it.
+    // Needs EnableCertTenant. Set it before the server takes calls.
+    void SetIdentityCheck(security::IdentityCheck* check) { identity_check_ = check; }
 
     static std::string EncodeKey(const std::string& tenant, char kind, std::string_view rest);
 
@@ -80,6 +85,7 @@ class AgentStateServiceImpl final : public asv1::AgentState::Service {
     BlobStore*                          blobs_;
     std::atomic<bool>                   cert_tenant_{false};
     const security::MtlsRegistry*       registry_ = nullptr;
+    security::IdentityCheck*            identity_check_ = nullptr;
     std::array<std::mutex, kStripes>    stripes_;
 };
 

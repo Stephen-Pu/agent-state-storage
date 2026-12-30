@@ -5,6 +5,7 @@
 #include <functional>
 #include <vector>
 
+#include "security/identity_check.h"
 #include "security/mtls.h"
 
 namespace kvcache::node::session {
@@ -77,7 +78,8 @@ std::string AgentStateServiceImpl::EncodeKey(const std::string& tenant, char kin
 Status AgentStateServiceImpl::ResolveTenant(Ctx* ctx, const std::string& requested,
                                             std::string* tenant) const {
     if (cert_tenant_.load(std::memory_order_acquire)) {
-        auto from_cert = security::MtlsRegistry::ResolveTenant(ClientCertInfo(ctx), registry_);
+        const auto cert      = ClientCertInfo(ctx);
+        auto       from_cert = security::MtlsRegistry::ResolveTenant(cert, registry_);
         if (!from_cert || from_cert->empty()) {
             return {StatusCode::UNAUTHENTICATED, "client certificate carries no tenant identity"};
         }
@@ -86,6 +88,7 @@ Status AgentStateServiceImpl::ResolveTenant(Ctx* ctx, const std::string& request
                     "request tenant '" + requested + "' does not match the client certificate"};
         }
         *tenant = *from_cert;
+        if (identity_check_) identity_check_->Record("session", cert, requested, *tenant);
         return Status::OK;
     }
     if (requested.empty()) return Invalid("tenant is required");
