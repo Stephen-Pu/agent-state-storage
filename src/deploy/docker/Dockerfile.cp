@@ -28,11 +28,12 @@ FROM golang:1.22-bookworm AS build
 # Phase A-6: gRPC server uses generated pb stubs that are gitignored
 # (see Makefile go-proto target). Install protoc + the go/go-grpc
 # plugins so the build can regenerate them inside the image.
+# The versions are pinned: later ones need a newer Go than this image has.
 RUN apt-get update && \
     apt-get install -y --no-install-recommends protobuf-compiler && \
     rm -rf /var/lib/apt/lists/* && \
-    go install google.golang.org/protobuf/cmd/protoc-gen-go@latest && \
-    go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@latest
+    go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.34.1 && \
+    go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.5.1
 ENV PATH=/root/go/bin:$PATH
 
 WORKDIR /work

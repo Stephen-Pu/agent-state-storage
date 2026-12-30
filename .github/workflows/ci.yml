@@ -110,8 +110,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends protobuf-compiler
-          go install google.golang.org/protobuf/cmd/protoc-gen-go@latest
-          go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@latest
+          go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.34.1
+          go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.5.1
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
 
       - name: Generate pb stubs
@@ -125,6 +125,10 @@ jobs:
 
       - name: test (unit, no integration tag)
         run: go test ./... -short -count=1
+
+      # The image brings its own Go, so the steps above do not cover it.
+      - name: build the container image
+        run: docker build -f ../deploy/docker/Dockerfile.cp -t kvcache-cp:ci ../..
 
   # ---------------------------------------------------------------------------
   # Go control-plane — embedded-etcd integration test
@@ -181,8 +185,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends protobuf-compiler
-          go install google.golang.org/protobuf/cmd/protoc-gen-go@latest
-          go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@latest
+          go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.34.1
+          go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.5.1
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
       - name: Generate pb stubs
         run: make proto
