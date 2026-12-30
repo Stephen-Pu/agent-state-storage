@@ -21,6 +21,7 @@
 
 #include "logging.h"
 
+#include "persist/append_record.h"
 #include "persist/read_file.h"
 #include "prefix/art_snapshot.h"
 
@@ -331,26 +332,24 @@ bool ArtWal::Remove(std::span<const ChunkHash> path, std::string* err) {
     return art_->Remove(path);
 }
 
-bool ArtWal::AppendInsertLocked(std::span<const ChunkHash> path,
-                                  const LeafData& leaf, std::string* err) {
-    const auto rec = EncodeRecord(kOpInsert, path, &leaf);
-    const ssize_t w = ::write(wal_fd_, rec.data(), rec.size());
-    if (w != static_cast<ssize_t>(rec.size())) {
-        if (err) *err = std::string("write wal: ") + std::strerror(errno);
-        return false;
-    }
-    if (opts_.fsync_each_write) {
+bool ArtWal::AppendLocked(const std::vector<uint8_t>& rec, std::string* err) {
 #if defined(__linux__)
-        if (::fdatasync(wal_fd_) != 0) {
+    int (*const sync)(int) = opts_.fsync_each_write ? ::fdatasync : nullptr;
 #else
-        if (::fsync(wal_fd_) != 0) {
+    int (*const sync)(int) = opts_.fsync_each_write ? ::fsync : nullptr;
 #endif
-            if (err) *err = std::string("fsync wal: ") + std::strerror(errno);
-            return false;
-        }
+    if (!persist::AppendRecord(wal_fd_, rec.data(), rec.size(), sync, &broken_, err)) {
+        if (err) *err = "wal " + *err;
+        return false;
     }
     ++wal_records_;
     return true;
+}
+
+bool ArtWal::AppendInsertLocked(std::span<const ChunkHash> path,
+                                  const LeafData& leaf, std::string* err) {
+    const auto rec = EncodeRecord(kOpInsert, path, &leaf);
+    return AppendLocked(rec, err);
 }
 
 bool ArtWal::AppendRemoveLocked(std::span<const ChunkHash> path,
@@ -358,23 +357,7 @@ bool ArtWal::AppendRemoveLocked(std::span<const ChunkHash> path,
     LeafData unused{};  // unused for REMOVE
     (void)unused;
     const auto rec = EncodeRecord(kOpRemove, path, nullptr);
-    const ssize_t w = ::write(wal_fd_, rec.data(), rec.size());
-    if (w != static_cast<ssize_t>(rec.size())) {
-        if (err) *err = std::string("write wal: ") + std::strerror(errno);
-        return false;
-    }
-    if (opts_.fsync_each_write) {
-#if defined(__linux__)
-        if (::fdatasync(wal_fd_) != 0) {
-#else
-        if (::fsync(wal_fd_) != 0) {
-#endif
-            if (err) *err = std::string("fsync wal: ") + std::strerror(errno);
-            return false;
-        }
-    }
-    ++wal_records_;
-    return true;
+    return AppendLocked(rec, err);
 }
 
 bool ArtWal::Checkpoint(const std::string& new_snapshot_path,
@@ -399,6 +382,7 @@ bool ArtWal::Checkpoint(const std::string& new_snapshot_path,
             return false;
         }
         wal_records_ = 0;
+        broken_      = false;  // the damaged record, if any, is gone
     }
     opts_.snapshot_path = new_snapshot_path;
     return true;

@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "persist/append_record.h"
 #include "persist/read_file.h"
 
 namespace kvcache::node::session {
@@ -212,19 +213,7 @@ void OrderedLogStore::ApplyToMapLocked(const std::vector<Mutation>& batch) {
 bool OrderedLogStore::AppendLocked(const std::vector<Mutation>& batch, std::string* err) {
     if (fd_ < 0) return true;
     const std::string rec = EncodeRecord(batch);
-    bool ok = WriteAll(fd_, rec.data(), rec.size(), err);
-    if (ok && ::fsync(fd_) != 0) {
-        if (err) *err = std::string("fsync: ") + std::strerror(errno);
-        ok = false;
-    }
-    if (!ok) {
-        // Drop whatever part of the record reached the file so the next
-        // append does not land behind a torn record.
-        if (::ftruncate(fd_, static_cast<off_t>(log_bytes_)) == 0) {
-            ::lseek(fd_, static_cast<off_t>(log_bytes_), SEEK_SET);
-        }
-        return false;
-    }
+    if (!persist::AppendRecord(fd_, rec.data(), rec.size(), ::fsync, &broken_, err)) return false;
     log_bytes_ += rec.size();
     return true;
 }
