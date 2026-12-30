@@ -103,11 +103,13 @@ TEST(NodeRegistrarTest, StartFailsOnIncompleteIdentity) {
     EXPECT_NE(err.find("identity"), std::string::npos);
 }
 
-// An etcd that can be made to refuse single calls.
+// An etcd that can be made to refuse single calls, or to do something in between.
 class FlakyEtcd final : public IEtcdClient {
    public:
     std::atomic<bool> refuse_lease{false}, refuse_put{false};
-    std::atomic<int>  grants{0};
+    std::atomic<int>  grants{0}, refuse_reads{0}, watches{0};
+    // Called after a read or a subscription, with its key or prefix.
+    std::function<void(const std::string&)> after_read, after_watch;
     InMemoryEtcdClient real;
 
     std::string Backend() const override { return "flaky"; }
@@ -116,10 +118,16 @@ class FlakyEtcd final : public IEtcdClient {
         return refuse_put ? Refuse(e) : real.Put(k, v, l, r, e);
     }
     std::optional<KeyValue> Get(const std::string& k, std::string* e) override {
-        return real.Get(k, e);
+        if (refuse_reads > 0 && refuse_reads-- > 0) return Refuse(e), std::nullopt;
+        auto kv = real.Get(k, e);
+        if (after_read) after_read(k);
+        return kv;
     }
     std::vector<KeyValue> GetPrefix(const std::string& p, std::string* e) override {
-        return real.GetPrefix(p, e);
+        if (refuse_reads > 0 && refuse_reads-- > 0) return Refuse(e), std::vector<KeyValue>{};
+        auto kvs = real.GetPrefix(p, e);
+        if (after_read) after_read(p);
+        return kvs;
     }
     bool Delete(const std::string& k, std::string* e) override { return real.Delete(k, e); }
     bool PutIfRevision(const std::string& k, const std::string& v, Revision x, LeaseId l,
@@ -136,9 +144,15 @@ class FlakyEtcd final : public IEtcdClient {
     bool LeaseRevoke(LeaseId l, std::string* e) override { return real.LeaseRevoke(l, e); }
     uint32_t LeaseTTLRemaining(LeaseId l) const override { return real.LeaseTTLRemaining(l); }
     WatchHandle WatchPrefix(const std::string& p, WatchCallback cb) override {
-        return real.WatchPrefix(p, std::move(cb));
+        ++watches;
+        const WatchHandle h = real.WatchPrefix(p, std::move(cb));
+        if (after_watch) after_watch(p);
+        return h;
     }
-    void Unwatch(WatchHandle h) override { real.Unwatch(h); }
+    void Unwatch(WatchHandle h) override {
+        --watches;
+        real.Unwatch(h);
+    }
 
    private:
     static bool Refuse(std::string* e) {
@@ -218,6 +232,208 @@ TEST(NodeRegistrarTest, KeepsItsLeaseWhileEtcdIsAwayForAMoment) {
 // ---------------------------------------------------------------------------
 // Directory
 // ---------------------------------------------------------------------------
+
+const char* const kView = "/kvcache/cluster/view";
+
+void PutNode(IEtcdClient& etcd, const std::string& id) {
+    ASSERT_TRUE(etcd.Put("/kvcache/nodes/" + id, EncodeNodeValue(id, "127.0.0.1", 7000), kNoLease,
+                         nullptr, nullptr));
+}
+
+std::string ViewOf(const std::string& id) {
+    return R"({"leader_id":"L1","epoch":1,"nodes":[{"node_id":")" + id +
+           R"(","host":"127.0.0.1","grpc_port":7000}]})";
+}
+
+NodeDirectory::Options FastDirectory() {
+    NodeDirectory::Options o;
+    o.retry_period = std::chrono::milliseconds(10);
+    return o;
+}
+
+// Nodes of a cluster start at the same time. One that appears while another
+// reads the list must not be missed: its key does not change again.
+TEST(NodeDirectoryTest, SeesWhatChangesWhileItStarts) {
+    for (const bool after_read : {true, false}) {
+        for (const std::string what : {"/kvcache/nodes/", kView, "/kvcache/sketches/"}) {
+            SCOPED_TRACE(what + (after_read ? " after the read" : " after the subscription"));
+            FlakyEtcd etcd;
+            auto      change = [&, done = false](const std::string& key) mutable {
+                if (done || key != what) return;
+                done = true;
+                if (what == kView) {
+                    etcd.real.Put(kView, ViewOf("late"), kNoLease, nullptr, nullptr);
+                } else if (what == "/kvcache/nodes/") {
+                    PutNode(etcd.real, "late");
+                } else {
+                    std::string sketch{0, 1, 0, 0, 3, 0, 0, 0};  // 256 bits, 3 hashes
+                    etcd.real.Put(what + "late", sketch + std::string(32, 'x'), kNoLease, nullptr,
+                                  nullptr);
+                }
+            };
+            (after_read ? etcd.after_read : etcd.after_watch) = change;
+            HrwRing       ring;
+            NodeDirectory dir(&etcd, &ring, FastDirectory());
+            std::string   err;
+            ASSERT_TRUE(dir.Start(&err)) << err;
+            EXPECT_TRUE(WaitFor([&] {
+                return what == "/kvcache/sketches/" ? dir.SketchCount() == 1
+                                                    : dir.Resolve("late").has_value();
+            }));
+            dir.Stop();
+        }
+    }
+}
+
+TEST(NodeDirectoryTest, ReadsAgainWhatItCouldNotReadAtStart) {
+    for (const int refused : {1, 2, 3, 10}) {
+        SCOPED_TRACE(refused);
+        FlakyEtcd etcd;
+        PutNode(etcd, "a");
+        etcd.refuse_reads = refused;
+        HrwRing       ring;
+        NodeDirectory dir(&etcd, &ring, FastDirectory());
+        std::string   err;
+        ASSERT_TRUE(dir.Start(&err)) << err;
+        EXPECT_TRUE(WaitFor([&] { return dir.Resolve("a").has_value(); }));
+        PutNode(etcd, "b");
+        EXPECT_TRUE(WaitFor([&] { return dir.NodeCount() == 2; }));
+        dir.Stop();
+    }
+}
+
+TEST(NodeDirectoryTest, ReadsAgainAViewItCouldNotReadAtStart) {
+    FlakyEtcd etcd;
+    ASSERT_TRUE(etcd.Put(kView, ViewOf("a"), kNoLease, nullptr, nullptr));
+    etcd.refuse_reads = 1;
+    HrwRing       ring;
+    NodeDirectory dir(&etcd, &ring, FastDirectory());
+    std::string   err;
+    ASSERT_TRUE(dir.Start(&err)) << err;
+    EXPECT_TRUE(WaitFor([&] { return dir.Resolve("a").has_value(); }));
+    dir.Stop();
+}
+
+// Both changes wait in the queue when the worker starts.
+TEST(NodeDirectoryTest, NodeEventsBehindAViewDoNotCount) {
+    FlakyEtcd etcd;
+    etcd.after_read = [&](const std::string& key) {
+        if (key != "/kvcache/sketches/") return;
+        etcd.real.Put(kView, ViewOf("a"), kNoLease, nullptr, nullptr);
+        PutNode(etcd.real, "b");
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    };
+    HrwRing       ring;
+    NodeDirectory dir(&etcd, &ring, FastDirectory());
+    std::string   err;
+    ASSERT_TRUE(dir.Start(&err)) << err;
+    EXPECT_TRUE(WaitFor([&] { return dir.Resolve("a").has_value(); }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_FALSE(dir.Resolve("b").has_value()) << "the view does not contain it";
+    dir.Stop();
+}
+
+// When the leader's view goes away, etcd is often in trouble too.
+TEST(NodeDirectoryTest, KeepsItsNodesUntilTheListCanBeRead) {
+    FlakyEtcd etcd;
+    PutNode(etcd, "a");
+    ASSERT_TRUE(etcd.Put(kView, ViewOf("a"), kNoLease, nullptr, nullptr));
+    HrwRing       ring;
+    NodeDirectory dir(&etcd, &ring, FastDirectory());
+    std::string   err;
+    ASSERT_TRUE(dir.Start(&err)) << err;
+    ASSERT_EQ(dir.NodeCount(), 1u);
+
+    PutNode(etcd, "b");
+    etcd.refuse_reads = 5;
+    ASSERT_TRUE(etcd.Delete(kView, &err)) << err;
+    bool emptied = false;
+    EXPECT_TRUE(WaitFor([&] {
+        emptied |= dir.NodeCount() == 0;
+        return dir.NodeCount() == 2;
+    })) << "it knows " << dir.NodeCount() << " of 2 nodes";
+    EXPECT_FALSE(emptied) << "it forgot its nodes in between";
+    dir.Stop();
+}
+
+TEST(NodeDirectoryTest, LookupsDoNotWaitForEtcd) {
+    FlakyEtcd etcd;
+    PutNode(etcd, "a");
+    ASSERT_TRUE(etcd.Put(kView, ViewOf("a"), kNoLease, nullptr, nullptr));
+    HrwRing       ring;
+    NodeDirectory dir(&etcd, &ring, FastDirectory());
+    std::string   err;
+    ASSERT_TRUE(dir.Start(&err)) << err;
+
+    std::atomic<bool> reading{false}, release{false};
+    etcd.after_read = [&](const std::string& key) {
+        if (key != "/kvcache/nodes/") return;
+        reading = true;
+        while (!release) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    };
+    ASSERT_TRUE(etcd.Delete(kView, &err)) << err;
+    ASSERT_TRUE(WaitFor([&] { return reading.load(); }));
+    std::atomic<bool> found{false};
+    std::thread       lookup([&] { found = dir.Resolve("a").has_value(); });
+    EXPECT_TRUE(WaitFor([&] { return found.load(); })) << "a lookup waits until etcd answers";
+    release = true;
+    lookup.join();
+    dir.Stop();
+}
+
+TEST(NodeDirectoryTest, WatchesTheNodesOnlyWithoutAView) {
+    FlakyEtcd     etcd;
+    HrwRing       ring;
+    NodeDirectory dir(&etcd, &ring, FastDirectory());
+    std::string   err;
+    ASSERT_TRUE(dir.Start(&err)) << err;
+    EXPECT_EQ(etcd.watches, 3);
+    ASSERT_TRUE(etcd.Put(kView, ViewOf("a"), kNoLease, nullptr, nullptr));
+    EXPECT_TRUE(WaitFor([&] { return etcd.watches == 2; }));
+    ASSERT_TRUE(etcd.Delete(kView, &err)) << err;
+    EXPECT_TRUE(WaitFor([&] { return etcd.watches == 3; }));
+    dir.Stop();
+}
+
+TEST(NodeDirectoryTest, StopEndsWhatItStarted) {
+    FlakyEtcd etcd;
+    ASSERT_TRUE(etcd.Put(kView, ViewOf("a"), kNoLease, nullptr, nullptr));
+    HrwRing           ring;
+    std::atomic<bool> reading{false};
+    std::string       err;
+    {
+        NodeDirectory dir(&etcd, &ring, FastDirectory());
+        ASSERT_TRUE(dir.Start(&err)) << err;
+        etcd.after_read = [&](const std::string&) {
+            reading = true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        };
+        ASSERT_TRUE(etcd.Delete(kView, &err)) << err;
+        ASSERT_TRUE(WaitFor([&] { return reading.load(); }));
+        dir.Stop();
+        EXPECT_EQ(etcd.watches, 0);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    EXPECT_EQ(etcd.watches, 0) << "it subscribed after it was stopped";
+}
+
+TEST(NodeDirectoryTest, IgnoresAViewItCannotRead) {
+    InMemoryEtcdClient etcd;
+    PutNode(etcd, "a");
+    HrwRing       ring;
+    NodeDirectory dir(&etcd, &ring, FastDirectory());
+    std::string   err;
+    ASSERT_TRUE(dir.Start(&err)) << err;
+    for (const char* view : {"", "x", "[]", "5", R"({"leader_id":5})", R"({"epoch":"x"})",
+                             R"({"leader_id":"l","epoch":1,"nodes":5})",
+                             R"({"leader_id":"l","epoch":1,"nodes":["x"]})",
+                             R"({"leader_id":"l","epoch":1,"nodes":[{"node_id":7}]})"}) {
+        ASSERT_TRUE(etcd.Put(kView, view, kNoLease, nullptr, &err)) << err;
+    }
+    PutNode(etcd, "b");
+    EXPECT_TRUE(WaitFor([&] { return dir.NodeCount() == 2; }));
+    dir.Stop();
+}
 
 TEST(NodeDirectoryTest, SeedsThenObservesPuts) {
     InMemoryEtcdClient etcd;

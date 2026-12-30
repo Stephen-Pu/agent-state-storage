@@ -19,12 +19,16 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <memory>
 #include <span>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -59,6 +63,8 @@ class NodeDirectory {
         // bloom-sketch publications. Each entry is a BloomPublisher
         // blob (header + bit array). Empty disables the sketch path.
         std::string sketch_prefix = "/kvcache/sketches/";
+        // How long to wait before reading again what etcd did not return.
+        std::chrono::milliseconds retry_period{1000};
     };
 
     NodeDirectory(IEtcdClient* etcd, routing::HrwRing* ring);
@@ -68,7 +74,8 @@ class NodeDirectory {
     NodeDirectory(const NodeDirectory&)            = delete;
     NodeDirectory& operator=(const NodeDirectory&) = delete;
 
-    // Seed + start Watch. Returns false on failure.
+    // Reads the current state and follows its changes. What etcd does not
+    // return now is read later. Returns false if nothing can be watched.
     bool Start(std::string* err);
     void Stop();
 
@@ -95,61 +102,74 @@ class NodeDirectory {
     std::size_t SketchCount() const noexcept;
 
    private:
-    void OnWatch(const WatchEvent& ev);
-    // Phase K-3 — single-key watcher on the CP's ClusterView snapshot.
-    // Replaces the entire table in one go from the JSON payload.
-    void OnClusterViewWatch(const WatchEvent& ev);
-    // Phase K-5 — sketch watcher: PUT installs a peer's sketch,
-    // DELETE drops it.
-    void OnSketchWatch(const WatchEvent& ev);
-    // Apply a wire-encoded sketch blob to the in-memory map.
-    void ApplyPeerSketch(const std::string& node_id, const std::string& blob);
-    // Apply a serialized ClusterView JSON to the in-memory table.
-    // Caller does NOT hold `mu_`; the function takes it internally.
-    // Returns true if the view was accepted (epoch fresh enough).
-    bool ApplyClusterViewJson(const std::string& json);
-    // Phase K-4 — prefix-watch lifecycle. Opening seeds from
-    // GetPrefix first then arms WatchPrefix. The *Locked variant
-    // assumes `mu_` is held; the bare variant takes it. Closing
-    // (when transitioning into view mode) hands the handle out
-    // through the caller-side WatchHandle plumbing in
-    // ApplyClusterViewJson — there's no closer here because
-    // calling etcd_->Unwatch under mu_ deadlocks against the etcd
-    // dispatcher's callback path.
-    void OpenPrefixWatchLocked();
-    void OpenPrefixWatch();
+    enum class Source { kNodes, kView, kSketches };
+    struct Event {
+        Source     source;
+        WatchEvent ev;
+    };
+
+    // Subscribes; the callback only queues the event for the worker.
+    WatchHandle Subscribe(Source source, const std::string& prefix);
+    // Applies events in order, and reads again what could not be read before.
+    // The only thread that talks to etcd after Start(). No call to etcd is made
+    // with `mu_` held, so a slow etcd does not hold up lookups.
+    void WorkerLoop();
+    void Apply(const Event& e);
+    // Opens or closes the subscription to the node prefix, and reads what is
+    // still missing. Returns false if something could not be read.
+    bool CatchUp();
+    // Subscribe first, then read: a change in between is seen by one of the two.
+    bool ReadNodes();
+    bool ReadView();
+    bool ReadSketches();
+
+    void OnNode(const WatchEvent& ev);
+    void OnView(const WatchEvent& ev);
+    void OnSketch(const WatchEvent& ev);
+    void ApplySketch(const std::string& node_id, const std::string& blob);
+    // Replaces the table with the membership in a ClusterView. Ignores a view
+    // that is stale or malformed.
+    void ApplyView(const std::string& json);
+    void ReplaceTable(std::unordered_map<std::string, NodeEndpoint> table);
     // Re-build the HrwRing's node set from the current table. Caller
     // holds `mu_`.
     void RebuildRingLocked();
 
-    IEtcdClient*           etcd_;
-    routing::HrwRing*      ring_;        // not owned
-    Options                opts_;
-    WatchHandle            watch_handle_       = 0;
-    WatchHandle            view_watch_handle_  = 0;
-    WatchHandle            sketch_watch_handle_ = 0;
+    IEtcdClient*      etcd_;
+    routing::HrwRing* ring_;  // not owned
+    Options           opts_;
+
+    // ---- used by Start() and Stop(), and by the worker in between ----
+    WatchHandle nodes_watch_    = 0;
+    WatchHandle view_watch_     = 0;
+    WatchHandle sketches_watch_ = 0;
+    bool        read_nodes_     = false;  // still to be read
+    bool        read_view_      = false;
+    bool        read_sketches_  = false;
     // Phase K-3 — last ClusterView epoch we've applied. Stale or
     // re-ordered events (from leader churn) are dropped if their
     // epoch isn't greater than this. Reset to 0 on leader_id
     // change so a brand-new leader's epoch=1 always wins.
-    std::string            last_view_leader_;
-    uint64_t               last_view_epoch_ = 0;
-    // Phase K-4 — when true, the directory is being driven by
-    // ClusterView events alone and the prefix watch has been
-    // un-subscribed to save etcd traffic. Flips back to false on
-    // view-key delete (leader lease expiry) so the directory
-    // re-opens the prefix watch and keeps converging.
-    bool                   view_active_ = false;
+    std::string last_view_leader_;
+    uint64_t    last_view_epoch_ = 0;
+    // Phase K-4 — when true, the directory is driven by ClusterView events
+    // alone, and the node prefix is not watched, to save etcd traffic. Flips
+    // back to false when the view is deleted (leader lease expiry).
+    bool view_active_ = false;
 
-    mutable std::mutex                                mu_;
-    std::unordered_map<std::string, NodeEndpoint>     table_;
-    // Phase K-5 — per-peer sketches keyed by node_id. The
-    // AggregatedBloom inside owns its own mutex so MaybeContains
-    // doesn't need our `mu_`; we hold `mu_` only for the map
-    // lookup/insert/erase.
-    std::unordered_map<std::string,
-                       std::unique_ptr<routing::AggregatedBloom>> sketches_;
-    std::atomic<bool>                                 running_{false};
+    std::mutex              queue_mu_;  // no other lock is taken while it is held
+    std::condition_variable queue_cv_;
+    std::deque<Event>       queue_;
+    bool                    stop_ = false;
+    std::thread             worker_;
+
+    mutable std::mutex                            mu_;
+    std::unordered_map<std::string, NodeEndpoint> table_;
+    // Phase K-5 — per-peer sketches keyed by node_id. An AggregatedBloom has
+    // its own mutex; `mu_` guards the map. Shared: a lookup may still use a
+    // sketch that is being removed.
+    std::unordered_map<std::string, std::shared_ptr<routing::AggregatedBloom>> sketches_;
+    std::atomic<bool>                                                          running_{false};
 };
 
 }  // namespace kvcache::node::cluster
