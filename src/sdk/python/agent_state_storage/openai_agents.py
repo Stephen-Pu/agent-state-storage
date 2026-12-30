@@ -88,9 +88,13 @@ class AgentStateSnapshotClient:
         if chunks is None:
             raise FileNotFoundError(f"no snapshot {snapshot_id!r}")
         out = tempfile.SpooledTemporaryFile(max_size=_SPOOL_IN_MEMORY)
-        async for chunk in chunks:
-            out.write(chunk)
-        out.seek(0)
+        try:
+            async for chunk in chunks:
+                out.write(chunk)
+            out.seek(0)
+        except BaseException:
+            out.close()
+            raise
         return out
 
     async def exists(self, snapshot_id: str) -> bool:
