@@ -97,12 +97,12 @@ class DramTier {
 
     struct LookupResult {
         HitWhere where = HitWhere::kMiss;
-        // When kA1in or kAm, `data` points at the entry's bytes. The pointer
-        // is stable as long as the caller doesn't Insert/Touch concurrently
-        // (DramTier holds the mutex internally for each call; callers needing
-        // pointer stability across calls must copy out).
+        // When kA1in or kAm, `data` points at the entry's bytes. They stay as
+        // they are for as long as this result lives, whatever is evicted or
+        // written in the meantime.
         const uint8_t* data       = nullptr;
         std::size_t    data_bytes = 0;
+        std::shared_ptr<const std::vector<uint8_t>> owner;
     };
 
     // Returns the data and updates 2Q bookkeeping per admission rules.
@@ -143,7 +143,8 @@ class DramTier {
     struct Entry {
         DramKey               key;
         Queue                 q;
-        std::vector<uint8_t>  data;
+        // Never changed, only replaced: readers may still be at the old one.
+        std::shared_ptr<const std::vector<uint8_t>> data;
         // SS-2 B-plane spike, Task 1 — the state kind this entry holds
         // (state_kind_e). Defaults to SK_KV so all existing KV call sites
         // (aggregate-init without this field) are behavior-neutral.
@@ -157,6 +158,7 @@ class DramTier {
     // SS-2 B-plane spike, Task 2 — evict seam helper (see
     // Options::policy_registry). Dispatches by the entry's own state_kind.
     bool IsNotEvictable(const Entry& e) const;
+    static LookupResult Resident(const Entry& e);
 
     mutable std::mutex mu_;
 

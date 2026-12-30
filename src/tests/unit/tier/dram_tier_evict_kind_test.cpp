@@ -223,13 +223,13 @@ class DramTierTestPeer {
 
     void PushAm(const DramKey& k, std::size_t n, uint16_t kind) {
         t_.am_.push_front(DramTier::Entry{
-            k, DramTier::Queue::Am, std::vector<uint8_t>(n, 0), kind});
+            k, DramTier::Queue::Am, std::make_shared<const std::vector<uint8_t>>(n, 0), kind});
         t_.index_[k] = t_.am_.begin();
         t_.am_bytes_used_ += n;
     }
     void PushA1in(const DramKey& k, std::size_t n, uint16_t kind) {
         t_.a1in_.push_front(DramTier::Entry{
-            k, DramTier::Queue::A1in, std::vector<uint8_t>(n, 0), kind});
+            k, DramTier::Queue::A1in, std::make_shared<const std::vector<uint8_t>>(n, 0), kind});
         t_.index_[k] = t_.a1in_.begin();
         t_.a1in_bytes_used_ += n;
     }
