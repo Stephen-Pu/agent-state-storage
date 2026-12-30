@@ -18,6 +18,8 @@ with Client("localhost:7000", tenant="acme") as c:
 
 `AsyncClient` has the same methods as coroutines. With mTLS pass `tls=TlsConfig(ca=..., cert=..., key=...)`; the server then takes the tenant from the client certificate.
 
+`AgentStateSession.fork()` copies the conversation, not the sandbox workspace. If two branches start from the same workspace snapshot, the one that saves last replaces the other's files. The documentation of `agent_state_storage.openai_agents` shows how to give each branch its own snapshot.
+
 Tests run against a real node: build `kvstore-node`, then
 
 ```bash
