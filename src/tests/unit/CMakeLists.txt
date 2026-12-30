@@ -97,7 +97,12 @@ function(kvcache_add_test name)
     # gtest_main already transitively depends on gtest, so listing both pulls
     # in libgtest.a twice on macOS (ld warns "ignoring duplicate libraries").
     target_link_libraries(${name} PRIVATE kvcache_common GTest::gtest_main)
-    gtest_discover_tests(${name})
+    if(KVCACHE_TEST_GROUP)
+        gtest_discover_tests(${name} PROPERTIES LABELS ${KVCACHE_TEST_GROUP})
+        add_dependencies(${KVCACHE_TEST_GROUP}_tests ${name})
+    else()
+        gtest_discover_tests(${name})
+    endif()
 endfunction()
 
 kvcache_add_test(test_refcount         prefix/refcount_test.cpp         ${NODE_PREFIX_SRCS})
@@ -500,6 +505,11 @@ target_include_directories(test_ctx_options PRIVATE
 # Phase M-1: gRPC NodeData service tests. Only built when grpc is
 # present (the service impl + its headers don't exist otherwise).
 if(KVCACHE_HAVE_GRPC)
+    # The job of the CI that has gRPC builds the target `grpc_tests` and runs
+    # `ctest -L grpc`. So each test that is added in this block runs there.
+    add_custom_target(grpc_tests)
+    set(KVCACHE_TEST_GROUP grpc)
+
     kvcache_add_test(test_node_data_service
                       grpc/node_data_service_test.cpp)
     target_link_libraries(test_node_data_service PRIVATE
@@ -593,6 +603,7 @@ if(KVCACHE_HAVE_GRPC)
     if(KVCACHE_ENABLE_UCX)
         target_link_libraries(test_cross_process_pull PRIVATE PkgConfig::UCX)
     endif()
+    unset(KVCACHE_TEST_GROUP)
 endif()
 kvcache_add_test(test_trace             obs/trace_test.cpp)
 kvcache_add_test(test_trace_otlp        obs/trace_otlp_test.cpp)
