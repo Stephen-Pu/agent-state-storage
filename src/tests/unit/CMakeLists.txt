@@ -703,6 +703,23 @@ if(OpenSSL_FOUND)
     target_link_libraries(test_state_ingest_nowal PRIVATE OpenSSL::Crypto)
 endif()
 
+# What a node object keeps for a write. Needs its own process (own singleton).
+kvcache_add_test(test_kv_entries
+                  abi/kv_entries_test.cpp
+                  ${CMAKE_SOURCE_DIR}/core-abi/src/headless_node.cpp
+                  ${CMAKE_SOURCE_DIR}/core-abi/src/ctx_options.cpp
+                  ${CMAKE_SOURCE_DIR}/core-abi/src/kv_status.cpp)
+target_include_directories(test_kv_entries PRIVATE
+                  ${CMAKE_SOURCE_DIR}/core-abi/src
+                  ${KVCACHE_NODE_SRC})
+target_link_libraries(test_kv_entries PRIVATE
+                  kvstore_node_core
+                  kvcache_common
+                  CURL::libcurl)
+if(OpenSSL_FOUND)
+    target_link_libraries(test_kv_entries PRIVATE OpenSSL::Crypto)
+endif()
+
 # Task 3 — A9 DR warm-standby: WarmSetFilter (header-only predicate).
 #
 # The filter lives in replication/warm_filter.h and has no .cpp of its own.
