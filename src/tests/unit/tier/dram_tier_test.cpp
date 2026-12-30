@@ -121,3 +121,45 @@ TEST(DramTierTest, EraseHits) {
     auto r = t.Lookup(Key(7));
     EXPECT_EQ(r.where, DramTier::HitWhere::kMiss);
 }
+
+TEST(DramTierTest, ResultKeepsItsBytes) {
+    DramTier::Options o;
+    o.capacity_bytes    = 256;
+    o.a1out_max_entries = 16;
+    for (bool in_am : {false, true}) {
+        DramTier t(o);
+        auto put = [&](uint8_t key, uint8_t value) {
+            t.Insert(Key(key), Bytes(value, 64).data(), 64);
+        };
+        put(1, 1);
+        if (in_am) {
+            put(2, 2);  // evicts key 1, which comes back to Am
+            put(1, 1);
+        }
+        const auto looked = t.Lookup(Key(1)), peeked = t.Peek(Key(1));
+        ASSERT_EQ(looked.where, in_am ? DramTier::HitWhere::kAm : DramTier::HitWhere::kA1in);
+        put(1, 9);
+        EXPECT_EQ(t.Peek(Key(1)).data[0], 9);
+        t.Erase(Key(1));
+        for (uint8_t k = 10; k < 30; ++k) put(k, k);
+        for (const auto& r : {looked, peeked}) {
+            EXPECT_EQ(std::vector<uint8_t>(r.data, r.data + r.data_bytes), Bytes(1, 64));
+        }
+        EXPECT_LE(t.UsedBytes(), t.Capacity());
+    }
+}
+
+TEST(DramTierTest, AmDropsTheLeastRecentlyUsed) {
+    DramTier::Options o;
+    o.capacity_bytes    = 256;
+    o.a1out_max_entries = 16;
+    DramTier t(o);
+    auto put = [&](uint8_t key) { t.Insert(Key(key), Bytes(key, 64).data(), 64); };
+    // Room for four. Keys 1 to 3 come back after their eviction, so go to Am.
+    for (uint8_t k : {1, 2, 3, 4, 1, 2, 3}) put(k);
+    ASSERT_EQ(t.AmBytes(), 3 * 64u);
+    t.Lookup(Key(1));
+    for (uint8_t k : {4, 5, 5}) put(k);  // the fifth in Am: the oldest must go
+    EXPECT_NE(t.Peek(Key(1)).data, nullptr);
+    EXPECT_EQ(t.Peek(Key(2)).data, nullptr);
+}

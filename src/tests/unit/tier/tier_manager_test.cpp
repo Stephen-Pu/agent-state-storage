@@ -2,7 +2,10 @@
 #include "tier/tier_manager.h"
 
 #include <gtest/gtest.h>
+#include <algorithm>
+#include <atomic>
 #include <filesystem>
+#include <thread>
 
 using namespace kvcache::node::tier;
 
@@ -107,4 +110,67 @@ TEST(TierManagerTest, OptionalTiersCanBeDisabled) {
     std::string put_err;
     EXPECT_FALSE(tm->PutNvme(Key(1), v.data(), v.size(), &put_err));
     EXPECT_FALSE(put_err.empty());
+}
+
+namespace {
+// Memory for a few values only. Each value consists of one byte, repeated.
+class FetchWhileWriting : public ::testing::Test {
+   protected:
+    static constexpr std::size_t kBytes = 256 << 10;
+
+    void SetUp() override {
+        TierManager::Options o;
+        o.pinned.pool_bytes = 4096;
+        o.pinned.slot_bytes = 4096;
+        o.pinned.use_mlock  = false;
+        o.dram.capacity_bytes = 16 * kBytes;
+        std::string err;
+        tm_ = TierManager::Create(o, &err);
+        ASSERT_NE(tm_, nullptr) << err;
+    }
+    void Put(uint8_t key, uint8_t value) {
+        const std::vector<uint8_t> data(kBytes, value);
+        tm_->StageToDram(Key(key), data.data(), data.size());
+    }
+    // Four threads fetch keys 0 to 3 while this one calls write(i).
+    template <typename Write, typename Good>
+    void Run(int rounds, Write write, Good good) {
+        std::atomic<bool>        stop{false};
+        std::atomic<int>         hits{0}, wrong{0};
+        std::vector<std::thread> readers;
+        for (uint8_t t = 0; t < 4; ++t) {
+            readers.emplace_back([&, t] {
+                while (!stop) {
+                    std::string err;
+                    const auto  f = tm_->Fetch(Key(t), &err);
+                    if (f.hit != TierManager::FetchHit::kDram) continue;
+                    ++hits;
+                    if (f.data.size() != kBytes || !good(t, f.data)) ++wrong;
+                }
+            });
+        }
+        for (int i = 0; i < rounds; ++i) write(i);
+        stop = true;
+        for (auto& r : readers) r.join();
+        EXPECT_GT(hits, 0);
+        EXPECT_EQ(wrong, 0) << "of " << hits << " hits";
+    }
+    std::unique_ptr<TierManager> tm_;
+};
+}  // namespace
+
+TEST_F(FetchWhileWriting, NeverReturnsAnotherKeysData) {
+    Run(
+        20000, [&](int i) { Put(i % 32, i % 32); },
+        [](uint8_t key, const std::vector<uint8_t>& d) {
+            return std::all_of(d.begin(), d.end(), [&](uint8_t b) { return b == key; });
+        });
+}
+
+TEST_F(FetchWhileWriting, NeverMixesTwoWritesOfOneKey) {
+    Run(
+        20000, [&](int i) { Put(i % 4, i / 4); },
+        [](uint8_t, const std::vector<uint8_t>& d) {
+            return std::all_of(d.begin(), d.end(), [&](uint8_t b) { return b == d[0]; });
+        });
 }
