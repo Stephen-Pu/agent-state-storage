@@ -12,7 +12,9 @@
 #include "routing/hrw.h"
 
 #include <gtest/gtest.h>
+#include <atomic>
 #include <chrono>
+#include <functional>
 #include <string>
 #include <thread>
 
@@ -99,6 +101,118 @@ TEST(NodeRegistrarTest, StartFailsOnIncompleteIdentity) {
     std::string err;
     EXPECT_FALSE(r.Start(&err));
     EXPECT_NE(err.find("identity"), std::string::npos);
+}
+
+// An etcd that can be made to refuse single calls.
+class FlakyEtcd final : public IEtcdClient {
+   public:
+    std::atomic<bool> refuse_lease{false}, refuse_put{false};
+    std::atomic<int>  grants{0};
+    InMemoryEtcdClient real;
+
+    std::string Backend() const override { return "flaky"; }
+    bool Put(const std::string& k, const std::string& v, LeaseId l, Revision* r,
+             std::string* e) override {
+        return refuse_put ? Refuse(e) : real.Put(k, v, l, r, e);
+    }
+    std::optional<KeyValue> Get(const std::string& k, std::string* e) override {
+        return real.Get(k, e);
+    }
+    std::vector<KeyValue> GetPrefix(const std::string& p, std::string* e) override {
+        return real.GetPrefix(p, e);
+    }
+    bool Delete(const std::string& k, std::string* e) override { return real.Delete(k, e); }
+    bool PutIfRevision(const std::string& k, const std::string& v, Revision x, LeaseId l,
+                       Revision* r, std::string* e) override {
+        return real.PutIfRevision(k, v, x, l, r, e);
+    }
+    LeaseId LeaseGrant(uint32_t ttl, std::string* e) override {
+        ++grants;
+        return refuse_lease ? (Refuse(e), kNoLease) : real.LeaseGrant(ttl, e);
+    }
+    bool LeaseKeepAlive(LeaseId l, std::string* e) override {
+        return refuse_lease ? Refuse(e) : real.LeaseKeepAlive(l, e);
+    }
+    bool LeaseRevoke(LeaseId l, std::string* e) override { return real.LeaseRevoke(l, e); }
+    uint32_t LeaseTTLRemaining(LeaseId l) const override { return real.LeaseTTLRemaining(l); }
+    WatchHandle WatchPrefix(const std::string& p, WatchCallback cb) override {
+        return real.WatchPrefix(p, std::move(cb));
+    }
+    void Unwatch(WatchHandle h) override { real.Unwatch(h); }
+
+   private:
+    static bool Refuse(std::string* e) {
+        if (e) *e = "etcd is away";
+        return false;
+    }
+};
+
+NodeRegistrar::Options FastRegistrar() {
+    NodeRegistrar::Options o{};
+    o.node_id          = "node-a";
+    o.advertise_host   = "127.0.0.1";
+    o.grpc_port        = 7100;
+    o.keepalive_period = std::chrono::milliseconds(10);
+    return o;
+}
+
+TEST(NodeRegistrarTest, RegistersAgainAfterItsLeaseIsLost) {
+    FlakyEtcd etcd;
+    NodeRegistrar r(&etcd, FastRegistrar());
+    std::string err;
+    ASSERT_TRUE(r.Start(&err)) << err;
+    const LeaseId first = r.Lease();
+    const std::string value = etcd.Get(r.Key(), &err)->value;
+
+    // What a node sees that could not reach etcd for longer than its lease.
+    etcd.refuse_lease = true;
+    ASSERT_TRUE(etcd.LeaseRevoke(first, &err)) << err;
+    ASSERT_FALSE(etcd.Get(r.Key(), &err).has_value());
+    const int before = etcd.grants;
+    ASSERT_TRUE(WaitFor([&] { return etcd.grants > before + 3; })) << "it gave up";
+    EXPECT_FALSE(etcd.Get(r.Key(), &err).has_value());
+    etcd.refuse_lease = false;
+
+    ASSERT_TRUE(WaitFor([&] { return etcd.Get(r.Key(), &err).has_value(); }))
+        << "the node stays unknown to its peers";
+    ASSERT_TRUE(WaitFor([&] { return etcd.Get(r.Key(), &err)->lease == r.Lease(); }));
+    EXPECT_NE(r.Lease(), first);
+    EXPECT_EQ(etcd.Get(r.Key(), &err)->value, value);
+
+    // The new lease is kept alive, not granted anew each time.
+    const LeaseId second = r.Lease();
+    const int     grants = etcd.grants;
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    EXPECT_EQ(r.Lease(), second);
+    EXPECT_EQ(etcd.grants, grants);
+
+    r.Stop();
+    EXPECT_FALSE(etcd.Get(r.Key(), &err).has_value()) << "stopped, but still registered";
+}
+
+TEST(NodeRegistrarTest, TriesAgainWhenOnlyTheKeyCouldNotBeWritten) {
+    FlakyEtcd etcd;
+    NodeRegistrar r(&etcd, FastRegistrar());
+    std::string err;
+    ASSERT_TRUE(r.Start(&err)) << err;
+    etcd.refuse_put = true;
+    ASSERT_TRUE(etcd.LeaseRevoke(r.Lease(), &err)) << err;
+    const int before = etcd.grants;
+    ASSERT_TRUE(WaitFor([&] { return etcd.grants > before + 3; }));
+    etcd.refuse_put = false;
+    EXPECT_TRUE(WaitFor([&] { return etcd.Get(r.Key(), &err).has_value(); }));
+}
+
+TEST(NodeRegistrarTest, KeepsItsLeaseWhileEtcdIsAwayForAMoment) {
+    FlakyEtcd etcd;
+    NodeRegistrar r(&etcd, FastRegistrar());
+    std::string err;
+    ASSERT_TRUE(r.Start(&err)) << err;
+    const LeaseId first = r.Lease();
+    etcd.refuse_lease   = true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    EXPECT_EQ(r.Lease(), first);
+    EXPECT_TRUE(etcd.Get(r.Key(), &err).has_value());
 }
 
 // ---------------------------------------------------------------------------

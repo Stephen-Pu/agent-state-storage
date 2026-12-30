@@ -407,7 +407,7 @@ int Run(int argc, char** argv) {
             if (registrar) {
                 kvcache::node::cluster::BloomPublisher::Options bo;
                 bo.node_id = node_id;
-                bo.lease   = registrar->Lease();
+                bo.lease   = [r = registrar.get()] { return r->Lease(); };
                 publisher = std::make_unique<
                     kvcache::node::cluster::BloomPublisher>(etcd.get(), bo);
                 std::string berr;

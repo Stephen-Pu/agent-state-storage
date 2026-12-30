@@ -70,6 +70,21 @@ NodeRegistrar::NodeRegistrar(IEtcdClient* etcd, const Options& opts)
 
 NodeRegistrar::~NodeRegistrar() { Stop(); }
 
+bool NodeRegistrar::Register(std::string* err) {
+    // Grant the lease BEFORE the first PUT so the key is born with TTL
+    // already in place — a Put followed by LeaseGrant would briefly
+    // expose the key as un-expiring to peers Watching the prefix.
+    const LeaseId lease = etcd_->LeaseGrant(opts_.lease_ttl_seconds, err);
+    if (lease == kNoLease) return false;
+    if (!etcd_->Put(key_, value_, lease, nullptr, err)) {
+        std::string ignore;
+        etcd_->LeaseRevoke(lease, &ignore);
+        return false;
+    }
+    lease_ = lease;
+    return true;
+}
+
 bool NodeRegistrar::Start(std::string* err) {
     if (running_.exchange(true)) return true;
     if (!etcd_) {
@@ -84,23 +99,10 @@ bool NodeRegistrar::Start(std::string* err) {
         return false;
     }
 
-    // Grant the lease BEFORE the first PUT so the key is born with TTL
-    // already in place — a Put followed by LeaseGrant would briefly
-    // expose the key as un-expiring to peers Watching the prefix.
-    lease_ = etcd_->LeaseGrant(opts_.lease_ttl_seconds, err);
-    if (lease_ == kNoLease) {
+    if (!Register(err)) {
         running_.store(false);
         return false;
     }
-
-    if (!etcd_->Put(key_, value_, lease_, nullptr, err)) {
-        std::string ignore;
-        etcd_->LeaseRevoke(lease_, &ignore);
-        lease_ = kNoLease;
-        running_.store(false);
-        return false;
-    }
-
     stop_.store(false);
     keepalive_thread_ = std::thread([this] { KeepaliveLoop(); });
     return true;
@@ -126,6 +128,7 @@ void NodeRegistrar::Stop() {
 }
 
 void NodeRegistrar::KeepaliveLoop() {
+    bool failing = false;
     while (!stop_.load()) {
         {
             std::unique_lock lk(cv_mu_);
@@ -134,12 +137,24 @@ void NodeRegistrar::KeepaliveLoop() {
                 return;  // Stop() woke us up
             }
         }
-        // Renew. Failure here is intentionally non-fatal: a single
-        // missed beat shouldn't kill the registration. If two beats in
-        // a row are missed the lease expires and the operator-level
-        // health probe + StatefulSet restart take over.
         std::string err;
-        (void)etcd_->LeaseKeepAlive(lease_, &err);
+        if (etcd_->LeaseKeepAlive(lease_, &err)) {
+            if (failing) std::fprintf(stderr, "kvstore-node: registration in etcd renewed\n");
+            failing = false;
+            continue;
+        }
+        if (!failing) {
+            std::fprintf(stderr,
+                         "kvstore-node: cannot renew the registration in etcd (%s); "
+                         "peers forget this node until it is registered again\n",
+                         err.c_str());
+            failing = true;
+        }
+        // Also right if the old lease is still alive: the key moves to the new one.
+        if (!stop_.load() && Register(&err)) {
+            std::fprintf(stderr, "kvstore-node: registered in etcd again\n");
+            failing = false;
+        }
     }
 }
 

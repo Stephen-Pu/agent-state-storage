@@ -65,17 +65,22 @@ class NodeRegistrar {
     bool Running() const noexcept { return running_.load(); }
 
     // Lease id and key — exposed for tests / introspection.
-    LeaseId            Lease() const noexcept { return lease_; }
+    // The lease changes when the node has to register again.
+    LeaseId            Lease() const noexcept { return lease_.load(); }
     const std::string& Key()   const noexcept { return key_; }
 
    private:
+    // Writes the key with a new lease.
+    bool Register(std::string* err);
+    // Renews the lease. When that fails it registers again, until it succeeds:
+    // etcd deletes the key with the lease, and nothing else would bring it back.
     void KeepaliveLoop();
 
     IEtcdClient*                    etcd_;
     Options                         opts_;
     std::string                     key_;
     std::string                     value_;
-    LeaseId                         lease_      = kNoLease;
+    std::atomic<LeaseId>            lease_      {kNoLease};
     std::atomic<bool>               running_    {false};
     std::atomic<bool>               stop_       {false};
 
