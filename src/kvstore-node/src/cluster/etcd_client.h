@@ -206,7 +206,8 @@ class InMemoryEtcdClient final : public IEtcdClient {
 class HttpEtcdClient final : public IEtcdClient {
    public:
     struct Options {
-        // Single endpoint, including scheme. e.g. "http://127.0.0.1:2379".
+        // One or more, separated by commas: "http://127.0.0.1:2379" or
+        // "etcd-0:2379,etcd-1:2379". Without a scheme it is http.
         std::string endpoint;
         std::chrono::milliseconds dial_timeout{5000};
         std::chrono::milliseconds watch_poll_interval{500};

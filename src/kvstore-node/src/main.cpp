@@ -318,19 +318,8 @@ int Run(int argc, char** argv) {
     std::unique_ptr<kvcache::node::cluster::BloomPublisher>     publisher;
     if (!node_id.empty() && !etcd_endpoints.empty() &&
         !advertise_host.empty()) {
-        // HttpEtcdClient takes a single endpoint URL; the flag accepts
-        // a comma-separated list for forward-compat with the gRPC
-        // client, but we use the first entry here. Schemes are auto-
-        // prefixed with http:// when missing.
-        std::string first = etcd_endpoints;
-        if (const auto comma = first.find(','); comma != std::string::npos) {
-            first = first.substr(0, comma);
-        }
-        if (first.find("://") == std::string::npos) {
-            first = "http://" + first;
-        }
         kvcache::node::cluster::HttpEtcdClient::Options eo;
-        eo.endpoint = first;
+        eo.endpoint = etcd_endpoints;
         std::string eerr;
         // Phase Q-3 — retry etcd dial up to ~30 s before giving up.
         // The in-cluster etcd StatefulSet may still be pulling its image

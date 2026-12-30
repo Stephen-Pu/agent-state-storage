@@ -5,6 +5,9 @@
 // mutex; concurrent callers fan out at the I/O level rather than the
 // connection level. That's enough for control-plane traffic.
 //
+// Several endpoints: a request goes to the one that worked last. If that one
+// is down or has no leader, it goes to the next.
+//
 // Failure model:
 //   * Network / transport errors → return false / nullopt with `*err` set
 //     to the libcurl error string.
@@ -17,13 +20,17 @@
 #include <curl/curl.h>
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
+#include <sstream>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 
 namespace kvcache::node::cluster {
 
@@ -110,9 +117,11 @@ size_t WriteToString(void* ptr, size_t size, size_t nmemb, void* user) {
 // ===========================================================================
 
 struct HttpEtcdClient::Impl {
-    HttpEtcdClient::Options opts;
-    CURL*                   curl  = nullptr;
-    mutable std::mutex      curl_mu;  // serialises easy-handle access
+    HttpEtcdClient::Options  opts;
+    std::vector<std::string> endpoints;    // URLs without a final slash
+    std::size_t              current = 0;  // guarded by curl_mu
+    CURL*                    curl    = nullptr;
+    mutable std::mutex       curl_mu;  // serialises easy-handle access
 
     // Watcher state. Each WatchPrefix call registers a record; a single
     // background thread polls all of them.
@@ -134,15 +143,42 @@ struct HttpEtcdClient::Impl {
 
 namespace {
 
-bool PostJson(HttpEtcdClient::Impl& impl, const std::string& path,
-              const json& body, json* out_response, std::string* err) {
-    const std::string url = impl.opts.endpoint + path;
-    const std::string body_str = body.dump();
+std::vector<std::string> SplitEndpoints(const std::string& list) {
+    std::vector<std::string> out;
+    std::istringstream       in(list);
+    for (std::string e; std::getline(in, e, ',');) {
+        while (!e.empty() && (e.back() == '/' || std::isspace(static_cast<unsigned char>(e.back())))) {
+            e.pop_back();
+        }
+        while (!e.empty() && std::isspace(static_cast<unsigned char>(e.front()))) e.erase(0, 1);
+        if (e.empty()) continue;
+        out.push_back(e.find("://") == std::string::npos ? "http://" + e : e);
+    }
+    return out;
+}
+
+enum class PostResult {
+    kOk,
+    kRefused,  // etcd answered, and another endpoint would say the same
+    kNotSent,  // the endpoint cannot be reached
+    kUnclear,  // no usable answer: etcd may or may not have done it
+};
+
+// Errors that end a request before anything of it is sent. A timeout is not
+// one of them: it does not say how far the request came.
+bool NoConnection(CURLcode rc) {
+    return rc == CURLE_COULDNT_RESOLVE_HOST || rc == CURLE_COULDNT_CONNECT ||
+           rc == CURLE_SSL_CONNECT_ERROR || rc == CURLE_PEER_FAILED_VERIFICATION;
+}
+
+PostResult PostOnce(HttpEtcdClient::Impl& impl, const std::string& endpoint,
+                    const std::string& path, const std::string& body_str, json* out_response,
+                    std::string* err) {
+    const std::string url = endpoint + path;
     std::string resp;
     long status = 0;
     char errbuf[CURL_ERROR_SIZE] = {0};
 
-    std::lock_guard<std::mutex> lk(impl.curl_mu);
     auto* c = impl.curl;
     curl_easy_reset(c);
     curl_easy_setopt(c, CURLOPT_URL, url.c_str());
@@ -154,8 +190,10 @@ bool PostJson(HttpEtcdClient::Impl& impl, const std::string& path,
     curl_easy_setopt(c, CURLOPT_ERRORBUFFER, errbuf);
     curl_easy_setopt(c, CURLOPT_TIMEOUT_MS,
                       static_cast<long>(impl.opts.dial_timeout.count()));
+    // Reaching for all endpoints in turn takes no longer than dial_timeout.
     curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT_MS,
-                      static_cast<long>(impl.opts.dial_timeout.count()));
+                      std::max(1L, static_cast<long>(impl.opts.dial_timeout.count() /
+                                                     impl.endpoints.size())));
     if (!impl.opts.ca_pem_path.empty()) {
         curl_easy_setopt(c, CURLOPT_CAINFO, impl.opts.ca_pem_path.c_str());
     }
@@ -174,22 +212,44 @@ bool PostJson(HttpEtcdClient::Impl& impl, const std::string& path,
     curl_slist_free_all(hdrs);
 
     if (rc != CURLE_OK) {
-        if (err) *err = std::string("etcd HTTP ") + path + ": " +
-                          (errbuf[0] ? errbuf : curl_easy_strerror(rc));
-        return false;
+        *err = std::string("etcd HTTP ") + path + ": " +
+               (errbuf[0] ? errbuf : curl_easy_strerror(rc));
+        return NoConnection(rc) ? PostResult::kNotSent : PostResult::kUnclear;
     }
     if (status < 200 || status >= 300) {
-        if (err) *err = std::string("etcd HTTP ") + path + " status " +
-                          std::to_string(status) + ": " + resp;
-        return false;
+        *err = std::string("etcd HTTP ") + path + " status " + std::to_string(status) + ": " + resp;
+        // 5xx: no leader, or etcd gave up waiting for the other members.
+        return status >= 500 ? PostResult::kUnclear : PostResult::kRefused;
     }
     try {
         *out_response = json::parse(resp);
     } catch (const std::exception& e) {
-        if (err) *err = std::string("etcd parse: ") + e.what() + " body=" + resp;
-        return false;
+        *err = std::string("etcd parse: ") + e.what() + " body=" + resp;
+        return PostResult::kUnclear;
     }
-    return true;
+    return PostResult::kOk;
+}
+
+// Sets `*err` only if it returns false.
+bool PostJson(HttpEtcdClient::Impl& impl, const std::string& path,
+              const json& body, json* out_response, std::string* err) {
+    // Every request but a transaction has the same effect when it is done
+    // twice. (A second lease that nobody uses expires.)
+    const bool        repeatable = path != "/v3/kv/txn";
+    const std::string body_str   = body.dump();
+    std::string       problem;
+
+    std::lock_guard<std::mutex> lk(impl.curl_mu);
+    for (std::size_t i = 0; i < impl.endpoints.size(); ++i) {
+        const PostResult r = PostOnce(impl, impl.endpoints[impl.current], path, body_str,
+                                      out_response, &problem);
+        if (r == PostResult::kOk) return true;
+        if (r == PostResult::kRefused) break;
+        impl.current = (impl.current + 1) % impl.endpoints.size();
+        if (r == PostResult::kUnclear && !repeatable) break;
+    }
+    if (err) *err = problem;
+    return false;
 }
 
 // Helper: pull "mod_revision" / "create_revision" / "lease" / "key" / "value"
@@ -235,7 +295,8 @@ std::string PrefixRangeEnd(const std::string& prefix) {
 
 std::unique_ptr<HttpEtcdClient>
 HttpEtcdClient::Create(const Options& opts, std::string* err) {
-    if (opts.endpoint.empty()) {
+    auto endpoints = SplitEndpoints(opts.endpoint);
+    if (endpoints.empty()) {
         if (err) *err = "HttpEtcdClient: endpoint required";
         return nullptr;
     }
@@ -243,6 +304,7 @@ HttpEtcdClient::Create(const Options& opts, std::string* err) {
     auto self = std::unique_ptr<HttpEtcdClient>(new HttpEtcdClient());
     self->impl_ = std::make_unique<Impl>();
     self->impl_->opts = opts;
+    self->impl_->endpoints = std::move(endpoints);
     self->impl_->curl = curl_easy_init();
     if (!self->impl_->curl) {
         if (err) *err = "HttpEtcdClient: curl_easy_init failed";

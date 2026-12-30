@@ -195,21 +195,15 @@ int main(int argc, char** argv) {
     bool have_loader = false;
 
     if (const char* endpoints = std::getenv("KVCACHE_ETCD_ENDPOINTS")) {
-        // HttpEtcdClient is single-endpoint — take the first.
-        std::string ep(endpoints);
-        if (const auto comma = ep.find(','); comma != std::string::npos) {
-            ep = ep.substr(0, comma);
-        }
-        if (ep.find("://") == std::string::npos) ep = "http://" + ep;
         kvcache::node::cluster::HttpEtcdClient::Options eo;
-        eo.endpoint = ep;
+        eo.endpoint = endpoints;
         std::string err;
         etcd_client = kvcache::node::cluster::HttpEtcdClient::Create(eo, &err);
         if (etcd_client) {
             vopts.loader = router::MakeEtcdViewLoader(*etcd_client);
             have_loader = true;
             std::fprintf(stderr, "kvagent: cluster-view watcher → etcd %s\n",
-                         ep.c_str());
+                         endpoints);
         } else {
             std::fprintf(stderr, "kvagent: etcd client init failed (%s); "
                          "falling back to file/seed\n", err.c_str());

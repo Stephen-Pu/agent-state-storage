@@ -26,6 +26,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <map>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -74,11 +75,16 @@ TEST(HttpEtcdClientTest, BackendNameIsStable) {
 
 // ---- answers of a real etcd -----------------------------------------------
 
-// Serves fixed answers, one connection at a time.
+// Serves fixed answers, one connection at a time. "{}" if there is none for a path.
+// With status 0 it reads the request and closes the connection.
 class CannedEtcd {
    public:
-    explicit CannedEtcd(std::map<std::string, std::string> answers)
-        : answers_(std::move(answers)), fd_(::socket(AF_INET, SOCK_STREAM, 0)) {
+    std::atomic<int> requests{0};
+
+    explicit CannedEtcd(std::map<std::string, std::string> answers = {}, int status = 200)
+        : answers_(std::move(answers)),
+          status_(status),
+          fd_(::socket(AF_INET, SOCK_STREAM, 0)) {
         sockaddr_in a{};
         a.sin_family      = AF_INET;
         a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -118,11 +124,24 @@ class CannedEtcd {
                    (n = ::read(c, buf, sizeof(buf))) > 0) {
                 in.append(buf, static_cast<std::size_t>(n));
             }
-            std::string body = "{}";
-            for (const auto& [path, answer] : answers_) {
-                if (in.rfind("POST " + path + " ", 0) == 0) body = answer;
+            if (stop_) {
+                ::close(c);
+                return;
             }
-            const std::string out = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+            ++requests;
+            std::string body   = "{}";
+            int         status = 200;
+            for (const auto& [path, answer] : answers_) {
+                if (in.rfind("POST " + path + " ", 0) != 0) continue;
+                body   = answer;
+                status = status_;
+            }
+            if (status == 0) {
+                ::close(c);
+                continue;
+            }
+            const std::string out = "HTTP/1.1 " + std::to_string(status) +
+                                    " Status\r\nContent-Type: application/json\r\n"
                                     "Connection: close\r\nContent-Length: " +
                                     std::to_string(body.size()) + "\r\n\r\n" + body;
             (void)!::write(c, out.data(), out.size());
@@ -131,6 +150,7 @@ class CannedEtcd {
     }
 
     std::map<std::string, std::string> answers_;
+    int                                status_;
     int                                fd_;
     uint16_t                           port_ = 0;
     std::atomic<bool>                  stop_{false};
@@ -165,6 +185,108 @@ TEST(HttpEtcdClientTest, KeepAliveOfALostLeaseFails) {
         EXPECT_FALSE(KeepAlive(answer, &err)) << answer;
         EXPECT_FALSE(err.empty()) << answer;
     }
+}
+
+const char* const kNowhere   = "127.0.0.1:1";
+const char* const kKeepAlive = "/v3/lease/keepalive";
+const char* const kTxn       = "/v3/kv/txn";
+const char* const kRenewed   = R"({"result":{"ID":"1","TTL":"10"}})";
+
+std::unique_ptr<HttpEtcdClient> Dial(const std::string& endpoints, std::string* err) {
+    HttpEtcdClient::Options o;
+    o.endpoint     = endpoints;
+    o.dial_timeout = std::chrono::milliseconds(2000);
+    return HttpEtcdClient::Create(o, err);
+}
+
+TEST(HttpEtcdClientTest, UsesTheNextEndpointWhenOneIsDown) {
+    CannedEtcd  up({{kKeepAlive, kRenewed}});
+    std::string err;
+    // With and without a scheme, with spaces, a final slash and an empty entry.
+    for (const std::string list : {std::string(kNowhere) + "," + up.Endpoint(),
+                                   "http://" + std::string(kNowhere) + " , " +
+                                       up.Endpoint().substr(7) + "/,"}) {
+        auto client = Dial(list, &err);
+        ASSERT_NE(client, nullptr) << list << ": " << err;
+        EXPECT_TRUE(client->LeaseKeepAlive(1, &err)) << list << ": " << err;
+    }
+}
+
+TEST(HttpEtcdClientTest, MovesOnWhenItsEndpointStops) {
+    auto        first = std::make_unique<CannedEtcd>(
+        std::map<std::string, std::string>{{kKeepAlive, kRenewed}});
+    CannedEtcd  second({{kKeepAlive, kRenewed}});
+    std::string err;
+    auto        client = Dial(first->Endpoint() + "," + second.Endpoint(), &err);
+    ASSERT_NE(client, nullptr) << err;
+    EXPECT_TRUE(client->LeaseKeepAlive(1, &err)) << err;
+    EXPECT_EQ(second.requests, 0) << "it should stay with an endpoint that works";
+    first.reset();
+    err.clear();
+    EXPECT_TRUE(client->LeaseKeepAlive(1, &err)) << err;
+    EXPECT_EQ(err, "") << "callers of GetPrefix() take a message for a failure";
+    EXPECT_EQ(second.requests, 1);
+}
+
+TEST(HttpEtcdClientTest, MovesOnWhenAnEndpointHasNoLeader) {
+    CannedEtcd  cut_off({{kKeepAlive, R"({"code":14,"message":"etcdserver: no leader"})"}}, 503);
+    CannedEtcd  good({{kKeepAlive, kRenewed}});
+    std::string err;
+    auto        client = Dial(cut_off.Endpoint() + "," + good.Endpoint(), &err);
+    ASSERT_NE(client, nullptr) << err;
+    EXPECT_TRUE(client->LeaseKeepAlive(1, &err)) << err;
+    // It stays with the good one.
+    const int asked = cut_off.requests;
+    EXPECT_TRUE(client->LeaseKeepAlive(1, &err)) << err;
+    EXPECT_EQ(cut_off.requests, asked);
+}
+
+TEST(HttpEtcdClientTest, DoesNotAskAnotherEndpointAfterARefusal) {
+    CannedEtcd  first({{kKeepAlive, R"({"code":5,"message":"requested lease not found"})"}}, 404);
+    CannedEtcd  second({{kKeepAlive, kRenewed}});
+    std::string err;
+    auto        client = Dial(first.Endpoint() + "," + second.Endpoint(), &err);
+    ASSERT_NE(client, nullptr) << err;
+    EXPECT_FALSE(client->LeaseKeepAlive(1, &err));
+    EXPECT_NE(err.find("lease not found"), std::string::npos) << err;
+    EXPECT_EQ(second.requests, 0);
+}
+
+// A transaction that may have been applied must not be sent again: the second
+// one would find the revision that the first one made, and report a conflict.
+TEST(HttpEtcdClientTest, SendsATransactionAgainOnlyIfItWasNotSent) {
+    const std::string applied = R"({"succeeded":true,"header":{"revision":"7"}})";
+    Revision          rev     = 0;
+    std::string       err;
+    for (const int status : {503, 0}) {  // 0: the connection breaks after the request
+        SCOPED_TRACE(status);
+        CannedEtcd unclear({{kTxn, R"({"code":14,"message":"etcdserver: request timed out"})"}},
+                           status);
+        CannedEtcd good({{kTxn, applied}, {kKeepAlive, kRenewed}});
+        auto       client = Dial(unclear.Endpoint() + "," + good.Endpoint(), &err);
+        ASSERT_NE(client, nullptr) << err;
+        EXPECT_FALSE(client->PutIfRevision("k", "v", 0, kNoLease, &rev, &err));
+        EXPECT_FALSE(err.empty());
+        EXPECT_EQ(unclear.requests, 2) << "one from Create(), and the transaction";
+        EXPECT_EQ(good.requests, 0);
+        EXPECT_TRUE(client->LeaseKeepAlive(1, &err)) << err;
+        EXPECT_EQ(good.requests, 1) << "the next request goes to the other endpoint";
+    }
+    auto       first = std::make_unique<CannedEtcd>();
+    CannedEtcd good({{kTxn, applied}});
+    auto       client = Dial(first->Endpoint() + "," + good.Endpoint(), &err);
+    ASSERT_NE(client, nullptr) << err;
+    first.reset();
+    err.clear();
+    EXPECT_TRUE(client->PutIfRevision("k", "v", 0, kNoLease, &rev, &err)) << err;
+    EXPECT_EQ(rev, 7u);
+}
+
+TEST(HttpEtcdClientTest, FailsWhenNoEndpointAnswers) {
+    std::string err;
+    EXPECT_EQ(Dial(std::string(kNowhere) + ",127.0.0.1:2", &err), nullptr);
+    EXPECT_FALSE(err.empty());
+    for (const char* none : {"", ",", " , "}) EXPECT_EQ(Dial(none, &err), nullptr) << none;
 }
 
 // ---- opt-in integration tests ---------------------------------------------
