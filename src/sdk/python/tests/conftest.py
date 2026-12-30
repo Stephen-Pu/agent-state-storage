@@ -74,6 +74,10 @@ class Node:
         self._proc.kill()
         self._proc.wait()
 
+    @property
+    def pid(self) -> int:
+        return self._proc.pid
+
     def log(self) -> str:
         return self._log.read_text()
 

@@ -21,6 +21,11 @@ class PermissionDenied(AgentStateError):
     """The caller's identity does not allow this tenant."""
 
 
+def stalled(timeout: float) -> AgentStateError:
+    return AgentStateError(f"DEADLINE_EXCEEDED: the transfer stood still for {timeout:g} s",
+                           grpc.StatusCode.DEADLINE_EXCEEDED)
+
+
 def translate(err: grpc.RpcError) -> AgentStateError:
     code = err.code() if hasattr(err, "code") else None
     message = err.details() if hasattr(err, "details") else str(err)

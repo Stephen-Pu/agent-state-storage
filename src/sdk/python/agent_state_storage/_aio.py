@@ -2,20 +2,21 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import AsyncIterator, BinaryIO, Sequence
 
 import grpc
 import grpc.aio
 
-from ._common import CHANNEL_OPTIONS, Record, TlsConfig, blob_chunks, scan_request
-from ._errors import NotFound, translate
+from ._common import CHANNEL_OPTIONS, Progress, Record, TlsConfig, blob_chunks, scan_request
+from ._errors import NotFound, stalled, translate
 from ._proto import agentstate_pb2 as pb
 from ._proto import agentstate_pb2_grpc as pb_grpc
 
 
 class AsyncClient:
     def __init__(self, target: str, tenant: str = "", *, tls: TlsConfig | None = None,
-                 timeout: float = 30.0):
+                 timeout: float | None = 30.0):
         self.tenant = tenant
         self.timeout = timeout
         if tls is None:
@@ -112,8 +113,31 @@ class AsyncClient:
     # ---- Blobs ---------------------------------------------------------
 
     async def put_blob(self, name: str, data: bytes | BinaryIO) -> int:
+        progress = Progress()
+        call = self._stub.PutBlob(progress.watch(blob_chunks(self.tenant, name, data)))
+
+        async def answer():
+            return await call
+
+        task = asyncio.ensure_future(answer())
         try:
-            return (await self._stub.PutBlob(blob_chunks(self.tenant, name, data))).size
+            while (left := progress.left(self.timeout)) != 0:
+                if (await asyncio.wait({task}, timeout=left))[0]:
+                    return task.result().size
+            raise stalled(self.timeout)
+        except grpc.RpcError as e:
+            raise translate(e) from None
+        finally:
+            call.cancel()  # no effect on one that has ended
+            await asyncio.wait({task})
+
+    async def _read(self, call):
+        """The next message of `call`, or grpc.aio.EOF."""
+        try:
+            return await asyncio.wait_for(call.read(), self.timeout)
+        except asyncio.TimeoutError:
+            call.cancel()
+            raise stalled(self.timeout) from None
         except grpc.RpcError as e:
             raise translate(e) from None
 
@@ -125,22 +149,16 @@ class AsyncClient:
         """
         call = self._stub.GetBlob(pb.GetBlobRequest(tenant=self.tenant, name=name))
         try:
-            first = await call.read()
-        except grpc.RpcError as e:
-            err = translate(e)
-            if isinstance(err, NotFound):
-                return None
-            raise err from None
+            first = await self._read(call)
+        except NotFound:
+            return None
 
         async def chunks() -> AsyncIterator[bytes]:
-            if first is grpc.aio.EOF:
-                return
+            c = first
             try:
-                yield first.data
-                while (c := await call.read()) is not grpc.aio.EOF:
+                while c is not grpc.aio.EOF:
                     yield c.data
-            except grpc.RpcError as e:
-                raise translate(e) from None
+                    c = await self._read(call)
             finally:
                 call.cancel()
 

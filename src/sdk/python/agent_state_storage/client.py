@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import threading
 from typing import BinaryIO, Iterator, Sequence
 
 import grpc
 
-from ._common import CHANNEL_OPTIONS, Record, TlsConfig, blob_chunks, scan_request
-from ._errors import NotFound, translate
+from ._common import CHANNEL_OPTIONS, Progress, Record, TlsConfig, blob_chunks, scan_request
+from ._errors import NotFound, stalled, translate
 from ._proto import agentstate_pb2 as pb
 from ._proto import agentstate_pb2_grpc as pb_grpc
 
@@ -18,10 +19,14 @@ class Client:
     `tenant` is required without TLS. With mTLS the server takes the tenant
     from the client certificate; leave `tenant` empty or set it to the same
     value.
+
+    `timeout` is in seconds and applies to each call. For blobs it is the longest
+    time without a chunk sent or received, or for the node to confirm an upload
+    after the last one. None: no limit.
     """
 
     def __init__(self, target: str, tenant: str = "", *, tls: TlsConfig | None = None,
-                 timeout: float = 30.0):
+                 timeout: float | None = 30.0):
         self.tenant = tenant
         self.timeout = timeout
         if tls is None:
@@ -38,7 +43,11 @@ class Client:
         self.close()
 
     def close(self) -> None:
-        self._channel.close()
+        # Ends all calls at once, then waits until what has been written is gone. A
+        # node that has stopped never takes it, so do not wait for long.
+        closing = threading.Thread(target=self._channel.close, daemon=True)
+        closing.start()
+        closing.join(1)
 
     def _call(self, method, request):
         try:
@@ -123,10 +132,40 @@ class Client:
 
     def put_blob(self, name: str, data: bytes | BinaryIO) -> int:
         """Store `data` (bytes or a binary file object) under `name`; returns its size."""
+        progress = Progress()
+        call = self._stub.PutBlob.future(progress.watch(blob_chunks(self.tenant, name, data)))
         try:
-            return self._stub.PutBlob(blob_chunks(self.tenant, name, data)).size
+            while (left := progress.left(self.timeout)) != 0:
+                try:
+                    return call.result(left).size
+                except grpc.FutureTimeoutError:
+                    pass
+            raise stalled(self.timeout)
         except grpc.RpcError as e:
             raise translate(e) from None
+        finally:
+            call.cancel()  # no effect on one that has ended
+
+    def _next(self, stream):
+        """The next message of `stream`, or None at its end."""
+        late = threading.Event()
+
+        def stop() -> None:
+            late.set()
+            stream.cancel()
+
+        timer = None
+        if self.timeout is not None:
+            timer = threading.Timer(self.timeout, stop)
+            timer.daemon = True
+            timer.start()
+        try:
+            return next(stream, None)
+        except grpc.RpcError as e:
+            raise (stalled(self.timeout) if late.is_set() else translate(e)) from None
+        finally:
+            if timer:
+                timer.cancel()
 
     def open_blob(self, name: str) -> Iterator[bytes] | None:
         """The blob as an iterator of chunks, or None if it does not exist.
@@ -136,22 +175,15 @@ class Client:
         """
         stream = self._stub.GetBlob(pb.GetBlobRequest(tenant=self.tenant, name=name))
         try:
-            first = next(stream, None)
-        except grpc.RpcError as e:
-            err = translate(e)
-            if isinstance(err, NotFound):
-                return None
-            raise err from None
+            first = self._next(stream)
+        except NotFound:
+            return None
 
         def chunks() -> Iterator[bytes]:
-            if first is None:
-                return
-            yield first.data
-            try:
-                for c in stream:
-                    yield c.data
-            except grpc.RpcError as e:
-                raise translate(e) from None
+            c = first
+            while c is not None:
+                yield c.data
+                c = self._next(stream)
 
         return chunks()
 
