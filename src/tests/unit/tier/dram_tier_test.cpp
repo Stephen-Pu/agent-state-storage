@@ -33,10 +33,10 @@ TEST(DramTierTest, InsertAndLookup_A1in) {
 
 TEST(DramTierTest, GhostHitPromotesToAm) {
     DramTier::Options o;
-    o.capacity_bytes    = 256;
+    o.capacity_bytes    = 64;
     o.a1out_max_entries = 16;
     DramTier t(o);
-    // a1in capacity = 64 → second 64B insert evicts the first from A1in.
+    // Room for one → second 64B insert evicts the first from A1in.
     t.Insert(Key(1), Bytes(1, 64).data(), 64);
     t.Insert(Key(2), Bytes(2, 64).data(), 64);
     // Key 1 should now be in the ghost queue.
@@ -64,12 +64,12 @@ TEST(DramTierTest, CapacityIsEnforced) {
 TEST(DramTierTest, OnEvictFiresForA1inAndAmDrops) {
     std::vector<DramKey> evicted;
     DramTier::Options o;
-    o.capacity_bytes    = 256;        // small so we force evictions
+    o.capacity_bytes    = 64;         // small so we force evictions
     o.a1out_max_entries = 16;
     o.on_evict          = [&](const DramKey& k) { evicted.push_back(k); };
     DramTier t(o);
 
-    // a1in_capacity = capacity/4 = 64. A 64-byte insert fits; a second
+    // Room for one. A 64-byte insert fits; a second
     // 64-byte insert evicts the first from A1in into the ghost queue.
     t.Insert(Key(1), Bytes(1, 64).data(), 64);
     EXPECT_TRUE(evicted.empty());
@@ -86,7 +86,7 @@ TEST(DramTierTest, OnEvictFiresForA1inAndAmDrops) {
 
     // Re-Insert Key(2) → goes to Am (it's ghost).
     t.Insert(Key(2), Bytes(2, 64).data(), 64);
-    // Drive enough Am pressure (capacity 256 minus A1in usage) to evict
+    // Drive enough Am pressure to evict
     // from Am. Several promotes via the ghost path.
     t.Insert(Key(4), Bytes(4, 64).data(), 64);  // ghosts 3
     t.Insert(Key(3), Bytes(3, 64).data(), 64);  // ghost-hit → Am
@@ -124,7 +124,7 @@ TEST(DramTierTest, EraseHits) {
 
 TEST(DramTierTest, ResultKeepsItsBytes) {
     DramTier::Options o;
-    o.capacity_bytes    = 256;
+    o.capacity_bytes    = 64;
     o.a1out_max_entries = 16;
     for (bool in_am : {false, true}) {
         DramTier t(o);
@@ -156,10 +156,41 @@ TEST(DramTierTest, AmDropsTheLeastRecentlyUsed) {
     DramTier t(o);
     auto put = [&](uint8_t key) { t.Insert(Key(key), Bytes(key, 64).data(), 64); };
     // Room for four. Keys 1 to 3 come back after their eviction, so go to Am.
-    for (uint8_t k : {1, 2, 3, 4, 1, 2, 3}) put(k);
+    for (uint8_t k : {1, 2, 3, 4, 5, 6, 7, 1, 2, 3}) put(k);
     ASSERT_EQ(t.AmBytes(), 3 * 64u);
     t.Lookup(Key(1));
-    for (uint8_t k : {4, 5, 5}) put(k);  // the fifth in Am: the oldest must go
+    for (uint8_t k : {4, 5}) put(k);  // the fifth in Am: the oldest must go
     EXPECT_NE(t.Peek(Key(1)).data, nullptr);
     EXPECT_EQ(t.Peek(Key(2)).data, nullptr);
+}
+
+// The 25% for new entries is a share to fall back to when the room runs out, not
+// a limit while there is room.
+TEST(DramTierTest, NewEntriesUseAllTheRoom) {
+    DramTier::Options o;
+    o.capacity_bytes    = 1024;
+    o.a1out_max_entries = 16;
+    DramTier t(o);
+    auto put = [&](uint8_t key) { t.Insert(Key(key), Bytes(key, 64).data(), 64); };
+    for (uint8_t k = 1; k <= 16; ++k) put(k);
+    EXPECT_EQ(t.UsedBytes(), 1024u);
+    for (uint8_t k = 1; k <= 16; ++k) EXPECT_NE(t.Peek(Key(k)).data, nullptr) << int(k);
+    put(17);  // no room: the oldest goes, and only that one
+    EXPECT_EQ(t.Peek(Key(1)).data, nullptr);
+    EXPECT_EQ(t.UsedBytes(), 1024u);
+}
+
+TEST(DramTierTest, NewEntriesGiveWayToReturningOnesDownToTheirShare) {
+    DramTier::Options o;
+    o.capacity_bytes    = 1024;
+    o.a1out_max_entries = 100;
+    DramTier t(o);
+    auto put = [&](uint8_t key) { t.Insert(Key(key), Bytes(key, 64).data(), 64); };
+    for (uint8_t k = 1; k <= 32; ++k) put(k);  // the first 16 are gone, but remembered
+    for (uint8_t k = 1; k <= 12; ++k) put(k);  // they come back
+    EXPECT_EQ(t.AmBytes(), 12 * 64u);
+    EXPECT_EQ(t.A1inBytes(), 4 * 64u);
+    // A scan of new entries now costs the returning ones nothing.
+    for (uint8_t k = 100; k < 200; ++k) put(k);
+    for (uint8_t k = 1; k <= 12; ++k) EXPECT_NE(t.Peek(Key(k)).data, nullptr) << int(k);
 }

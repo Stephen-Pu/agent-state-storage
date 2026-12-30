@@ -15,9 +15,9 @@
 //   * On a miss        : admit to A1in head.
 //
 // Sizing defaults (per the 2Q paper):
-//   A1in  = 25% of total capacity
+//   A1in  = 25% of total capacity, once the tier is full; until then all of it
 //   A1out = 50% of total entry count (key-only)
-//   Am    = 75% of total capacity
+//   Am    = the rest
 //
 // Concurrency: the MVP uses a single mutex for all three queues. Phase-2 may
 // shard by key-hash for write-heavy workloads.

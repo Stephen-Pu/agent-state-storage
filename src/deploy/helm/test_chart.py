@@ -59,6 +59,32 @@ def volume_at(pod, path):
     return None
 
 
+def size(text):
+    return int(text[:-2]) << {"Mi": 20, "Gi": 30}[text[-2:]]
+
+
+class CacheSize(unittest.TestCase):
+    NAMES = ["KVCACHE_TIER_PINNED_BYTES", "KVCACHE_TIER_DRAM_BYTES", "KVCACHE_MAX_ENTRY_BYTES"]
+
+    def sizes(self, *settings):
+        env = {e["name"]: e.get("value") for e in node_pod(*settings)["containers"][0]["env"]}
+        return [env.get(n) for n in self.NAMES]
+
+    def test_the_defaults_fit_the_memory_the_pod_asks_for(self):
+        writes, dram, entry = map(size, self.sizes())
+        asked = size(node_pod()["containers"][0]["resources"]["requests"]["memory"])
+        self.assertEqual(writes % entry, 0)
+        # The index and the agent sessions need memory too.
+        self.assertLess(writes + dram, asked * 3 // 4)
+
+    def test_can_be_chosen(self):
+        self.assertEqual(self.sizes("node.tier.pinnedBytes=1Gi", "node.tier.dramBytes=2Gi",
+                                    "node.tier.maxEntryBytes=16Mi"), ["1Gi", "2Gi", "16Mi"])
+
+    def test_values_from_an_older_chart_leave_the_entry_size_to_the_node(self):
+        self.assertEqual(self.sizes("node.tier.maxEntryBytes=null")[2], None)
+
+
 class Cluster(unittest.TestCase):
     """A node registers only if it gets all three flags."""
 

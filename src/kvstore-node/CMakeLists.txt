@@ -73,6 +73,7 @@ set(NODE_CORE_SRCS
     #     kvcache::metrics namespace, pulled in transitively via
     #     kvcache_common.
     # runtime (Phase L-1)
+    src/runtime/cache_size.cpp
     src/runtime/node_runtime.cpp
     src/runtime/regulated_flags.cpp         # A10 — Task 3: CLI flag → RegulatedModeConfig helper
 )

@@ -64,6 +64,26 @@ contain the name of a release, so two releases on one etcd would act as one clus
 `-DKVCACHE_ENABLE_UCX=ON`; the image from `Dockerfile.kvstore-node` does not
 have it, and a node started with `ucx` exits.
 
+## Cached KV
+
+Each node keeps cached KV in its own memory. A restart, and so every upgrade,
+empties it. The NVMe and cold tiers are not connected yet: their settings have no
+effect, and the node says so when it starts.
+
+| Value (`node.tier.`) | Default | What it is |
+|---|---|---|
+| `dramBytes` | `96Gi` | Finished entries. When it is full, the least useful ones go |
+| `pinnedBytes` | `8Gi` | Entries that are being written. Each takes `maxEntryBytes`, so 128 at a time |
+| `maxEntryBytes` | `64Mi` | The largest entry. Larger ones are refused with `INVALID_ARGUMENT` |
+
+A node does not start, and its log says why, if a size cannot be read, if
+`pinnedBytes` is not a multiple of `maxEntryBytes`, or if `pinnedBytes` and
+`dramBytes` take more than nine tenths of the memory limit of the pod. On smaller
+machines, lower them together with `node.resources`.
+
+Before this version the nodes ignored these values and kept at most 64 MiB. After
+an upgrade they really take the memory, also with values of your own.
+
 ## Agent session state
 
 Each `kvstore-node` pod keeps agent session state (`agentstate.v1`) on its

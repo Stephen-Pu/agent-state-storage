@@ -118,6 +118,9 @@ int kv_lookup(kv_ctx_t* ctx,
  * The slot is lent for 5 minutes, and each kv_publish starts them again. After
  * that it may go to another caller: do not write to it any more. kv_publish and
  * kv_seal then return KV_E_INVAL, and nothing of the write is kept.
+ *
+ * KV_E_NOMEM: every slot is lent; try again later. KV_E_INVAL: `bytes` is 0 or
+ * more than a slot has (pinned_slot_bytes), so trying again cannot help.
  */
 int kv_reserve(kv_ctx_t* ctx,
                const kv_locator_t* locator,

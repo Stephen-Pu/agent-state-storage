@@ -158,11 +158,13 @@ bool DramTier::IsNotEvictable(const Entry& e) const {
 }
 
 void DramTier::EvictToFit(std::size_t incoming_bytes) {
-    // Bring A1in within budget first (it's where new entries land; if the new
-    // entry is going to Am it still has to share the global capacity).
+    // Nothing goes while there is room. Then A1in gives way first, down to its
+    // budget (it's where new entries land; if the new entry is going to Am it
+    // still has to share the global capacity).
     // We add `incoming_bytes` to the budget check so that adding a new entry
     // can push existing A1in tails into the ghost queue.
     while (!a1in_.empty() &&
+           a1in_bytes_used_ + am_bytes_used_ + incoming_bytes > capacity_bytes_ &&
            a1in_bytes_used_ + incoming_bytes > a1in_capacity_) {
         // kNotEvictable is demote-only (this tier has no colder-tier
         // handoff of its own — TierManager handles cross-tier demotion), so

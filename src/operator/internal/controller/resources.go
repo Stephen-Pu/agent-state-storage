@@ -225,6 +225,13 @@ func DesiredStatefulSet(cluster *kvcachev1alpha1.KVCacheCluster, agentStateOnVol
 			FailureThreshold: 6,
 		},
 	}
+	// The node does not read the --config file.
+	container.Env = append(container.Env,
+		corev1.EnvVar{Name: "KVCACHE_TIER_PINNED_BYTES", Value: cluster.Spec.Tier.PinnedBytes},
+		corev1.EnvVar{Name: "KVCACHE_TIER_DRAM_BYTES", Value: cluster.Spec.Tier.DramBytes})
+	if v := cluster.Spec.Tier.MaxEntryBytes; v != "" {
+		container.Env = append(container.Env, corev1.EnvVar{Name: "KVCACHE_MAX_ENTRY_BYTES", Value: v})
+	}
 	mtlsVol, mtlsMount := MtlsVolume(cluster)
 	container.VolumeMounts = append(container.VolumeMounts, mtlsMount)
 	container.Args = append(container.Args,

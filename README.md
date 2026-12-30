@@ -104,7 +104,7 @@ As of 2026-12. ✅ built and tested · 🟡 partial · 🚧 next (M1–M2) · �
 
 | Capability | Status | Notes |
 |---|:---:|---|
-| KV state: identity addressing, prefix index, DRAM cache | ✅ | Single node. The size is fixed for now: at most 64 MiB, and 4 MiB per entry |
+| KV state: identity addressing, prefix index, DRAM cache | ✅ | Single node. 64 MiB by default, and 4 MiB per entry; set `KVCACHE_TIER_DRAM_BYTES`, `KVCACHE_TIER_PINNED_BYTES` and `KVCACHE_MAX_ENTRY_BYTES` for more |
 | KV state on NVMe and object storage | 🟡 | Built and tested as parts; the node does not use them yet |
 | Keep-or-recompute brain | 🟡 | The policy runs, but gets no cost data yet, so it stores everything |
 | Per-tenant quotas, priorities and allowed identities | 🟡 | Settings are checked and published; nothing enforces them yet |
