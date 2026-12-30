@@ -450,7 +450,7 @@ def session_tree(t):
     arc = f"M{xs['s2']} {y0 - 18}C{xs['s2'] + 40} {y0 - 112} {xs['s3′'] - 40} {y0 - 112} {xs['s3′']} {y0 - 18}"
     p.append(beam(t, arc, a["ok"]))
     p.append(f'<text x="{xs["x"]}" y="{y0 - 104}" text-anchor="middle" font-size="13.5" class="m" fill="{a["ok"]}">'
-             f'resume from s2 · no tool call replayed</text>')
+             f'resume from s2 · state restored</text>')
     # forks from s2
     fx = 540
     for yf, lab in ((336, "f1"), (384, "f2"), (432, "f3")):

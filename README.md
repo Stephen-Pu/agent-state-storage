@@ -22,7 +22,7 @@ Every major platform now does a piece of this, inside its own walls. **AgentStat
 |---|---|---|
 | Coding agents, deep research, multi-agent systems | **fork** a session into parallel sub-agents or search branches, cheaply | Each platform forks only its own piece: the engine its KV, the sandbox vendor its filesystem, the memory store its records |
 | Long-running agents | **resume** after a crash or deploy, without re-running tool calls that already sent the email or charged the card | Durable-execution engines and agent platforms each keep their own snapshot format; none travels between them |
-| Anything with real users in the EU, healthcare or finance | **erase** a user and everything derived from them (summaries, embeddings, cached KV), while **keeping** the audit log the law requires | Erasure stops at the store you call; derived state is left behind. The EU AI Act's logging duty (Art. 12) applies from 2026-08-02, alongside GDPR erasure |
+| Anything with real users in the EU, healthcare or finance | **erase** a user and everything derived from them (summaries, embeddings, cached KV), while **keeping** the audit log the law requires | Erasure stops at the store you call; derived state is left behind. GDPR erasure applies now; the EU AI Act's logging duty for high-risk systems (Art. 12) follows from 2027-12-02 (Annex III) and 2028-08-02 (Annex I), as [deferred in July 2026](https://eur-lex.europa.eu/eli/reg/2026/1744/oj/eng) |
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/session-tree-dark.svg">
@@ -40,7 +40,7 @@ ss = Client("grpc://state.internal:7000", tenant="acme")
 
 s2 = ss.snapshot(session="sess-123")              # KV prefix + workspace + memory, one lineage id
 kids = [ss.fork(s2) for _ in range(3)]            # O(1), copy-on-write
-ss.resume(s2)                                     # after a crash: no tool call replayed
+ss.resume(s2)                                     # back to s2; tool calls made since may run again
 receipt = ss.erase(subject="user-42")             # cascades along lineage; legal holds respected
 ```
 
