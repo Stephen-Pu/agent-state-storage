@@ -43,9 +43,12 @@ const (
 	defaultListMaxAge int32 = 900
 )
 
-func wantsOnlyListed(cluster *kvcachev1alpha1.KVCacheCluster) bool {
-	a := cluster.Spec.TenantAccess
-	return a != nil && a.Mode == kvcachev1alpha1.OnlyListed
+// wantsOnlyListed goes by the record (ensureTenantRecord) where the spec has no mode.
+func wantsOnlyListed(cluster *kvcachev1alpha1.KVCacheCluster, record *corev1.ConfigMap) bool {
+	if a := cluster.Spec.TenantAccess; a != nil {
+		return a.Mode == kvcachev1alpha1.OnlyListed
+	}
+	return record.Data[modeKey] != modeOf(cluster, kvcachev1alpha1.AnyCertificate)
 }
 
 func isOnlyListed(sts *appsv1.StatefulSet) bool {
@@ -75,12 +78,16 @@ func listMaxAge(cluster *kvcachev1alpha1.KVCacheCluster, onlyListed bool) *int32
 	return &v
 }
 
-// nodesOfCluster is nil if there are none.
+// nodesOfCluster is nil if there are none. Those of another cluster of this name, which
+// Kubernetes has not removed yet, say nothing about this one.
 func nodesOfCluster(ctx context.Context, from client.Reader, cluster *kvcachev1alpha1.KVCacheCluster) (*appsv1.StatefulSet, error) {
 	sts := &appsv1.StatefulSet{}
 	err := from.Get(ctx, client.ObjectKey{Namespace: cluster.Namespace, Name: childName(cluster.Name, "nodes")}, sts)
 	if err != nil {
 		return nil, client.IgnoreNotFound(err)
+	}
+	if !metav1.IsControlledBy(sts, cluster) {
+		return nil, nil
 	}
 	return sts, nil
 }
@@ -95,14 +102,12 @@ type tenantAccessPlan struct {
 // the tenants that got their data without an approval, where that does not count any more.
 func planTenantAccess(cluster *kvcachev1alpha1.KVCacheCluster, live *appsv1.StatefulSet,
 	tenants []kvcachev1alpha1.KVCacheTenant, unapproved []string) tenantAccessPlan {
-	if !wantsOnlyListed(cluster) {
-		return tenantAccessPlan{}
-	}
 	var missing []string // without which such a node does not start
 	if b := cluster.Spec.NixlBackend; b != "" && b != "loopback" {
 		missing = append(missing, fmt.Sprintf("spec.nixlBackend: loopback (%s does not ask who connects)", b))
 	}
-	if isOnlyListed(live) || live != nil && live.Annotations[onlyListedAnnotation] != "" { // and it stays so, whatever else changes
+	// It stays so, whatever else changes. Without a mode in the spec, the record says that it was so.
+	if isOnlyListed(live) || live != nil && (live.Annotations[onlyListedAnnotation] != "" || cluster.Spec.TenantAccess == nil) {
 		return tenantAccessPlan{true, missing, len(missing) > 0}
 	}
 	// Whoever can write to etcd can write the list. A new cluster has no such condition yet.
@@ -129,7 +134,7 @@ func planTenantAccess(cluster *kvcachev1alpha1.KVCacheCluster, live *appsv1.Stat
 			}
 		}
 	}
-	if cluster.Spec.TenantAccess.WithoutExpectedCalls == "" {
+	if a := cluster.Spec.TenantAccess; a == nil || a.WithoutExpectedCalls == "" {
 		for _, typ := range []string{expectedCallsConditionType, callsComparedConditionType} {
 			if !isTrueNow(cluster.Status.Conditions, typ, cluster.Generation) {
 				missing = append(missing, typ)
@@ -150,7 +155,7 @@ func isTrueNow(conditions []metav1.Condition, typ string, generation int64) bool
 
 func (r *KVCacheClusterReconciler) planTenantAccess(ctx context.Context, cluster *kvcachev1alpha1.KVCacheCluster,
 	live *appsv1.StatefulSet, record *corev1.ConfigMap) (tenantAccessPlan, error) {
-	if !wantsOnlyListed(cluster) {
+	if !wantsOnlyListed(cluster, record) {
 		return tenantAccessPlan{}, nil
 	}
 	var tenants kvcachev1alpha1.KVCacheTenantList
@@ -191,9 +196,9 @@ type nodeLists struct {
 }
 
 func (r *TenantListReconciler) nodeLists(ctx context.Context, cluster *kvcachev1alpha1.KVCacheCluster,
-	asked askingNodes, inEtcd int64) (*nodeLists, error) {
+	record *corev1.ConfigMap, asked askingNodes, inEtcd int64) (*nodeLists, error) {
 	live, err := nodesOfCluster(ctx, r.reader(), cluster)
-	if err != nil || !isOnlyListed(live) && !wantsOnlyListed(cluster) {
+	if err != nil || !isOnlyListed(live) && !wantsOnlyListed(cluster, record) {
 		return nil, err
 	}
 	n := &nodeLists{
@@ -262,13 +267,13 @@ func allUpdated(sts *appsv1.StatefulSet, replicas int32) bool {
 // they have a list that counts. The two differ: a node with the new rule whose list is
 // too old lets nobody in.
 func (r *TenantListReconciler) reportAccess(ctx context.Context, cluster *kvcachev1alpha1.KVCacheCluster,
-	tenants []kvcachev1alpha1.KVCacheTenant, unapproved []string, asked askingNodes, listErr error) error {
+	record *corev1.ConfigMap, tenants []kvcachev1alpha1.KVCacheTenant, unapproved []string, asked askingNodes, listErr error) error {
 	before := cluster.Status.DeepCopy()
 	live, err := nodesOfCluster(ctx, r.Client, cluster)
 	if err != nil {
 		return err
 	}
-	if wantsOnlyListed(cluster) {
+	if wantsOnlyListed(cluster, record) {
 		plan := planTenantAccess(cluster, live, tenants, unapproved)
 		meta.SetStatusCondition(&cluster.Status.Conditions, onlyListedCondition(cluster, live, plan, asked, listErr))
 	} else {
@@ -293,6 +298,9 @@ func onlyListedCondition(cluster *kvcachev1alpha1.KVCacheCluster, live *appsv1.S
 		c.Reason, c.Message = reasonHeld, "the nodes are not started without "+strings.Join(shorten(plan.missing), ", ")
 		if live != nil {
 			c.Message = "the nodes keep their old settings, because they would not start without " + strings.Join(shorten(plan.missing), ", ")
+		} else if cluster.Spec.TenantAccess == nil {
+			c.Message += ". The nodes of a new cluster let in only whom the list of tenants names. " +
+				"To let in everybody who has a certificate, set spec.tenantAccess.mode: " + kvcachev1alpha1.AnyCertificate
 		}
 		return c
 	case len(plan.missing) > 0:

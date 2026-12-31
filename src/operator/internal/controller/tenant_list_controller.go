@@ -114,7 +114,7 @@ func (r *TenantListReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	limit := listMaxAge(&cluster, wantsOnlyListed(&cluster) || isOnlyListed(live)) // also on the way back
+	limit := listMaxAge(&cluster, isOnlyListed(live)) // whatever the mode is: nobody else asks
 
 	// The questions before all that the list is made of, the approvals included.
 	var asked askingNodes
@@ -176,7 +176,7 @@ func (r *TenantListReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		}
 	}
 	again := func(after time.Duration) ctrl.Result { // nobody says when a node asks, either
-		if wantsOnlyListed(&cluster) && (after == 0 || after > tenantListRetryTime) { // nor when the last thing is there
+		if wantsOnlyListed(&cluster, record) && (after == 0 || after > tenantListRetryTime) { // nor when the last thing is there
 			after = tenantListRetryTime
 		}
 		if limit != nil && (after == 0 || after > questionsReadTime(*limit)) {
@@ -189,7 +189,7 @@ func (r *TenantListReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		unapproved = list.unapproved()
 	}
 	round, reportErr := r.reportCalls(ctx, etcd, &cluster, record, list, listErr)
-	statusErr = errors.Join(statusErr, reportErr, r.reportAccess(ctx, &cluster, all.Items, unapproved, asked, listErr))
+	statusErr = errors.Join(statusErr, reportErr, r.reportAccess(ctx, &cluster, record, all.Items, unapproved, asked, listErr))
 	if listErr != nil {
 		ctrl.LoggerFrom(ctx).Error(listErr, "the list of tenants is not written")
 		return again(tenantListRetryTime), statusErr
@@ -279,7 +279,7 @@ func (r *TenantListReconciler) write(ctx context.Context, etcd TenantListKey, cl
 		}
 	}
 
-	nodes, err := r.nodeLists(ctx, cluster, asked, listVersion(live.list)) // after the read of the list
+	nodes, err := r.nodeLists(ctx, cluster, record, asked, listVersion(live.list)) // after the read of the list
 	if err != nil {
 		return tenantList{}, nil, err
 	}

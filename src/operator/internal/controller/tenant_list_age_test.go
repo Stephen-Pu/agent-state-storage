@@ -228,7 +228,7 @@ func TestTheNodesKnowTheLimit(t *testing.T) {
 	}{{nil, false, ""}, {seconds(90), false, "90"}, {nil, true, "900"}, {seconds(90), true, "90"}} {
 		c := sampleCluster()
 		c.Spec.TenantListMaxAgeSeconds = x.limit
-		sts := DesiredStatefulSet(c, true, false)
+		sts := ownedBy(c, DesiredStatefulSet(c, true, false))
 		if x.onlyListed {
 			setOnlyListed(sts)
 		}

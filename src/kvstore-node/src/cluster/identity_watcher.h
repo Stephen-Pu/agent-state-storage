@@ -99,6 +99,8 @@ class IdentityWatcher {
     std::deque<Question>     questions_;  // not older than max_age, the last one at the end
     bool                     sent_ = false;  // etcd has the last question
     std::uint64_t            sent_list_ = 0;  // what it says there: the version that counts, or 0
+    security::BootClock::time_point sent_at_{};
+    LeaseId                  lease_ = kNoLease;  // of the question in etcd
     std::thread              worker_;
 
     std::mutex               mu_;

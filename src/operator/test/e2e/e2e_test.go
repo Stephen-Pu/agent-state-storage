@@ -37,6 +37,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -175,6 +176,9 @@ func sampleCluster(ns string) *kvcachev1alpha1.KVCacheCluster {
 				DramBytes:   "1Gi",
 			},
 			ControlPlane: &kvcachev1alpha1.ControlPlaneSpec{Image: "ghcr.io/stephen-pu/kvcache-cp:e2e"},
+			// The operator of these tests runs outside of the cluster and does not reach
+			// etcd. Nodes that need a list of tenants from there would never be ready.
+			TenantAccess: &kvcachev1alpha1.TenantAccessSpec{Mode: kvcachev1alpha1.AnyCertificate},
 		},
 	}
 }
@@ -193,6 +197,7 @@ func TestReconcilerFanout(t *testing.T) {
 	defer dropNS()
 
 	cluster := sampleCluster(ns)
+	cluster.Spec.TenantAccess = nil
 	ctx := context.Background()
 	if err := c.Create(ctx, cluster); err != nil {
 		t.Fatalf("apply cluster: %v", err)
@@ -233,6 +238,18 @@ func TestReconcilerFanout(t *testing.T) {
 	}
 	if len(sts.OwnerReferences) != 1 || sts.OwnerReferences[0].Name != "e2e" {
 		t.Errorf("OwnerReferences = %+v, want one ref to e2e", sts.OwnerReferences)
+	}
+
+	// A new cluster that does not say whom it lets in.
+	if args := sts.Spec.Template.Spec.Containers[0].Args; !slices.Contains(args, "--only-listed-tenants") {
+		t.Errorf("the nodes let everybody in: %q", args)
+	}
+	var record corev1.ConfigMap
+	if err := c.Get(ctx, types.NamespacedName{Name: "e2e-tenants", Namespace: ns}, &record); err != nil {
+		t.Fatalf("get the record of the tenants: %v", err)
+	}
+	if got, want := record.Data["nodesLetIn"], "OnlyListed "+string(cluster.UID); got != want {
+		t.Errorf("the record says %q, want %q", got, want)
 	}
 }
 

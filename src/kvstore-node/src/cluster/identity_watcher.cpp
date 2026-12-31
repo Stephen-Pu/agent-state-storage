@@ -14,6 +14,10 @@ namespace {
 constexpr int kSchemaVersion        = 2;
 constexpr int kAnswersSchemaVersion = 1;
 
+// Etcd can lose a question: the operator empties it when it sets up its access control, and
+// a new cluster asks before that. While no list counts, nobody gets in, so ask again soon.
+constexpr std::chrono::seconds kRepeatAfter{10};
+
 std::optional<std::string> String(const nlohmann::json& object, const char* key) {
     const auto it = object.find(key);
     if (it == object.end() || !it->is_string()) return std::nullopt;
@@ -148,7 +152,8 @@ void IdentityWatcher::Ask() {
     }
     const auto now_by  = registry_.List();
     const auto version = now_by.confirmed + opts_.max_age >= now ? now_by.version : 0;
-    if (sent_ && version == sent_list_) return;
+    const bool repeat = version == 0 && sent_at_ + kRepeatAfter <= now;
+    if (sent_ && version == sent_list_ && !repeat) return;
     sent_list_ = version;
     const auto    ttl   = std::chrono::ceil<std::chrono::seconds>(2 * opts_.max_age).count();
     const auto    limit = std::chrono::duration_cast<std::chrono::seconds>(opts_.max_age).count();
@@ -159,7 +164,13 @@ void IdentityWatcher::Ask() {
     const LeaseId lease = etcd_.LeaseGrant(static_cast<std::uint32_t>(ttl), &err);
     if (lease == kNoLease) return;
     sent_ = etcd_.Put("/kvcache/identity-questions/" + opts_.cluster + "/" + process_, value, lease, nullptr, &err);
-    if (!sent_) etcd_.LeaseRevoke(lease, &err);
+    if (!sent_) {
+        etcd_.LeaseRevoke(lease, &err);
+        return;
+    }
+    sent_at_ = now;
+    if (lease_ != kNoLease) etcd_.LeaseRevoke(lease_, &err);  // nothing depends on it any more
+    lease_ = lease;
 }
 
 bool IdentityWatcher::Start() {

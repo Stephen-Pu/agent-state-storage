@@ -66,7 +66,7 @@ func hasFlag(sts *appsv1.StatefulSet) bool {
 
 func TestTheNodesOfAClusterChangeWhenNothingIsMissing(t *testing.T) {
 	c := onlyListedCluster()
-	c.Spec.TenantAccess = nil
+	anybodyGetsIn(&c.Spec)
 	a, elsewhere, deleted := listedAs("a", "1", "acme", "x"), listedAs("b", "2", ""), listedAs("c", "3", "")
 	elsewhere.Spec.ClusterRef = "other"
 	deleted.Finalizers, deleted.DeletionTimestamp = []string{"example.org/wait"}, &metav1.Time{Time: metav1.Now().Time}
@@ -335,7 +335,7 @@ func TestOnlyListedTenantsIsAboutAllNodes(t *testing.T) {
 		s.NodeReplicas, s.NixlBackend = 2, ""
 		s.TenantAccess = &kvcachev1alpha1.TenantAccessSpec{Mode: "OnlyListed", WithoutExpectedCalls: "a test"}
 	})
-	sts := DesiredStatefulSet(l.cluster, true, true)
+	sts := ownedBy(l.cluster, DesiredStatefulSet(l.cluster, true, true))
 	sts.Generation = 5
 	if err := l.cli.Create(context.Background(), sts); err != nil {
 		t.Fatal(err)
@@ -441,7 +441,7 @@ func TestOnlyListedTenantsIsAboutAllNodes(t *testing.T) {
 	expect("the limit is the default", current, "True", "Confirmed", "last 900 seconds")
 
 	// Nodes with the new rule let nobody in without an answer, also on the way back.
-	l.editCluster(func(s *kvcachev1alpha1.KVCacheClusterSpec) { s.TenantAccess = nil })
+	l.editCluster(anybodyGetsIn)
 	for i := range l.etcd.asked.Processes {
 		l.etcd.asked.Processes[i].Question = "on the way back"
 	}
@@ -523,7 +523,7 @@ func TestATenantGetsWhatAnotherOneHadOnceTheNodesAreReady(t *testing.T) {
 	if c := getCondition(t, l.cli, "b", l.cluster.Namespace, "IdentitiesPublished"); c.Reason != "WaitsForNodes" {
 		t.Errorf("the reason is %s", c.Reason)
 	}
-	sts := DesiredStatefulSet(l.cluster, true, true)
+	sts := ownedBy(l.cluster, DesiredStatefulSet(l.cluster, true, true))
 	setOnlyListed(sts)
 	if err := l.cli.Create(context.Background(), sts); err != nil {
 		t.Fatal(err)
@@ -558,7 +558,7 @@ func TestATenantGetsWhatAnotherOneHadOnceTheNodesAreReady(t *testing.T) {
 	l.holds("restarted", id2+"=acme[x y] | "+id2+"<uid-b/5", 5)
 
 	// The mode is to go, but the nodes still have it.
-	l.editCluster(func(s *kvcachev1alpha1.KVCacheClusterSpec) { s.TenantAccess = nil })
+	l.editCluster(anybodyGetsIn)
 	id3 := strings.Repeat("3", 32)
 	if err := l.cli.Create(context.Background(), listedAs("c", "3", "", "x")); err != nil {
 		t.Fatal(err)
@@ -575,7 +575,7 @@ func TestATenantGetsWhatAnotherOneHadOnceTheNodesAreReady(t *testing.T) {
 // list from etcd, so that must not be one of before somebody lost what another one gets.
 func TestWhatIsNotInEtcdYetDoesNotCountForTheNextNodes(t *testing.T) {
 	l := newListTest(t, listedAs("a", "1", "acme", "x"), listedAs("b", "2", "", "y"))
-	if err := l.cli.Create(context.Background(), DesiredStatefulSet(l.cluster, true, true)); err != nil {
+	if err := l.cli.Create(context.Background(), ownedBy(l.cluster, DesiredStatefulSet(l.cluster, true, true))); err != nil {
 		t.Fatal(err)
 	}
 	l.editCluster(func(s *kvcachev1alpha1.KVCacheClusterSpec) {

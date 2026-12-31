@@ -21,8 +21,10 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -90,7 +92,7 @@ func (r *KVCacheClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	// NotAfter to surface on .status.
 	leafNotAfter, err := r.ensureMtlsSecret(ctx, &cluster)
 	if err != nil {
-		return ctrl.Result{}, err
+		return r.waitIfNotOwned(ctx, &cluster, err)
 	}
 
 	// 1c. The kind of etcd, which the nodes and the control plane have to
@@ -103,7 +105,7 @@ func (r *KVCacheClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	var etcdSecret *corev1.Secret
 	if etcd.secured {
 		if etcdSecret, err = r.ensureEtcdAccessSecret(ctx, &cluster); err != nil {
-			return ctrl.Result{}, err
+			return r.waitIfNotOwned(ctx, &cluster, err)
 		}
 	}
 
@@ -129,18 +131,25 @@ func (r *KVCacheClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	nodes, others := live, live != nil && !metav1.IsControlledBy(live, &cluster)
+	if others {
+		nodes = nil
+	}
 	tenants, err := ensureTenantRecord(ctx, r.Client, r.reader(), &cluster)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	access, err := r.planTenantAccess(ctx, &cluster, live, tenants)
+	access, err := r.planTenantAccess(ctx, &cluster, nodes, tenants)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	if !access.onlyListed || live != nil && !isOnlyListed(live) {
+	if !access.onlyListed || nodes != nil && !isOnlyListed(nodes) {
 		if tenants, err = notFromStart(ctx, r.Client, tenants); err != nil {
 			return ctrl.Result{}, err
 		}
+	}
+	if tenants, err = writeMode(ctx, r.Client, tenants, &cluster, access.onlyListed); err != nil {
+		return ctrl.Result{}, err
 	}
 	agentState := []metav1.Condition{planAgentState(&cluster, live)}
 	onVolume := agentState[0].Status == metav1.ConditionTrue
@@ -161,8 +170,8 @@ func (r *KVCacheClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	if access.onlyListed {
 		setOnlyListed(sts)
 	}
-	if held || access.hold {
-		err = r.shrinkNodes(ctx, &cluster, live)
+	if held || access.hold || others {
+		err = r.shrinkNodes(ctx, &cluster, nodes)
 	} else {
 		err = r.ensureOwned(ctx, &cluster, sts, mergeStatefulSet)
 	}
@@ -205,7 +214,7 @@ func (r *KVCacheClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	if etcd.replace || etcdAccess.Status == metav1.ConditionUnknown {
 		return ctrl.Result{RequeueAfter: etcdRetryInterval}, nil
 	}
-	if held || notOurs || etcdAccess.Reason == "NotOwned" || len(access.missing) > 0 {
+	if held || others || notOurs || etcdAccess.Reason == "NotOwned" || len(access.missing) > 0 {
 		return ctrl.Result{RequeueAfter: heldRequeueInterval}, nil
 	}
 	return ctrl.Result{RequeueAfter: mtlsRotationCheckInterval}, nil
@@ -260,9 +269,7 @@ func controlPlaneCondition(cluster *kvcachev1alpha1.KVCacheCluster, live *appsv1
 	c := metav1.Condition{Type: conditionControlPlane, Status: metav1.ConditionFalse}
 	if live.Name != "" && !metav1.IsControlledBy(live, cluster) {
 		c.Reason = "NotOwned"
-		c.Message = fmt.Sprintf("StatefulSet %s does not belong to this cluster, so it is left as it is. "+
-			"Kubernetes removes it if its cluster was deleted. If it stays and nothing else needs it, run: "+
-			"kubectl -n %s delete statefulset %s", live.Name, cluster.Namespace, live.Name)
+		c.Message = notOwned{"StatefulSet", live}.Error()
 		return c
 	}
 	image := controlPlaneImage(cluster, live)
@@ -280,6 +287,36 @@ func controlPlaneCondition(cluster *kvcachev1alpha1.KVCacheCluster, live *appsv1
 		c.Message = "spec.controlPlane.image is not set. The control plane keeps the image " + image + "."
 	}
 	return c
+}
+
+// notOwned is an object with the name of one of this cluster. A deleted cluster leaves some
+// for a while.
+type notOwned struct {
+	kind string
+	client.Object
+}
+
+func (o notOwned) Error() string {
+	return fmt.Sprintf("%s %s does not belong to this cluster, so it is left as it is. "+
+		"Kubernetes removes it if its cluster was deleted. If it stays and nothing else needs it, run: "+
+		"kubectl -n %s delete %s %s", o.kind, o.GetName(), o.GetNamespace(), strings.ToLower(o.kind), o.GetName())
+}
+
+// waitIfNotOwned is for a Secret that every pod would start with. Whoever has a certificate or
+// a password of the other cluster could use this one with it, so nothing is started or changed.
+func (r *KVCacheClusterReconciler) waitIfNotOwned(ctx context.Context,
+	cluster *kvcachev1alpha1.KVCacheCluster, err error) (ctrl.Result, error) {
+	var other notOwned
+	if !errors.As(err, &other) {
+		return ctrl.Result{}, err
+	}
+	if meta.SetStatusCondition(&cluster.Status.Conditions, metav1.Condition{Type: "Ready", Status: metav1.ConditionFalse,
+		Reason: "NotOwned", Message: other.Error()}) {
+		if err := r.Status().Update(ctx, cluster); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+	return ctrl.Result{RequeueAfter: heldRequeueInterval}, nil
 }
 
 // planAgentState decides whether the nodes keep agent session state on a
@@ -323,6 +360,9 @@ func (r *KVCacheClusterReconciler) ensureMtlsSecret(
 	var live *corev1.Secret
 	if err == nil {
 		live = &existing
+		if !metav1.IsControlledBy(live, cluster) {
+			return time.Time{}, notOwned{"Secret", live}
+		}
 	} else if !apierrors.IsNotFound(err) {
 		return time.Time{}, err
 	}
@@ -480,6 +520,13 @@ func (r *KVCacheClusterReconciler) updateStatus(
 	if err := r.Get(ctx, client.ObjectKeyFromObject(sts), &live); client.IgnoreNotFound(err) != nil {
 		return err
 	}
+	others := live.Name != "" && !metav1.IsControlledBy(&live, cluster)
+	message := "kvstore-node StatefulSet has fewer Ready replicas than desired"
+	reason := "BelowReplicaTarget"
+	if others {
+		reason, message = "NotOwned", notOwned{"StatefulSet", &live}.Error()
+		live.Status = appsv1.StatefulSetStatus{}
+	}
 
 	newStatus := kvcachev1alpha1.KVCacheClusterStatus{
 		NodesActive:  live.Status.ReadyReplicas,
@@ -501,8 +548,8 @@ func (r *KVCacheClusterReconciler) updateStatus(
 	readyCondition := metav1.Condition{
 		Type:    "Ready",
 		Status:  metav1.ConditionFalse,
-		Reason:  "BelowReplicaTarget",
-		Message: "kvstore-node StatefulSet has fewer Ready replicas than desired",
+		Reason:  reason,
+		Message: message,
 	}
 	if live.Status.ReadyReplicas == cluster.Spec.NodeReplicas &&
 		cluster.Spec.NodeReplicas > 0 {

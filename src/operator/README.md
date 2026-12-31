@@ -51,7 +51,8 @@ equal is the condition about the current spec.
 
 **Published does not mean enforced.** No quota and no priority of a `KVCacheTenant` has
 an effect on what the nodes or the control plane do. `dataName` and `allowedIdentities`
-have one only [if you turn it on](#let-in-only-whom-the-list-names). Otherwise a node with
+have one [in new clusters](#let-in-only-whom-the-list-names), and in older ones if you turn
+it on. Otherwise a node with
 mTLS takes the tenant of the agent session API from the client certificate (SPIFFE path,
 else CN): any certificate that the cluster's CA signed is accepted as the tenant it names.
 Deleting a `KVCacheTenant`
@@ -126,7 +127,7 @@ spec:
 - **An approval takes nothing from the tenant that has it,** data or identity. What is
   not approved does not stand in the way of others.
 - **Keep the two roles apart.** Someone who can change the `KVCacheCluster` or the
-  ConfigMap `<cluster>-tenants` can give data to anybody. A right to create
+  ConfigMap `<cluster>-tenants` can give data to anybody, and let everybody in. A right to create
   `KVCacheTenant`s is not enough for that.
 
 - **A tenant ID, a name of data and an identity each belong to one tenant.** A later
@@ -156,7 +157,7 @@ first. When all is back, and before you start the operator again, run
 
 ```bash
 kubectl patch configmap <cluster>-tenants --namespace <namespace> --type merge \
-  -p '{"data":{"onlyListedFromStart":"no","volumesVersion":"'$(date +%s)'"}}'
+  -p '{"data":{"onlyListedFromStart":"no","nodesLetIn":"","volumesVersion":"'$(date +%s)'"}}'
 ```
 
 Then every name that a tenant does not have at that moment needs a new approval. The operator
@@ -218,7 +219,8 @@ spec:
 ```
 
 Each node then asks the operator, through etcd, whether its list is still the current one,
-three times in this time. The answer counts from the moment of the question. The operator
+three times in this time, and every 10 seconds while it has no list that counts. The answer
+counts from the moment when it first asked this question. The operator
 gives one only after it has read the cluster, the record and all tenants from the API server.
 
 - `kvcache_identity_list_age_seconds` is the time since the list was last known to be the
@@ -306,18 +308,36 @@ other call exists.
 
 ### Let in only whom the list names
 
+A node gives a client the data that the list says, whatever the certificate or the
+request calls it, and refuses everybody else with `PERMISSION_DENIED`. **A new cluster does
+this from the start.** So a client only gets in when there is a `KVCacheTenant` with its
+identity and you have [approved that identity](#whose-data-it-is).
+
+**An older cluster goes on as it is until you turn it on:**
+
 ```yaml
 kind: KVCacheCluster
 spec:
   tenantAccess:
-    mode: OnlyListed          # AnyCertificate, the default: as before
+    mode: OnlyListed          # or AnyCertificate: whoever has a certificate of the cluster's CA
     withoutExpectedCalls: no clients yet   # only if there is nobody whose calls you could list
 ```
 
-A node then gives a client the data that the list says, whatever the certificate or the
-request calls it, and refuses everybody else with `PERMISSION_DENIED`.
+**Without `tenantAccess` the nodes keep the mode that they have.** The ConfigMap
+`<cluster>-tenants` has it under `nodesLetIn`, with the UID of the cluster. If neither that
+nor the nodes tell it, only who is listed gets in. That is the case for
 
-**The operator restarts the nodes one by one with the new rule, once nothing is missing:**
+- a new cluster, also one with the name and the volumes of a deleted one. Nodes of the deleted
+  one that are still there do not count. They are left as they are, and the new cluster gets its
+  own [when they are gone](#a-cluster-with-the-name-of-a-deleted-one);
+- a cluster that you restore from a backup: it has another UID. Write `mode: AnyCertificate`
+  into the backup if everybody is to get in;
+- an older cluster whose nodes were deleted before it got an operator with this record.
+
+**Before you go back to an earlier operator, write the mode into the spec.** One that does not know
+`nodesLetIn` restarts the nodes without a rule if there is none, and everybody with a certificate gets in.
+
+**The operator restarts the nodes of an older cluster one by one, once nothing is missing:**
 
 - `nixlBackend` is empty or `loopback`: other backends do not ask who connects;
 - `EtcdAccessControl` is `True`, or you run etcd yourself. **Whoever can write to that etcd can
@@ -325,7 +345,9 @@ request calls it, and refuses everybody else with `PERMISSION_DENIED`.
 - `DataBound` and `IdentitiesPublished` are `True` for each tenant;
 - `ExpectedCallsKept` and `ExpectedCallsCompared` are `True`, or `withoutExpectedCalls` says why not.
 
-The last two are not asked of a cluster that has this mode from the start.
+The last two are not asked of a cluster that has this mode from the start. **A new cluster gets
+no nodes while one of the first two is missing** (`Held`): with `nixlBackend: tcp` or
+`accessControl: Disabled` it has to have `mode: AnyCertificate`.
 **The condition `OnlyListedTenants` says how far it is:**
 
 | Reason | |
@@ -336,8 +358,8 @@ The last two are not asked of a cluster that has this mode from the start.
 | `Held` | Something is missing without which the nodes do not start or must not; the message says what. They keep the settings that they have, and a new cluster has no nodes yet. Also while `AgentStateVolumesOwned` is not `True` |
 
 New differences do not bring the old rule back, and neither does `kubectl rollout undo`: the
-operator then changes the nodes again. Only `mode: AnyCertificate` does, or taking `tenantAccess`
-out: the nodes restart one by one, and everybody with a certificate gets in.
+operator then changes the nodes again. Taking `tenantAccess` out does not do it either. Only
+`mode: AnyCertificate` does: the nodes restart one by one, and everybody with a certificate gets in.
 
 **A node is ready once it has a list that counts,** also an empty one, and not ready any more
 when its list is too old. So a rolling restart waits for each node, and without an operator it
@@ -350,7 +372,7 @@ is ready although it lets nobody in yet, and `TenantListCurrent` then says that 
 
 #### A new cluster with this mode
 
-If the `KVCacheCluster` has `mode: OnlyListed` before it has any node, nobody can have stored
+If a cluster has this mode before it has any node, nobody can have stored
 anything there under the `tenantID` of a new tenant. So **a tenant without a `dataName` gets
 its data without an approval.** All else needs one as before: every identity, every other
 `dataName`, and data that a deleted tenant had.
@@ -462,7 +484,7 @@ The condition `EtcdAccessControl` says how far it is:
 | `Unknown`, `NotVerified` | etcd is not ready, or the message says why the operator could not check it |
 | `False`, `NotEnabled` | an etcd of an earlier operator, see below |
 | `False`, `Replacing` | the etcd is being exchanged for an empty one |
-| `False`, `NotOwned` | the etcd or the Secret belongs to another owner |
+| `False`, `NotOwned` | the etcd belongs to another owner |
 | `False`, `Disabled` or `ExternalEtcd` | off in the spec, or `byoEtcd: true` |
 
 An etcd starts without users, so for some seconds anyone who can reach it can write.
@@ -586,11 +608,33 @@ This prevents mistakes, not attacks: whoever can create pods in the namespace
 can mount the volumes anyway. Kubernetes can also still restart a pod that
 already belongs to the StatefulSet. Do not set the annotation by hand.
 
+### A cluster with the name of a deleted one
+
+Kubernetes removes what belongs to a deleted cluster a while after it. The operator does not use
+or change these objects when they belong to another cluster, or to nobody. Meanwhile `Ready` is
+`False` with the reason `NotOwned`, and the message names the object:
+
+- `<cluster>-mtls` and `<cluster>-etcd-access`: no pod is started or changed. With the CA of the
+  deleted cluster, whoever has a certificate from it would get into the new one under the same name.
+- the StatefulSet `<cluster>-nodes`: no node is started or changed.
+
+So a new cluster has a new CA, and its clients need new certificates. **To go on with a CA on
+purpose,** for example after a restore, make this cluster the controller of the Secret. Then every
+certificate from that CA counts here until it expires:
+
+```bash
+kubectl -n <namespace> patch secret <cluster>-mtls --type merge -p '{"metadata":{"ownerReferences":[
+  {"apiVersion":"kvcache.io/v1alpha1","kind":"KVCacheCluster","name":"<cluster>",
+   "uid":"<metadata.uid of the KVCacheCluster>","controller":true,"blockOwnerDeletion":true}]}}'
+```
+
 ### Clusters created by an older operator
 
 Apply the new CRD before you start the new operator. Existing clusters keep
 running, but their session state stays in memory: Kubernetes does not allow a
-volume to be added to a StatefulSet. To add it, recreate the StatefulSet:
+volume to be added to a StatefulSet. To add it, recreate the StatefulSet. First wait until the
+new operator has written `nodesLetIn: AnyCertificate …` to the ConfigMap `<cluster>-tenants`.
+Otherwise the new nodes [let in only whom the list names](#let-in-only-whom-the-list-names).
 
 ```bash
 kubectl -n <namespace> delete statefulset <cluster>-nodes
@@ -672,6 +716,9 @@ metadata:
 spec:
   nodeReplicas: 3
   image: ghcr.io/stephen-pu/kvcache:dev
+  # Only because this operator cannot reach etcd: without a list of tenants the
+  # nodes would let nobody in and never be ready.
+  tenantAccess: {mode: AnyCertificate}
   tier:
     pinnedBytes: 8Gi          # entries that are being written
     dramBytes:   96Gi         # finished entries

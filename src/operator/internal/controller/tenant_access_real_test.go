@@ -443,7 +443,7 @@ func TestRealEtcdOnlyTheListCountsFromTheStart(t *testing.T) {
 	}
 
 	// Everybody is to get in. From then on others can store something under the ID of a new tenant.
-	l.editCluster(func(s *kvcachev1alpha1.KVCacheClusterSpec) { s.TenantAccess = nil })
+	l.editCluster(anybodyGetsIn)
 	l.until("the old rule", func() bool { return !hasFlag(nodesOf(t, l.cli)) })
 	if err := l.write(n0, id2, "of somebody"); err != nil {
 		t.Fatal(err)

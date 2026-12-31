@@ -511,6 +511,45 @@ TEST_F(IdentityQuestionTest, AsksWhenEtcdIsBack) {
 }
 
 // The operator must not take it for one that refuses everybody else.
+TEST_F(IdentityQuestionTest, AsksTheSameAgainWhileNoListCounts) {
+    Put(List(1, {{"a", "acme"}}));
+    IdentityWatcher::Options o;
+    o.cluster      = "one";
+    o.node_id      = "n1";
+    o.only_listed  = true;
+    o.retry_period = std::chrono::milliseconds(5);
+    o.max_age      = seconds(900);
+    o.now          = [this] { return At(at.load()); };
+    IdentityWatcher watcher(etcd, list, o);
+    watcher.Start();
+    std::string err;
+    const auto  kv    = [&] { return etcd.real.GetPrefix(kQuestions, &err); };
+    const auto  text  = [&] { return nlohmann::json::parse(kv().at(0).value)["question"].get<std::string>(); };
+    ASSERT_TRUE(WaitFor([&] { return kv().size() == 1; }));
+    const auto q = text(), process = kv()[0].key.substr(std::string(kQuestions).size());
+    const auto first = kv()[0].lease;
+    ASSERT_TRUE(etcd.real.LeaseRevoke(first, &err));  // as the set-up of access control does
+    at = 9;
+    Settle();
+    EXPECT_TRUE(kv().empty());
+    at = 10;
+    ASSERT_TRUE(WaitFor([&] { return kv().size() == 1; }));
+    EXPECT_EQ(text(), q);  // an answer to it can be on its way
+    const auto second = kv()[0].lease;
+    at = 20;
+    ASSERT_TRUE(WaitFor([&] { return kv()[0].lease != second; }));
+    EXPECT_TRUE(WaitFor([&] { return etcd.real.LeaseTTLRemaining(second) == 0; }));  // they do not pile up
+    EXPECT_EQ(kv().size(), 1u);
+    Answer(1, {process, q});
+    EXPECT_TRUE(WaitFor([&] { return Since() == 0; })) << Since();  // not since it was repeated
+    ASSERT_TRUE(WaitFor([&] { return nlohmann::json::parse(kv().at(0).value)["list"] == 1; }));
+    const int grants = etcd.grants;
+    at = 200;
+    Settle();
+    EXPECT_EQ(etcd.grants, grants);  // no need to
+    watcher.Stop();
+}
+
 TEST_F(IdentityWatcherTest, SaysIfItLetsEverybodyIn) {
     IdentityWatcher::Options o;
     o.cluster = "one";

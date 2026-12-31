@@ -465,6 +465,16 @@ func TestRealEtcdTenantList(t *testing.T) {
 	}
 }
 
+// etcdOf is for a test whose KVCacheCluster is in two API servers, each with its own UID.
+type etcdOf struct {
+	*EtcdTenantLists
+	cluster *kvcachev1alpha1.KVCacheCluster
+}
+
+func (e etcdOf) Open(ctx context.Context, _ *kvcachev1alpha1.KVCacheCluster) (TenantListKey, error) {
+	return e.EtcdTenantLists.Open(ctx, e.cluster)
+}
+
 // The node and the control plane are running already when access control is set
 // up, and register again after it. The node keeps the list of tenants meanwhile and
 // follows it afterwards. KVSTORE_NODE_BIN and KVCACHE_CP_BIN name their binaries.
@@ -574,7 +584,7 @@ func TestRealEtcdNodeAndControlPlaneRegister(t *testing.T) {
 	wait(as(t, e.cluster, e.secret, "root"), before)
 
 	l := newListTest(t, listedAs("a", "1", "acme", "x"))
-	l.r.Etcd = &EtcdTenantLists{K8s: e.k8s}
+	l.r.Etcd = etcdOf{&EtcdTenantLists{K8s: e.k8s}, e.cluster}
 	l.must()
 	nodeHas("the first list", "1")
 	l.editCluster(func(s *kvcachev1alpha1.KVCacheClusterSpec) { s.NodeReplicas = 1 })
