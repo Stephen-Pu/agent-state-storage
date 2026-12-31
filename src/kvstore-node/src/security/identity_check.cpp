@@ -18,12 +18,12 @@ std::string Quoted(const std::string& name) {
 }
 
 constexpr std::array<const char*, 2> kApiNames{"session", "kv"};
-constexpr std::array<const char*, 5> kResultNames{"same", "refused", "other_data", "not_read",
-                                                  "cn_only"};
+constexpr std::array<const char*, 7> kResultNames{"same",    "refused",    "other_data",   "not_read",
+                                                  "cn_only", "new_access", "still_refused"};
 
 constexpr std::array<std::string_view, 2> kLabels{"api", "result"};
 
-const char* Name(IdentityCheck::Api api) { return kApiNames[static_cast<std::size_t>(api)]; }
+const char* ApiName(IdentityCheck::Api api) { return kApiNames[static_cast<std::size_t>(api)]; }
 
 }  // namespace
 
@@ -66,8 +66,10 @@ void IdentityCheck::ListChanged() {
     if (list.replaced > counted_.replaced) StartAgain(list);
 }
 
+const char* IdentityCheck::Name(Result result) { return kResultNames[static_cast<std::size_t>(result)]; }
+
 IdentityCheck::Result IdentityCheck::Record(
-    Api api, const CertInfo& cert, const std::string& named, const std::string& used,
+    Api api, const CertInfo& cert, const std::string& named, const std::optional<std::string>& used,
     const std::function<std::string(const std::string&)>& form) {
     Result                    result = Result::kSame;
     std::string               what;
@@ -94,9 +96,14 @@ IdentityCheck::Result IdentityCheck::Record(
             what   = "would be refused: it is listed for tenant " + Quoted(id->tenant) +
                    " with the data " + Quoted(id->data) + ", and the request names " + Quoted(named);
         } else if (used != data) {
-            result = Result::kOtherData;
-            what   = "would get the data " + Quoted(id->data) + " of tenant " + Quoted(id->tenant);
+            result = used ? Result::kOtherData : Result::kNewAccess;
+            what   = std::string(used ? "" : "is refused today, and ") + "would get the data " +
+                   Quoted(id->data) + " of tenant " + Quoted(id->tenant);
         }
+    }
+    if (!used && (result == Result::kRefused || result == Result::kCnOnly)) {
+        result = Result::kStillRefused;
+        what.clear();
     }
     {
         std::lock_guard lk(mu_);
@@ -112,10 +119,10 @@ IdentityCheck::Result IdentityCheck::Record(
 }
 
 void IdentityCheck::LogOnce(Api api, const CertInfo& cert, const std::string& named,
-                            const std::string& used, const std::string& what) {
+                            const std::optional<std::string>& used, const std::string& what) {
     std::string key;
-    for (const std::string& part : {std::string(Name(api)), cert.cn, cert.spiffe_id.value_or(""),
-                                    named, used, what}) {
+    for (const std::string& part : {std::string(ApiName(api)), cert.cn, cert.spiffe_id.value_or(""),
+                                    named, used.value_or(""), what}) {
         key += std::to_string(part.size()) + ":" + part;
     }
     {
@@ -128,9 +135,9 @@ void IdentityCheck::LogOnce(Api api, const CertInfo& cert, const std::string& na
         log_("identity check: too many differences; from now on they are only counted");
         return;
     }
-    log_("identity check (" + std::string(Name(api)) + "): " +
+    log_("identity check (" + std::string(ApiName(api)) + "): " +
          (cert.spiffe_id ? Quoted(*cert.spiffe_id) : "CN " + Quoted(cert.cn)) + " " + what +
-         ". Today it gets the data " + Quoted(used));
+         (used ? ". Today it gets the data " + Quoted(*used) : ""));
 }
 
 }  // namespace kvcache::node::security

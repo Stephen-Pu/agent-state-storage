@@ -160,10 +160,12 @@ the list counted. It has the label `api` (`session` or `kv`) and:
 
 | `result` | Meaning |
 |---|---|
-| `same` | Nothing would change |
-| `refused` | The identity is not listed, or the request names neither the `tenantID` nor the `dataName` of its tenant |
-| `cn_only` | It would be refused, too. The certificate has a SPIFFE ID that is not listed. Its `cn` is, but that does not count. Find out first whether this client should have access: its `spiffeID` may never have been approved, or you have just withdrawn it |
+| `same` | It would get the same data |
+| `refused` | It would be refused. The identity is not listed, or the request names neither the `tenantID` nor the `dataName` of its tenant |
+| `cn_only` | It would be refused. The certificate has a SPIFFE ID that is not listed. Its `cn` is, but that does not count. Find out first whether this client should have access: its `spiffeID` may never have been approved, or you have just withdrawn it |
 | `other_data` | The request would be served, but with other data. **The client would get no error.** The `dataName` is missing or wrong, or the request names the `tenantID` while the data has another name |
+| `new_access` | It is refused today, and would be served. For the session API, this is a request that names the `tenantID` while the certificate has the `dataName`, or a certificate whose SPIFFE ID says no tenant |
+| `still_refused` | It is refused today as well |
 | `not_read` | The node has not read a list from etcd yet |
 
 **The numbers belong to one list.** They start again at 0 when another version
@@ -172,9 +174,10 @@ node says once for each list and difference which identity it is about (`identit
 check`).
 
 Zero differences can also mean that nobody called, or that no request was compared
-(`not_read`). Only `same` says that a request was compared and nothing would change.
+(`not_read`). Only `same` says that a request was compared and would get what it gets today.
 The numbers do not tell tenants apart, so they cannot show that each of them called.
 For cached KV only `Lookup` and `Reserve` count, on the node that the client calls.
+`Lookup` is compared by its `tenant_id_hash`, if it has one: that decides which data it reads.
 
 Membership status (`.status.nodesActive` etc.) is sourced from the
 in-cluster etcd's `/nodes/` prefix when reachable; the operator falls

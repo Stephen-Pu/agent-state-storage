@@ -35,6 +35,7 @@
 #include "cluster/node_registrar.h"
 #include "grpc/grpc_server.h"
 #include "grpc/node_data_service.h"
+#include "hashing.h"
 #include "kvcache/kv_abi.h"
 #include "node.grpc.pb.h"
 #include "routing/hrw.h"
@@ -373,6 +374,18 @@ TEST_F(GrpcTlsFixture, TenantCertBindingRejectsCnTenantMismatch) {
             << s.error_code() << ": " << s.error_message();
     }
 
+    // The right name with the hash of another tenant: the hash is what the node reads by.
+    {
+        ::grpc::ClientContext ctx;
+        ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(5));
+        kvcache::proto::LookupRequest req;
+        req.set_tenant_id("kvcache-test-client");
+        req.set_tenant_id_hash(4711);
+        req.add_tokens(1);
+        kvcache::proto::LookupResponse resp;
+        EXPECT_EQ(stub->Lookup(&ctx, req, &resp).error_code(), ::grpc::StatusCode::UNAUTHENTICATED);
+    }
+
     // Match — passes.
     {
         ::grpc::ClientContext ctx;
@@ -476,15 +489,21 @@ TEST_F(GrpcTlsFixture, IdentityCheckOfLookupAndReserve) {
     svc_->SetIdentityCheck(&check);
     auto stub = StubWithMtls();
 
-    const auto lookup = [&](const std::string& tenant, bool forwarded = false) {
+    const auto lookup = [&](const std::string& tenant, bool forwarded = false, uint64_t hash = 0) {
         ::grpc::ClientContext ctx;
         ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(5));
         if (forwarded) ctx.AddMetadata("x-kvcache-forwarded", "1");
         kvcache::proto::LookupRequest req;
         req.set_tenant_id(tenant);
+        req.set_tenant_id_hash(hash);
         req.add_tokens(1);
         kvcache::proto::LookupResponse resp;
         return stub->Lookup(&ctx, req, &resp).ok();
+    };
+    const auto hash_of = [](const std::string& tenant) {
+        uint8_t d[SHA_DIGEST_LENGTH];
+        SHA1(reinterpret_cast<const uint8_t*>(tenant.data()), tenant.size(), d);
+        return kvcache::Fnv1a64(d, 16);
     };
     const auto reserve = [&](const std::string& tenant) {
         uint8_t d[SHA_DIGEST_LENGTH];
@@ -526,10 +545,21 @@ TEST_F(GrpcTlsFixture, IdentityCheckOfLookupAndReserve) {
         EXPECT_NE(d.find("listed for tenant '0af' with the data 'acme'"), std::string::npos) << d;
     }
 
+    // The node reads the data that the hash stands for, whatever the name says.
+    EXPECT_TRUE(lookup("acme", false, hash_of("acme")));
+    EXPECT_TRUE(lookup("", false, hash_of("acme")));
+    EXPECT_EQ(differences.size(), 2u);
+    EXPECT_TRUE(lookup("acme", false, hash_of("beta")));
+    ASSERT_EQ(differences.size(), 3u);
+    EXPECT_NE(differences[2].find("would be refused: it is listed for tenant '0af'"), std::string::npos) << differences[2];
+    EXPECT_TRUE(lookup("acme", false, hash_of("0af")));
+    ASSERT_EQ(differences.size(), 4u);
+    EXPECT_NE(differences[3].find("would get the data 'acme'"), std::string::npos) << differences[3];
+
     // The node that forwards a request has compared it, and this one would see
     // the certificate of that node.
     EXPECT_TRUE(lookup("gamma", /*forwarded=*/true));
-    EXPECT_EQ(differences.size(), 2u);
+    EXPECT_EQ(differences.size(), 4u);
     svc_->SetIdentityCheck(nullptr);
 }
 

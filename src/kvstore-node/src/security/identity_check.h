@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_set>
 
@@ -29,11 +30,13 @@ class IdentityCheck {
    public:
     enum class Api { kSession, kKv };
     enum class Result {
-        kSame,       // the same data
-        kRefused,    // not listed, or listed for another tenant than the request names
-        kOtherData,  // served, but with the data that has another name
-        kNotRead,    // the list has not been read yet
-        kCnOnly,     // refused: the CN is listed, but the certificate has a SPIFFE ID that is not
+        kSame,          // the same data
+        kRefused,       // not listed, or listed for another tenant than the request names
+        kOtherData,     // served, but with the data that has another name
+        kNotRead,       // the list has not been read yet
+        kCnOnly,        // refused: the CN is listed, but the certificate has a SPIFFE ID that is not
+        kNewAccess,     // refused today, and would be served
+        kStillRefused,  // refused today as well
     };
     static constexpr std::size_t kMaxLogged = 1000;
 
@@ -43,23 +46,25 @@ class IdentityCheck {
 
     // `named` is the tenant in the request, empty if it leaves that to the
     // certificate. It may be the ID of the tenant or the name of its data. `used`
-    // is the name of the data that the node uses. `form` turns a name of the list
-    // into the form of these two.
+    // is the name of the data that the node uses, or nothing if it refuses the
+    // request. `form` turns a name of the list into the form of these two.
     Result Record(Api api, const CertInfo& cert, const std::string& named,
-                  const std::string& used,
+                  const std::optional<std::string>& used,
                   const std::function<std::string(const std::string&)>& form = {});
 
     // To be called when `list` was replaced. Otherwise the numbers of the old one
     // stay until the next request.
     void ListChanged();
 
+    static const char* Name(Result result);
+
    private:
-    static constexpr std::size_t kApis = 2, kResults = 5;
+    static constexpr std::size_t kApis = 2, kResults = 7;
 
     void StartAgain(const MtlsRegistry::ListVersion& list);  // with mu_ held
     void Publish(std::size_t api, std::size_t result);       // with mu_ held
     void LogOnce(Api api, const CertInfo& cert, const std::string& named,
-                 const std::string& used, const std::string& what);
+                 const std::optional<std::string>& used, const std::string& what);
 
     const MtlsRegistry*                     list_;
     std::function<void(const std::string&)> log_;

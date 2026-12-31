@@ -542,6 +542,10 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
     // ride the cluster's peer cert (N-2) so the binding was already
     // enforced at the original hop; we skip the check here to avoid
     // a chicken-and-egg loop.
+    // Phase Q-6 — the hash on the wire decides which data is read. Zero means that the
+    // client does not send one; then it is derived from the name the way Reserve does.
+    const uint64_t th = request->tenant_id_hash() != 0 ? request->tenant_id_hash()
+                                                       : HashTenantString(request->tenant_id());
     if (tenant_cert_binding_enabled_.load(std::memory_order_relaxed) &&
         !already_forwarded) {
         // Phase B8.2 — resolve the cert's authoritative tenant via the
@@ -559,10 +563,25 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
                          "' does not match request tenant_id '" +
                          request->tenant_id() + "'"};
         }
+        if (th != HashTenantString(*tenant)) {
+            return {::grpc::StatusCode::UNAUTHENTICATED,
+                     "Lookup: tenant_id_hash does not match the cert tenant '" + *tenant + "'"};
+        }
     }
     if (identity_check_ && !already_forwarded) {
-        identity_check_->Record(security::IdentityCheck::Api::kKv, ClientCertInfo(context),
-                                request->tenant_id(), request->tenant_id());
+        const auto cert = ClientCertInfo(context);
+        if (th == HashTenantString(request->tenant_id())) {
+            identity_check_->Record(security::IdentityCheck::Api::kKv, cert, request->tenant_id(),
+                                    request->tenant_id());
+        } else {
+            const auto form = [](uint64_t hash) {
+                std::string bytes(8, '\0');
+                for (int i = 0; i < 8; ++i) bytes[i] = static_cast<char>(hash >> (56 - 8 * i));
+                return "hash " + Hex(bytes);
+            };
+            identity_check_->Record(security::IdentityCheck::Api::kKv, cert, form(th), form(th),
+                                    [&](const std::string& name) { return form(HashTenantString(name)); });
+        }
     }
     if (ring_ && !already_forwarded && !self_node_id_.empty()) {
         // Token vector is read repeatedly; pack as bytes once.
@@ -596,15 +615,6 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
     // Local path. Route into the (tenant_hash, model_hash) ctx for this
     // request so per-tenant scheduler buckets are honoured even when
     // many tenants multiplex over one connection.
-    // Phase Q-6 — prefer the explicit hash on the wire over re-deriving
-    // it from the string. Zero means the client is pre-Q-6 (or in a
-    // test fixture that doesn't bother) — fall back to the SHA-1 +
-    // FNV-1a path that matches the Python connector's Locator-bytes
-    // hash, so Lookup still lands on the same ART namespace as
-    // Reserve did.
-    const uint64_t th = request->tenant_id_hash() != 0
-        ? request->tenant_id_hash()
-        : HashTenantString(request->tenant_id());
     const uint64_t mh = request->model_id_hash();
     kv_ctx_t* ctx = GetOrOpenCtx(th, mh);
     if (!ctx) return {::grpc::StatusCode::INTERNAL, "kv_ctx_open_from_hashes failed"};

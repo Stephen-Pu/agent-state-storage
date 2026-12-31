@@ -80,17 +80,19 @@ Status AgentStateServiceImpl::ResolveTenant(Ctx* ctx, const std::string& request
     if (cert_tenant_.load(std::memory_order_acquire)) {
         const auto cert      = ClientCertInfo(ctx);
         auto       from_cert = security::MtlsRegistry::ResolveTenant(cert, registry_);
+        const bool refused   = !from_cert || from_cert->empty() || (!requested.empty() && requested != *from_cert);
+        if (identity_check_) {
+            identity_check_->Record(security::IdentityCheck::Api::kSession, cert, requested,
+                                    refused ? std::nullopt : from_cert);
+        }
         if (!from_cert || from_cert->empty()) {
             return {StatusCode::UNAUTHENTICATED, "client certificate carries no tenant identity"};
         }
-        if (!requested.empty() && requested != *from_cert) {
+        if (refused) {
             return {StatusCode::PERMISSION_DENIED,
                     "request tenant '" + requested + "' does not match the client certificate"};
         }
         *tenant = *from_cert;
-        if (identity_check_) {
-            identity_check_->Record(security::IdentityCheck::Api::kSession, cert, requested, *tenant);
-        }
         return Status::OK;
     }
     if (requested.empty()) return Invalid("tenant is required");

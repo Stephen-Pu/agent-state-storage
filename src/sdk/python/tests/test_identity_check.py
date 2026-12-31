@@ -13,10 +13,11 @@ import threading
 import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 
-from agent_state_storage import Client, TlsConfig
+from agent_state_storage import AgentStateError, Client, TlsConfig
 from conftest import _node_binary
 
 LIST = "/kvcache/identities/demo/list"
@@ -67,22 +68,32 @@ def etcd():
 def certs(tmp_path):
     if not shutil.which("openssl"):
         pytest.skip("needs openssl")
+    return Certs(tmp_path)
 
+
+class Certs:
+    KEY = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes"]
+
+    def __init__(self, path):
+        self.path = path
+        self.openssl("req", "-x509", *self.KEY, "-keyout", path / "ca.key", "-out", path / "ca.crt",
+                     "-subj", "/CN=ca", "-days", "2")
+        self.make("node", "node", "DNS:localhost", "IP:127.0.0.1")
+
+    @staticmethod
     def openssl(*args):
         subprocess.run(["openssl", *map(str, args)], check=True, capture_output=True)
 
-    key = ["-newkey", "rsa:2048", "-nodes"]
-    openssl("req", "-x509", *key, "-keyout", tmp_path / "ca.key", "-out", tmp_path / "ca.crt",
-            "-subj", "/CN=ca", "-days", "2")
-    for name, cn, san in (("node", "node", "DNS:localhost,IP:127.0.0.1"), ("acme", "acme", "DNS:acme"),
-                          ("spiffe", "acme", f"DNS:acme,URI:{AGENT}")):
-        (tmp_path / "ext").write_text(f"subjectAltName={san}\n")
-        openssl("req", *key, "-keyout", tmp_path / f"{name}.key", "-out", tmp_path / f"{name}.csr",
-                "-subj", f"/CN={cn}")
-        openssl("x509", "-req", "-in", tmp_path / f"{name}.csr", "-CA", tmp_path / "ca.crt",
-                "-CAkey", tmp_path / "ca.key", "-CAcreateserial", "-days", "2",
-                "-extfile", tmp_path / "ext", "-out", tmp_path / f"{name}.crt")
-    return tmp_path
+    def make(self, name, cn, *sans):
+        p = self.path
+        (p / "ext").write_text("subjectAltName=" + ",".join(sans or ["DNS:client"]) + "\n")
+        self.openssl("req", *self.KEY, "-keyout", p / f"{name}.key", "-out", p / f"{name}.csr",
+                     "-subj", f"/CN={cn}" if cn else "/")
+        self.openssl("x509", "-req", "-in", p / f"{name}.csr", "-CA", p / "ca.crt", "-CAkey", p / "ca.key",
+                     "-CAcreateserial", "-days", "2", "-extfile", p / "ext", "-out", p / f"{name}.crt")
+
+    def tls(self, name):
+        return TlsConfig(*((self.path / f).read_bytes() for f in ("ca.crt", f"{name}.crt", f"{name}.key")))
 
 
 def _wait(what, seconds=15.0):
@@ -93,10 +104,59 @@ def _wait(what, seconds=15.0):
     return found
 
 
+class Node:
+    """A node of the cluster "demo" with mTLS."""
+
+    def __init__(self, etcd, certs):
+        binary = _node_binary()
+        if binary is None:
+            pytest.skip("kvstore-node binary not built (set KVSTORE_NODE_BIN)")
+        self.certs, self.log, d = certs, certs.path / "log", certs.path
+        with open(self.log, "w") as out:
+            self.process = subprocess.Popen(
+                [str(binary), "--listen-address", "127.0.0.1", "--grpc-port", "0", "--metrics-port", "0",
+                 "--node-id", "n1", "--advertise-host", "127.0.0.1",
+                 "--etcd-endpoints", f"127.0.0.1:{etcd.server_port}", "--tls-ca", str(d / "ca.crt"),
+                 "--tls-cert", str(d / "node.crt"), "--tls-key", str(d / "node.key")],
+                stdout=out, stderr=subprocess.STDOUT,
+                env={**os.environ, "KVCACHE_CLUSTER_NAME": "demo", "KVCACHE_KV_FORWARDING": "off"})
+
+    def __enter__(self):
+        try:
+            ports = _wait(lambda: re.search(r"listening \(grpc=(\d+) metrics=(\d+)", self.log.read_text()))
+            self.grpc, self.metrics = ports[1], ports[2]
+        except BaseException:
+            self.__exit__()
+            raise
+        return self
+
+    def __exit__(self, *failed):
+        self.process.terminate()
+        try:
+            code = self.process.wait(timeout=10)
+        finally:
+            self.process.kill()
+            self.process.wait()
+        assert any(failed) or code == 0
+
+    def connect(self, cert, **options):
+        return Client(f"localhost:{self.grpc}", tls=self.certs.tls(cert), **options)
+
+    def metric(self, pattern):
+        text = urllib.request.urlopen(f"http://127.0.0.1:{self.metrics}/metrics").read().decode()
+        return re.findall(pattern, text, re.M)
+
+    def counts(self):
+        found = self.metric(r'^kvcache_identity_check_requests{api="session",result="(\w+)"} (\d+)$')
+        return {result: int(n) for result, n in found if n != "0"}
+
+    def version(self):
+        return int(self.metric(r"^kvcache_identity_list_version (\d+)$")[0])
+
+
 def test_compares_and_refuses_nothing(etcd, certs):
-    binary = _node_binary()
-    if binary is None:
-        pytest.skip("kvstore-node binary not built (set KVSTORE_NODE_BIN)")
+    certs.make("acme", "acme")
+    certs.make("spiffe", "acme", "DNS:acme", f"URI:{AGENT}")
 
     def a_list(version, *tenants, more=()):
         return {"schema_version": 2, "namespace": "ns", "version": version, "retired": [],
@@ -106,76 +166,75 @@ def test_compares_and_refuses_nothing(etcd, certs):
     other_cluster = {"/kvcache/identities/demo-2/list": a_list(9, ("0af", "acme"))}
     etcd.up = False
     etcd.hold(other_cluster)
-    log = certs / "log"
-    with open(log, "w") as out:
-        node = subprocess.Popen(
-            [str(binary), "--listen-address", "127.0.0.1", "--grpc-port", "0", "--metrics-port", "0",
-             "--node-id", "n1", "--advertise-host", "127.0.0.1",
-             "--etcd-endpoints", f"127.0.0.1:{etcd.server_port}", "--tls-ca", str(certs / "ca.crt"),
-             "--tls-cert", str(certs / "node.crt"), "--tls-key", str(certs / "node.key")],
-            stdout=out, stderr=subprocess.STDOUT,
-            env={**os.environ, "KVCACHE_CLUSTER_NAME": "demo", "KVCACHE_KV_FORWARDING": "off"})
-    try:
-        ports = _wait(lambda: re.search(r"listening \(grpc=(\d+) metrics=(\d+)", log.read_text()))
+    with Node(etcd, certs) as node, node.connect("acme") as client, node.connect("spiffe") as agent:
+        requests = 0
 
-        def metric(pattern):
-            text = urllib.request.urlopen(f"http://127.0.0.1:{ports[2]}/metrics").read().decode()
-            return re.findall(pattern, text, re.M)
+        def two_requests_are(result, client=client):
+            nonlocal requests
+            for _ in range(2):
+                client.append_items("s", [b"x"])
+                requests += 1
+            assert node.counts() == {result: 2}  # so the numbers start again with each list
 
-        def counts():
-            found = metric(r'^kvcache_identity_check_requests{api="session",result="(\w+)"} (\d+)$')
-            return {result: int(n) for result, n in found if n != "0"}
+        def publish(*args, **more):
+            etcd.hold({**other_cluster, LIST: a_list(*args, **more)})
+            _wait(lambda: node.version() == args[0])
 
-        def version():
-            return int(metric(r"^kvcache_identity_list_version (\d+)$")[0])
+        assert node.version() == 0
+        two_requests_are("not_read")
+        etcd.up = True
+        time.sleep(1.5)  # the list of another cluster is not ours
+        assert node.version() == 0 and node.counts() == {"not_read": 2}
 
-        def connect(name):
-            tls = TlsConfig(*((certs / f).read_bytes() for f in ("ca.crt", f"{name}.crt", f"{name}.key")))
-            return Client(f"localhost:{ports[1]}", tls=tls)
+        publish(1)
+        two_requests_are("refused")
+        assert "CN 'acme' would be refused: it is not on the list" in node.log.read_text()
+        publish(2, ("0af", "acme"))  # the old data, bound to the tenant
+        two_requests_are("same")
+        publish(3, ("0af", "0af"))
+        two_requests_are("other_data")
+        assert "CN 'acme' would get the data '0af' of tenant '0af'" in node.log.read_text()
+        publish(4, ("0af", "acme"))  # the same CN, but the certificate has a SPIFFE ID too
+        two_requests_are("cn_only", agent)
+        assert f"'{AGENT}' would be refused: it is not on the list; its CN 'acme' is" in node.log.read_text()
+        publish(5, ("0af", "acme"), more=[{"spiffe_id": AGENT, "kind": "tenant"}])
+        two_requests_are("same", agent)
+        publish(6, ("0af", "acme"))  # withdrawn: that it would be refused is what was asked for
+        two_requests_are("cn_only", agent)
+        publish(7, ("0af", "acme"))
+        two_requests_are("same")
+        etcd.hold(other_cluster)  # an etcd that was replaced says nothing yet
+        time.sleep(1.5)
+        assert node.version() == 7
+        assert len(client.get_items("s")) == requests  # nothing was refused
 
-        with connect("acme") as client, connect("spiffe") as agent:
-            requests = 0
 
-            def two_requests_are(result, client=client):
-                nonlocal requests
-                for _ in range(2):
-                    client.append_items("s", [b"x"])
-                    requests += 1
-                assert counts() == {result: 2}  # so the numbers start again with each list
+SAMPLE = Path(__file__).parents[3] / "operator/internal/controller/testdata/calls.json"
 
-            def publish(*args, **more):
-                etcd.hold({**other_cluster, LIST: a_list(*args, **more)})
-                _wait(lambda: version() == args[0])
 
-            assert version() == 0
-            two_requests_are("not_read")
-            etcd.up = True
-            time.sleep(1.5)  # the list of another cluster is not ours
-            assert version() == 0 and counts() == {"not_read": 2}
-
-            publish(1)
-            two_requests_are("refused")
-            assert "CN 'acme' would be refused: it is not on the list" in log.read_text()
-            publish(2, ("0af", "acme"))  # the old data, bound to the tenant
-            two_requests_are("same")
-            publish(3, ("0af", "0af"))
-            two_requests_are("other_data")
-            assert "CN 'acme' would get the data '0af' of tenant '0af'" in log.read_text()
-            publish(4, ("0af", "acme"))  # the same CN, but the certificate has a SPIFFE ID too
-            two_requests_are("cn_only", agent)
-            assert f"'{AGENT}' would be refused: it is not on the list; its CN 'acme' is" in log.read_text()
-            publish(5, ("0af", "acme"), more=[{"spiffe_id": AGENT, "kind": "tenant"}])
-            two_requests_are("same", agent)
-            publish(6, ("0af", "acme"))  # withdrawn: that it would be refused is what was asked for
-            two_requests_are("cn_only", agent)
-            publish(7, ("0af", "acme"))
-            two_requests_are("same")
-            etcd.hold(other_cluster)  # an etcd that was replaced says nothing yet
-            time.sleep(1.5)
-            assert version() == 7
-            assert len(client.get_items("s")) == requests  # nothing was refused
-        node.terminate()
-        assert node.wait(timeout=10) == 0
-    finally:
-        node.kill()
-        node.wait()
+def test_session_calls_get_what_the_operator_says(etcd, certs):
+    """The operator works out the same calls from the same file."""
+    sample = json.loads(SAMPLE.read_text())
+    calls = [c for c in sample["calls"] if c["api"] == "session"]
+    names = {}
+    for c in calls:
+        who = (c["cn"], *c.get("spiffe_ids", []))
+        if who not in names:
+            names[who] = f"client{len(names)}"
+            certs.make(names[who], c["cn"], *(f"URI:{i}" for i in who[1:]))
+    etcd.hold({LIST: sample["list"]})
+    with Node(etcd, certs) as node:
+        _wait(lambda: node.version() == 1)
+        before = {}
+        for n, c in enumerate(calls):
+            with node.connect(names[(c["cn"], *c.get("spiffe_ids", []))], tenant=c["tenant"]) as client:
+                try:
+                    client.append_items(f"s{n}", [b"x"])
+                    served = True
+                except AgentStateError as e:
+                    assert "certificate" in str(e), c
+                    served = False
+            assert served == (c["today"] is not None), c
+            now = node.counts()
+            assert {k: v - before.get(k, 0) for k, v in now.items() if v != before.get(k, 0)} == {c["result"]: 1}, c
+            before = now
