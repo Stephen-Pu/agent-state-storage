@@ -339,7 +339,9 @@ func (r *KVCacheClusterReconciler) leftover(ctx context.Context, cluster *kvcach
 		if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed || !mounts(&p.Spec) {
 			continue
 		}
-		if o := metav1.GetControllerOf(p); o == nil || !ours[o.UID] {
+		// A StatefulSet takes over a pod of nobody. One that is older than this cluster was not
+		// made for it. One that is younger can still be from another cluster.
+		if o := metav1.GetControllerOf(p); o == nil || !ours[o.UID] || p.CreationTimestamp.Before(&cluster.CreationTimestamp) {
 			return notOwned{"Pod", p}
 		}
 	}

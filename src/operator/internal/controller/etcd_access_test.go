@@ -593,44 +593,69 @@ func TestLeftoversOfADeletedClusterDoNotGetTheNewSecrets(t *testing.T) {
 	}
 }
 
-// Whoever deletes a Secret of a running cluster gets a new one.
-func TestADeletedSecretIsMadeAgainWhileThePodsRun(t *testing.T) {
+// Whoever deletes a Secret of a running cluster gets a new one. But not while a StatefulSet of
+// this cluster has a process of a deleted one as its pod: an earlier operator let it take that.
+func TestADeletedSecretIsMadeAgain(t *testing.T) {
 	ctx := context.Background()
-	c := sampleCluster()
-	c.UID = "uid-b"
-	r, cli := newReconciler(t, c)
-	r.EtcdAccess = &fakeEtcdAccess{}
-	cli = interceptor.NewClient(cli.(client.WithWatch), interceptor.Funcs{
-		Create: func(ctx context.Context, w client.WithWatch, o client.Object, opts ...client.CreateOption) error {
-			o.SetUID(types.UID("made-" + o.GetName()))
-			return w.Create(ctx, o, opts...)
-		}})
-	r.Client = cli
-	reconcileOnce(t, r, c)
-	for _, suffix := range []string{"nodes", "etcd"} {
-		sts := child(t, cli, c, suffix)
-		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: sts.Namespace, Name: sts.Name + "-0", Labels: sts.Spec.Template.Labels,
-			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(sts, appsv1.SchemeGroupVersion.WithKind("StatefulSet"))}},
-			Spec: sts.Spec.Template.Spec, Status: corev1.PodStatus{Phase: corev1.PodRunning}}
-		if sts.UID == "" {
-			t.Fatal("no UID")
+	for _, takenOver := range []string{"", "nodes", "etcd"} {
+		c := sampleCluster()
+		c.UID, c.CreationTimestamp = "uid-b", metav1.NewTime(time.Now().Add(-time.Hour).Truncate(time.Second))
+		r, cli := newReconciler(t, c)
+		r.EtcdAccess = &fakeEtcdAccess{}
+		cli = interceptor.NewClient(cli.(client.WithWatch), interceptor.Funcs{
+			Create: func(ctx context.Context, w client.WithWatch, o client.Object, opts ...client.CreateOption) error {
+				o.SetUID(types.UID("made-" + o.GetName()))
+				return w.Create(ctx, o, opts...)
+			}})
+		r.Client = cli
+		reconcileOnce(t, r, c)
+		var old *corev1.Pod
+		for _, suffix := range []string{"nodes", "etcd"} {
+			sts := child(t, cli, c, suffix)
+			made := c.CreationTimestamp // in the same second at the earliest
+			if suffix == takenOver {
+				made = metav1.NewTime(made.Add(-time.Second))
+			}
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: sts.Namespace, Name: sts.Name + "-0", Labels: sts.Spec.Template.Labels, CreationTimestamp: made,
+				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(sts, appsv1.SchemeGroupVersion.WithKind("StatefulSet"))}},
+				Spec: sts.Spec.Template.Spec, Status: corev1.PodStatus{Phase: corev1.PodRunning}}
+			if err := cli.Create(ctx, pod); err != nil {
+				t.Fatal(err)
+			}
+			if suffix == takenOver {
+				old = pod
+			}
 		}
-		if err := cli.Create(ctx, pod); err != nil {
-			t.Fatal(err)
+		for _, name := range []string{MtlsSecretName(c.Name), EtcdAccessSecretName(c.Name)} {
+			key := client.ObjectKey{Namespace: c.Namespace, Name: name}
+			var s corev1.Secret
+			if err := cli.Get(ctx, key, &s); err != nil {
+				t.Fatal(err)
+			}
+			if err := cli.Delete(ctx, &s); err != nil {
+				t.Fatal(err)
+			}
+			reconcileOnce(t, r, c)
+			err := cli.Get(ctx, key, &s)
+			if takenOver == "" && err != nil || takenOver != "" && !apierrors.IsNotFound(err) {
+				t.Errorf("%q, %s: %v", takenOver, name, err)
+			}
 		}
-	}
-	for _, name := range []string{MtlsSecretName(c.Name), EtcdAccessSecretName(c.Name)} {
-		key := client.ObjectKey{Namespace: c.Namespace, Name: name}
-		var s corev1.Secret
-		if err := cli.Get(ctx, key, &s); err != nil {
-			t.Fatal(err)
+		if old == nil {
+			continue
 		}
-		if err := cli.Delete(ctx, &s); err != nil {
+		ready := meta.FindStatusCondition(liveCluster(t, cli, c).Status.Conditions, "Ready")
+		if ready.Reason != "NotOwned" || !strings.HasPrefix(ready.Message, "Pod "+old.Name+" ") {
+			t.Errorf("%s: %+v", takenOver, ready)
+		}
+		if err := cli.Delete(ctx, old); err != nil {
 			t.Fatal(err)
 		}
 		reconcileOnce(t, r, c)
-		if err := cli.Get(ctx, key, &s); err != nil {
-			t.Errorf("%s: %v", name, err)
+		for _, name := range []string{MtlsSecretName(c.Name), EtcdAccessSecretName(c.Name)} {
+			if err := cli.Get(ctx, client.ObjectKey{Namespace: c.Namespace, Name: name}, &corev1.Secret{}); err != nil {
+				t.Errorf("%s is gone, but %v", old.Name, err)
+			}
 		}
 	}
 }

@@ -631,6 +631,32 @@ kubectl -n <namespace> patch secret <cluster>-mtls --type merge -p '{"metadata":
    "uid":"<metadata.uid of the KVCacheCluster>","controller":true,"blockOwnerDeletion":true}]}}'
 ```
 
+**An earlier operator did not wait.** If it made a cluster again while pods of the deleted one were
+still running, those may have its credentials. A pod that was left behind with `--cascade=orphan`
+may even be one of its nodes now, and an upgrade does not change that. A pod that is older than
+its cluster is from the deleted one. A younger one can be, too, so also think of how the cluster
+was made:
+
+```bash
+kubectl -n <namespace> get kvcachecluster <cluster> -o jsonpath='{.metadata.creationTimestamp}{"\n"}'
+kubectl -n <namespace> get pods -l kvcache.io/cluster=<cluster> -o custom-columns=POD:.metadata.name,CREATED:.metadata.creationTimestamp
+```
+
+To renew the credentials, first delete those pods and wait until they have ended. Meanwhile the
+operator makes no new Secret. The next steps interrupt the service, and all clients need new
+certificates after them:
+
+```bash
+kubectl -n <namespace> delete secret <cluster>-mtls <cluster>-etcd-access
+kubectl -n <namespace> delete statefulset <cluster>-etcd
+kubectl -n <namespace> delete pvc etcd-data-tls-<cluster>-etcd-0      # one for each replica of etcd
+kubectl -n <namespace> wait kvcachecluster/<cluster> --for=condition=EtcdAccessControl --timeout=5m
+kubectl -n <namespace> rollout restart statefulset/<cluster>-nodes
+```
+
+The new etcd is empty, and the operator writes the tenants again. The sessions stay, since they
+are on the volumes of the nodes. The cached KV and the marks of `kvctl drain` are lost.
+
 ### Clusters created by an older operator
 
 Apply the new CRD before you start the new operator. Existing clusters keep
