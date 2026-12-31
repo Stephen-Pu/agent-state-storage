@@ -145,6 +145,7 @@ type tenantRules struct {
 
 	fromStart bool  // no node has ever let in anybody else (tenant_record.go)
 	volumes   int64 // goes up with each takeover of volumes from other clusters
+	takenOver []string
 }
 
 // approvedIdentity is false for an entry with two names. A node lets in a certificate
@@ -433,7 +434,10 @@ func (r tenantRules) needsApproval(data string, who tenantRef, old retiredData) 
 	}
 	if r.volumes != 0 {
 		volumes = fmt.Sprintf(", volumesVersion: %d", r.volumes)
-		note += ". Volumes of another cluster were taken over: see whose data has this name there"
+		note += ". See whose data has this name on the volumes of another cluster"
+		if len(r.takenOver) > 0 {
+			note += ": " + strings.Join(shorten(r.takenOver), ", ")
+		}
 	}
 	return fmt.Sprintf("needs an approval in spec.tenantData.approvals of the KVCacheCluster: "+
 		"{dataName: %q, tenantUID: %s, %srecordID: %s%s}%s", data, who.UID, from, r.record, volumes, note)

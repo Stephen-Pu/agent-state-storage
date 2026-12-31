@@ -282,7 +282,7 @@ func (r *TenantListReconciler) write(ctx context.Context, etcd TenantListKey, cl
 		return tenantList{}, nil, err
 	}
 	rules := tenantRules{record: string(record.UID), identities: cluster.Spec.TenantIdentities, nodes: nodes,
-		fromStart: isFromStart(record, cluster), volumes: volumes}
+		fromStart: isFromStart(record, cluster), volumes: volumes, takenOver: volumesTakenOver(record)}
 	if cluster.Spec.TenantData != nil {
 		rules.approvals = cluster.Spec.TenantData.Approvals
 	}

@@ -289,7 +289,8 @@ func TestAnApprovalAndATakeoverDoNotMeet(t *testing.T) {
 	const theirs = "acme"
 	type hooks struct {
 		beforeRecord func(*corev1.ConfigMap) // before the record is written
-		claimErr     error                   // for a write of the claim
+		beforeClaim  func()                  // before the claim is written
+		claimErr     error                   // for that
 	}
 	start := func(t *testing.T) (*KVCacheClusterReconciler, *listTest, *hooks) {
 		r, l := newClusterTest(t, listedAs("a", "1", ""), listedAs("b", "2", ""))
@@ -301,8 +302,14 @@ func TestAnApprovalAndATakeoverDoNotMeet(t *testing.T) {
 					h.beforeRecord = nil // what it does itself is not held up
 					f(cm)
 				}
-				if _, ok := o.(*corev1.PersistentVolumeClaim); ok && h.claimErr != nil {
-					return h.claimErr
+				if _, ok := o.(*corev1.PersistentVolumeClaim); ok {
+					if f := h.beforeClaim; f != nil {
+						h.beforeClaim = nil
+						f()
+					}
+					if h.claimErr != nil {
+						return h.claimErr
+					}
 				}
 				return w.Update(ctx, o, opts...)
 			}})
@@ -434,6 +441,47 @@ func TestAnApprovalAndATakeoverDoNotMeet(t *testing.T) {
 		both(t, r, l)
 		expect(t, l, "again", taken)
 		l.expect("again", "a", "DataBound", "False", 2, "volumesVersion: 2}")
+		if got := recordOf(t, l.cli).Data["volumesTakenOver"]; got != "agent-state-demo-nodes-2 claim-2\n" {
+			t.Errorf("the record has the volumes %q", got)
+		}
+	})
+	// Whoever approves something with the new number has to know which volume it is about,
+	// also when the claim does not say yet that it is ours.
+	t.Run("approved between the number and the claim", func(t *testing.T) {
+		r, l, h := start(t)
+		take(l)
+		ask(l)
+		seen := false
+		h.beforeClaim = func() {
+			seen = true
+			if _, err := l.reconcile(); err != nil {
+				t.Error(err)
+			}
+			expect(t, l, "in between", "2 nodes, volume of uid-other, a has own data")
+			l.expect("in between", "a", "DataBound", "False", 2, "volumesVersion: 1}")
+			l.expect("in between", "a", "DataBound", "False", 2, "volumes of another cluster: agent-state-demo-nodes-2.")
+		}
+		if err := try(r, l); err != nil || !seen {
+			t.Fatal(err, seen)
+		}
+		expect(t, l, "taken over", taken)
+
+		// The next two are there as well, and the first one is not forgotten.
+		for i := 3; i < 5; i++ {
+			if err := l.cli.Create(context.Background(), claim(i, "uid-other")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		take(l)
+		l.editCluster(func(s *kvcachev1alpha1.KVCacheClusterSpec) {
+			third := s.AgentState.Takeover.Volumes[0]
+			fourth := third
+			third.ClaimUID, fourth.ClaimUID = "claim-3", "claim-4"
+			s.NodeReplicas, s.AgentState.Takeover.Volumes = 5, []kvcachev1alpha1.AgentStateVolume{third, fourth}
+		})
+		both(t, r, l)
+		l.expect("the next two", "a", "DataBound", "False", 2,
+			"volumes of another cluster: agent-state-demo-nodes-2, agent-state-demo-nodes-3, agent-state-demo-nodes-4.")
 	})
 	t.Run("a tenant comes back to its name", func(t *testing.T) {
 		r, l, _ := start(t)

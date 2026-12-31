@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"maps"
@@ -37,7 +38,20 @@ const (
 	notStarted   = "no"
 
 	volumesVersionKey = "volumesVersion"
+	// All that were taken over, one in a line: the name of the claim and its UID. It gets
+	// there together with the version, so nobody can see the one without the other.
+	takenOverKey = "volumesTakenOver"
 )
+
+// volumesTakenOver returns the names of the claims.
+func volumesTakenOver(record *corev1.ConfigMap) (names []string) {
+	for _, line := range strings.Split(record.Data[takenOverKey], "\n") {
+		if name, _, _ := strings.Cut(line, " "); name != "" && !slices.Contains(names, name) {
+			names = append(names, name)
+		}
+	}
+	return names
+}
 
 // volumesVersion is 0 as long as nothing was taken over.
 func volumesVersion(record *corev1.ConfigMap) (int64, error) {
@@ -53,15 +67,23 @@ func volumesVersion(record *corev1.ConfigMap) (int64, error) {
 }
 
 // otherVolumes writes down that there can be data now that no approval knew, before that is
-// so. The version is higher than `least`. It fails if the record, like the list in it, was
-// changed since it was read.
-func otherVolumes(ctx context.Context, c client.Client, record *corev1.ConfigMap, least int64) (*corev1.ConfigMap, error) {
+// so. The version is higher than `least`, and `claims` are those that come now, if that is
+// known. It fails if the record, like the list in it, was changed since it was read.
+func otherVolumes(ctx context.Context, c client.Client, record *corev1.ConfigMap, least int64,
+	claims ...*corev1.PersistentVolumeClaim) (*corev1.ConfigMap, error) {
 	version, err := volumesVersion(record)
 	if err != nil {
 		return record, err
 	}
-	return changeRecord(ctx, c, record, map[string]string{
-		fromStartKey: notStarted, volumesVersionKey: strconv.FormatInt(max(version, least)+1, 10)})
+	values := map[string]string{fromStartKey: notStarted, volumesVersionKey: strconv.FormatInt(max(version, least)+1, 10)}
+	for _, claim := range claims {
+		all, line := cmp.Or(values[takenOverKey], record.Data[takenOverKey]), claim.Name+" "+string(claim.UID)+"\n"
+		if !strings.Contains(all, line) { // it is there if the operator was interrupted
+			all += line
+		}
+		values[takenOverKey] = all
+	}
+	return changeRecord(ctx, c, record, values)
 }
 
 func isFromStart(record *corev1.ConfigMap, cluster *kvcachev1alpha1.KVCacheCluster) bool {

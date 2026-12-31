@@ -160,7 +160,7 @@ func (r *KVCacheClusterReconciler) ownAgentStateVolumes(
 			return c, errTakeoverChanged
 		}
 		if i == 0 {
-			if _, err := otherVolumes(ctx, r.Client, tenants, 0); err != nil {
+			if _, err := otherVolumes(ctx, r.Client, tenants, 0, confirmed...); err != nil {
 				return c, err
 			}
 		}

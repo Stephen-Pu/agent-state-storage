@@ -108,7 +108,8 @@ spec:
 - **After a [takeover of volumes](#volumes-of-an-earlier-cluster), approvals of data from
   before do not count any more,** unless the tenant has the data already: the name can be on
   the volumes, with data of somebody else. The number `volumesVersion` in the ConfigMap goes
-  up, and the message says which one an approval needs now. A tenant that goes back to a name
+  up. The message says which one an approval needs now, and which volumes to look at; the
+  ConfigMap has all of them in `volumesTakenOver`, also one that is just being taken over. A tenant that goes back to a name
   that it gave up before the takeover needs one as well.
 - **All values must match, and an entry has one name:** a `spiffeID` or a `cn`. An entry
   of `allowedIdentities` with both is left out until you write two, and each needs its own
