@@ -32,13 +32,14 @@ std::string Key(const std::vector<std::string>& parts) {
 
 }  // namespace
 
-IdentityCheck::IdentityCheck(const MtlsRegistry* list, std::function<void(const std::string&)> log)
+IdentityCheck::IdentityCheck(const MtlsRegistry* list, std::function<void(const std::string&)> log, bool in_force)
     : list_(list),
       log_(std::move(log)),
+      in_force_(in_force),
       requests_(metrics::Registry::Default().GetOrCreateGauge(
           "kvcache_identity_check_requests",
           "Requests since the list of tenants last changed, by what would happen if only that list "
-          "counted. Nothing is refused.",
+          "counted, compared with what happens if it does not.",
           kLabels)),
       version_(metrics::Registry::Default().GetOrCreateGauge(
           "kvcache_identity_list_version",
@@ -87,37 +88,44 @@ const char* IdentityCheck::Name(Api api) { return kApiNames[static_cast<std::siz
 
 IdentityCheck::Judged IdentityCheck::Judge(const CertInfo& cert, const std::string& named,
                                            const std::optional<std::string>& used, Form form) const {
-    Judged     j;
-    bool       cn_listed = false;
-    const auto id        = list_->ResolveCert(cert, &j.list, &cn_listed);
-    if (j.list.replaced == 0) {
-        j.result = Result::kNotRead;
-    } else if (!id && cn_listed) {
-        j.result = Result::kCnOnly;
-        j.what   = "would be refused: it is not on the list; its CN " + Quoted(cert.cn) +
-                 " is, but counts only without a SPIFFE ID";
-    } else if (!id) {
-        j.result = Result::kRefused;
-        j.what   = "would be refused: it is not on the list";
-    } else if (id->tenant.empty()) {
-        j.result = Result::kRefused;
-        j.what   = "would be refused: it is listed for more than one tenant";
-    } else {
-        const auto formed = [&](const std::string& name) { return form ? form(name) : name; };
-        const std::string data = formed(id->data);
-        if (!named.empty() && named != data && named != formed(id->tenant)) {
+    using Answer = ByList::Answer;
+    Judged       j;
+    const ByList d = DecideByList(*list_, cert, named, form);
+    j.list         = d.list;
+    const std::string refused = in_force_ ? "is refused: " : "would be refused: ";
+    switch (d.answer) {
+        case Answer::kNotRead:
+            j.result = Result::kNotRead;
+            break;
+        case Answer::kCnOnly:
+            j.result = Result::kCnOnly;
+            j.what   = refused + "it is not on the list; its CN " + Quoted(cert.cn) +
+                     " is, but counts only without a SPIFFE ID";
+            break;
+        case Answer::kNotListed:
             j.result = Result::kRefused;
-            j.what   = "would be refused: it is listed for tenant " + Quoted(id->tenant) +
-                     " with the data " + Quoted(id->data) + ", and the request names " + Quoted(named);
-        } else if (used != data) {
+            j.what   = refused + "it is not on the list";
+            break;
+        case Answer::kSeveralTenants:
+            j.result = Result::kRefused;
+            j.what   = refused + "it is listed for more than one tenant";
+            break;
+        case Answer::kOtherTenant:
+            j.result = Result::kRefused;
+            j.what   = refused + "it is listed for tenant " + Quoted(d.tenant) +
+                     " with the data " + Quoted(d.data) + ", and the request names " + Quoted(named);
+            break;
+        case Answer::kAllowed:
+            if (used == (form ? form(d.data) : d.data)) break;
             j.result = used ? Result::kOtherData : Result::kNewAccess;
+            if (in_force_) break;
             j.what   = std::string(used ? "" : "is refused today, and ") + "would get the data " +
-                     Quoted(id->data) + " of tenant " + Quoted(id->tenant);
-        }
+                     Quoted(d.data) + " of tenant " + Quoted(d.tenant);
+            break;
     }
     if (!used && (j.result == Result::kRefused || j.result == Result::kCnOnly)) {
         j.result = Result::kStillRefused;
-        j.what.clear();
+        if (!in_force_) j.what.clear();
     }
     return j;
 }
@@ -188,7 +196,7 @@ void IdentityCheck::LogOnce(Api api, const CertInfo& cert, const std::string& na
     }
     log_("identity check (" + std::string(Name(api)) + "): " +
          (cert.spiffe_id ? Quoted(*cert.spiffe_id) : "CN " + Quoted(cert.cn)) + " " + what +
-         (used ? ". Today it gets the data " + Quoted(*used) : ""));
+         (used && !in_force_ ? ". Today it gets the data " + Quoted(*used) : ""));
 }
 
 }  // namespace kvcache::node::security

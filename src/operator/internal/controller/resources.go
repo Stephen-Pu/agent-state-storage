@@ -9,6 +9,7 @@ package controller
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -241,6 +242,10 @@ func DesiredStatefulSet(cluster *kvcachev1alpha1.KVCacheCluster, agentStateOnVol
 	}
 	if v := cluster.Spec.NixlBackend; v != "" {
 		container.Env = append(container.Env, corev1.EnvVar{Name: "KVCACHE_NIXL_BACKEND", Value: v})
+	}
+	if v := cluster.Spec.TenantListMaxAgeSeconds; v != nil {
+		container.Env = append(container.Env,
+			corev1.EnvVar{Name: "KVCACHE_TENANT_LIST_MAX_AGE_SECONDS", Value: strconv.Itoa(int(*v))})
 	}
 	mtlsVol, mtlsMount := MtlsVolume(cluster)
 	container.VolumeMounts = append(container.VolumeMounts, mtlsMount)

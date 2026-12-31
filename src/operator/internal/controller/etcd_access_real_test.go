@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"reflect"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -110,10 +112,16 @@ type securedEtcd struct {
 	address string
 }
 
-func startSecuredEtcd(t *testing.T) securedEtcd {
+func startSecuredEtcd(t *testing.T, change ...func(*kvcachev1alpha1.KVCacheClusterSpec)) securedEtcd {
 	t.Helper()
 	c := sampleCluster()
+	c.UID = "uid-demo"
+	for _, f := range change {
+		f(&c.Spec)
+	}
 	r, cli := newReconciler(t, c)
+	cli = withUIDs(cli)
+	r.Client = cli
 	reconcileOnce(t, r, c)
 	secret := accessSecret(t, cli, c)
 	return securedEtcd{c, secret, cli, startEtcd(t, secret)}
@@ -137,9 +145,9 @@ func (e securedEtcd) publish() error {
 	list, err := (&EtcdTenantLists{K8s: e.k8s}).Open(ctx, e.cluster)
 	if err == nil {
 		defer list.Close()
-		var revision int64
-		if _, revision, err = list.Get(ctx); err == nil {
-			_, err = list.Put(ctx, "{}", revision)
+		var live publishedKeys
+		if live, err = list.Get(ctx); err == nil {
+			_, err = list.Put(ctx, live, "{}", "")
 		}
 	}
 	return errors.Join((&EtcdTenantPublisher{K8s: e.k8s}).Publish(ctx, e.cluster, testTenant(e.cluster)), err)
@@ -150,14 +158,15 @@ func TestRealEtcdEachUserWritesItsOwnKeys(t *testing.T) {
 	e.setUp(t)
 
 	keys := []string{"/kvcache/nodes/n1", "/kvcache/sketches/n1", "/kvcache/cluster/view", "/kvcache/drain/n1",
-		"/kvcache/tenants/demo/t", "/kvcache/identities/demo/t/i", "/kvcache/identity-checks/demo/n/i", "/cp/leader/1", etcdSetUpKey, "/other"}
+		"/kvcache/tenants/demo/t", "/kvcache/identities/demo/t/i", "/kvcache/identity-checks/demo/n/i",
+		"/kvcache/identity-questions/demo/i", "/kvcache/identities/demo/answers", "/cp/leader/1", etcdSetUpKey, "/other"}
 	for user, want := range map[string][2]string{ // which of the keys it can read and write
-		"node":          {"rrrrrrr---", "ww----w---"},
-		"control-plane": {"rrrrrrrr--", "w-w----w--"},
-		"kvctl":         {"rrrrrrr---", "---w------"},
-		"agent":         {"--r-------", "----------"},
-		"":              {"----------", "----------"},
-		"root":          {"rrrrrrrrrr", "wwwwwwwwww"},
+		"node":          {"rrrrrrrrr---", "ww----ww----"},
+		"control-plane": {"rrrrrrrrrr--", "w-w------w--"},
+		"kvctl":         {"rrrrrrrrr---", "---w--------"},
+		"agent":         {"--r---------", "------------"},
+		"":              {"------------", "------------"},
+		"root":          {"rrrrrrrrrrrr", "wwwwwwwwwwww"},
 	} {
 		cli, read, write := as(t, e.cluster, e.secret, user), "", ""
 		try := func(err error, yes string) string {
@@ -352,7 +361,7 @@ func TestRealEtcdTenantList(t *testing.T) {
 	e.setUp(t)
 	root := as(t, e.cluster, e.secret, "root")
 	// What older operators wrote, and what belongs to others.
-	mine := []string{"/kvcache/identities/demo/" + id1 + "/a", "/kvcache/identities/demo/list/a", "/kvcache/identities/demo/z"}
+	mine := []string{"/kvcache/identities/demo/" + id1 + "/a", "/kvcache/identities/demo/b/a", "/kvcache/identities/demo/list/a", "/kvcache/identities/demo/z"}
 	others := []string{"/kvcache/identities/demo", "/kvcache/identities/demo-2/list", "/kvcache/identities/dem/list",
 		"/kvcache/identities/demo0", "/kvcache/tenants/demo/" + id1}
 	for _, k := range append(append([]string{}, mine...), others...) {
@@ -369,7 +378,7 @@ func TestRealEtcdTenantList(t *testing.T) {
 		var got []string
 		for _, kv := range resp.Kvs {
 			s := string(kv.Key)
-			if s == TenantListEtcdKey("demo") {
+			if s == TenantListEtcdKey("demo") || s == tenantListAnswersKey("demo") {
 				s += "=" + string(kv.Value)
 			}
 			got = append(got, s)
@@ -385,30 +394,74 @@ func TestRealEtcdTenantList(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer list.Close()
-	if body, rev, err := list.Get(ctx); body != "" || rev != 0 || err != nil {
-		t.Errorf("no list: %q, %d, %v", body, rev, err)
+	none, err := list.Get(ctx)
+	if none != (publishedKeys{}) || err != nil {
+		t.Errorf("no list: %+v, %v", none, err)
 	}
-	if _, err := list.Put(ctx, "wrong", 5); !errors.Is(err, errTenantListChanged) {
+	if _, err := list.Put(ctx, publishedKeys{revision: 5}, "wrong", "wrong"); !errors.Is(err, errTenantListChanged) {
 		t.Errorf("a revision that the key does not have: %v", err)
 	}
 	holds("refused", append(append([]string{}, mine...), others...)...)
 
-	first, err := list.Put(ctx, "one", 0)
+	first, err := list.Put(ctx, none, "one", "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	holds("written", append([]string{TenantListEtcdKey("demo") + "=one"}, others...)...)
-	second, err := list.Put(ctx, "two", first)
+	answers := "/kvcache/identities/demo/answers"
+	second, err := list.Put(ctx, first, "two", "for two")
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, old := range []int64{0, first} {
-		if _, err := list.Put(ctx, "wrong", old); !errors.Is(err, errTenantListChanged) {
-			t.Errorf("an old revision: %v", err)
+	holds("with answers", append([]string{TenantListEtcdKey("demo") + "=two", answers + "=for two"}, others...)...)
+	for _, old := range []publishedKeys{none, first} {
+		for _, body := range []string{"wrong", old.list} { // also if only the answers are new
+			if _, err := list.Put(ctx, old, body, "wrong"); !errors.Is(err, errTenantListChanged) {
+				t.Errorf("an old revision: %v", err)
+			}
 		}
 	}
-	if body, rev, err := list.Get(ctx); body != "two" || rev != second || err != nil {
-		t.Errorf("%q, %d, %v; want two, %d", body, rev, err, second)
+	for _, want := range []publishedKeys{second, {"two", "more", second.revision}, {"three", "more", 0}} {
+		more := want.answers
+		if want.list == "three" {
+			more = "" // the old ones stay
+		}
+		got, err := list.Put(ctx, second, want.list, more)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want.revision == 0 {
+			want.revision = got.revision
+		}
+		if there, err := list.Get(ctx); got != want || there != want || err != nil {
+			t.Errorf("%+v, then %+v, %v; want %+v", got, there, err, want)
+		}
+		second = got
+	}
+
+	node := as(t, e.cluster, e.secret, "node")
+	earlier, err := node.Put(ctx, "/kvcache/identity-questions/demo/p1", `{"node":"n","question":"q0"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, kv := range [][2]string{{"demo/p1", `{"node":"n","question":"q1","only_listed":true,"list":7,"first":4}`}, {"demo/p2", `{"node":"n"}`}, {"demo/p3", "x"},
+		{"demo/p4", `{"question":"` + strings.Repeat("q", 200) + `"}`}, {"demo/" + strings.Repeat("p", 200), `{"question":"q"}`},
+		{"demo-2/p5", `{"question":"q5"}`}} {
+		if _, err := node.Put(ctx, "/kvcache/identity-questions/"+kv[0], kv[1]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := node.Put(ctx, "/kvcache/nodes/n", "x"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := list.Questions(ctx)
+	if err != nil || len(got.Processes) != 1 || got.Processes[0].created != earlier.Header.Revision {
+		t.Fatalf("the questions are %+v, %v", got, err)
+	}
+	got.Processes[0].created = 0
+	want := askingNodes{[]askingProcess{{Node: "n", Question: "q1", OnlyListed: true, List: 7, First: 4, id: "p1"}}, map[string]bool{"n": true}}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("the questions are %+v, want %+v", got, want)
 	}
 }
 
@@ -444,7 +497,8 @@ func TestRealEtcdNodeAndControlPlaneRegister(t *testing.T) {
 		}
 		cmd := exec.Command(bin, args...)
 		cmd.Env = append(os.Environ(), "KVCACHE_ETCD_CA="+dir+"/ca.crt", "KVCACHE_ETCD_USER="+user,
-			"KVCACHE_ETCD_PASSWORD_FILE="+dir+"/password", "KVCACHE_CLUSTER_NAME="+e.cluster.Name)
+			"KVCACHE_ETCD_PASSWORD_FILE="+dir+"/password", "KVCACHE_CLUSTER_NAME="+e.cluster.Name,
+			"KVCACHE_TENANT_LIST_MAX_AGE_SECONDS=3")
 		cmd.Stdout, cmd.Stderr = out, out
 		if err := cmd.Start(); err != nil {
 			t.Fatal(err)
@@ -486,26 +540,30 @@ func TestRealEtcdNodeAndControlPlaneRegister(t *testing.T) {
 		t.Fatal("the node is not in the view")
 		return 0
 	}
-	// The version of the list that the node counts with, from its metrics port.
-	version := regexp.MustCompile(`(?m)^kvcache_identity_list_version (\d+)$`)
+	metric := func(name string) string { // "" if the node does not answer
+		port := regexp.MustCompile(`listening \(grpc=\d+ metrics=(\d+)`).FindStringSubmatch(nodeLog())
+		if port == nil {
+			return ""
+		}
+		resp, err := http.Get("http://127.0.0.1:" + port[1] + "/metrics")
+		if err != nil {
+			return ""
+		}
+		defer resp.Body.Close()
+		text, _ := io.ReadAll(resp.Body)
+		m := regexp.MustCompile(`(?m)^` + name + ` (\S+)$`).FindSubmatch(text)
+		if m == nil {
+			return ""
+		}
+		return string(m[1])
+	}
+	// The version of the list that the node counts with.
 	nodeHas := func(when, want string) {
 		t.Helper()
 		got := ""
 		for end := time.Now().Add(20 * time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
-			port := regexp.MustCompile(`listening \(grpc=\d+ metrics=(\d+)`).FindStringSubmatch(nodeLog())
-			if port == nil {
-				continue
-			}
-			resp, err := http.Get("http://127.0.0.1:" + port[1] + "/metrics")
-			if err != nil {
-				continue
-			}
-			text, _ := io.ReadAll(resp.Body)
-			resp.Body.Close()
-			if m := version.FindSubmatch(text); m != nil {
-				if got = string(m[1]); got == want {
-					return
-				}
+			if got = metric("kvcache_identity_list_version"); got == want {
+				return
 			}
 		}
 		t.Fatalf("%s: the node has version %q of the list, want %s", when, got, want)
@@ -525,6 +583,40 @@ func TestRealEtcdNodeAndControlPlaneRegister(t *testing.T) {
 	l.edit("a", func(s *kvcachev1alpha1.KVCacheTenantSpec) { s.AllowedIdentities = nil })
 	l.must()
 	nodeHas("the second list", "2")
+
+	// Nobody has answered the node so far. Then the operator does, for twice the limit
+	// of the node, and then it stops. etcd is there all the time.
+	age := func() float64 {
+		n, err := strconv.ParseFloat(metric("kvcache_identity_list_age_seconds"), 64)
+		if err != nil {
+			t.Error(err)
+		}
+		return n
+	}
+	if got := age(); !math.IsInf(got, 1) {
+		t.Errorf("without an answer the list is %v s old", got)
+	}
+	l.editCluster(func(s *kvcachev1alpha1.KVCacheClusterSpec) { s.TenantListMaxAgeSeconds = seconds(10) })
+	oldest := math.Inf(1)
+	for start := time.Now(); time.Since(start) < 7*time.Second; time.Sleep(200 * time.Millisecond) {
+		if res, err := l.reconcile(); err != nil || res.RequeueAfter > time.Second {
+			t.Fatalf("%+v, %v", res, err)
+		}
+		switch got := age(); {
+		case time.Since(start) < time.Second:
+			oldest = 0
+		case got > oldest:
+			oldest = got
+		}
+	}
+	if oldest >= 3 { // then it would not count any more
+		t.Errorf("the list was %v s old although the operator answered", oldest)
+	}
+	time.Sleep(1500 * time.Millisecond)
+	if one := age(); one < 1.4 {
+		t.Errorf("the list is %v s old although nobody answers", one)
+	}
+	l.editCluster(func(s *kvcachev1alpha1.KVCacheClusterSpec) { s.TenantListMaxAgeSeconds = nil })
 
 	// The node says so as well, and that it has ended.
 	reported := func(state string) *metav1.Condition {

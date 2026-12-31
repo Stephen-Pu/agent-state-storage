@@ -5,6 +5,7 @@
 #include <functional>
 #include <vector>
 
+#include "grpc/refusal.h"
 #include "security/identity_check.h"
 #include "security/mtls.h"
 
@@ -85,6 +86,7 @@ Status AgentStateServiceImpl::ResolveTenant(Ctx* ctx, const std::string& request
             identity_check_->Record(security::IdentityCheck::Api::kSession, cert, requested,
                                     refused ? std::nullopt : from_cert);
         }
+        if (gate_) return ByList(ctx, requested, tenant);
         if (!from_cert || from_cert->empty()) {
             return {StatusCode::UNAUTHENTICATED, "client certificate carries no tenant identity"};
         }
@@ -95,8 +97,25 @@ Status AgentStateServiceImpl::ResolveTenant(Ctx* ctx, const std::string& request
         *tenant = *from_cert;
         return Status::OK;
     }
+    if (gate_) return ByList(ctx, requested, tenant);
     if (requested.empty()) return Invalid("tenant is required");
     *tenant = requested;
+    return Status::OK;
+}
+
+Status AgentStateServiceImpl::ByList(Ctx* ctx, const std::string& requested, std::string* tenant) const {
+    auto d = gate_->Decide(ClientCertInfo(ctx), requested);
+    if (auto st = grpc_server::Refusal(d); !st.ok()) return st;
+    *tenant = std::move(d.data);
+    return Status::OK;
+}
+
+Status AgentStateServiceImpl::MayGoOn(Ctx* ctx, const std::string& requested,
+                                      const std::string& tenant) const {
+    if (!gate_) return Status::OK;
+    std::string now;
+    if (auto st = ByList(ctx, requested, &now); !st.ok()) return st;
+    if (now != tenant) return {StatusCode::ABORTED, "the tenant got other data during this call"};
     return Status::OK;
 }
 
@@ -321,7 +340,8 @@ Status AgentStateServiceImpl::PutBlob(Ctx* ctx, ::grpc::ServerReader<asv1::PutBl
     asv1::PutBlobChunk chunk;
     if (!reader->Read(&chunk)) return Invalid("empty blob stream");
     std::string tenant;
-    if (auto st = ResolveTenant(ctx, chunk.tenant(), &tenant); !st.ok()) return st;
+    const std::string requested = chunk.tenant();
+    if (auto st = ResolveTenant(ctx, requested, &tenant); !st.ok()) return st;
     if (chunk.name().empty()) return Invalid("blob name is required");
     std::string err;
     auto w = blobs_->Create(tenant, chunk.name(), &err);
@@ -335,6 +355,7 @@ Status AgentStateServiceImpl::PutBlob(Ctx* ctx, ::grpc::ServerReader<asv1::PutBl
         size += chunk.data().size();
     } while (reader->Read(&chunk));
     if (ctx->IsCancelled()) return {StatusCode::CANCELLED, "client cancelled the upload"};
+    if (auto st = MayGoOn(ctx, requested, tenant); !st.ok()) return st;
     if (!w->Commit(&err)) return Internal("commit blob", err);
     resp->set_size(size);
     return Status::OK;
@@ -347,13 +368,17 @@ Status AgentStateServiceImpl::GetBlob(Ctx* ctx, const asv1::GetBlobRequest* req,
     if (req->name().empty()) return Invalid("blob name is required");
     std::string err;
     asv1::BlobChunk chunk;
+    Status          may = Status::OK;
     const bool ok = blobs_->Read(
         tenant, req->name(),
         [&](const char* p, std::size_t n) {
+            may = MayGoOn(ctx, req->tenant(), tenant);
+            if (!may.ok()) return false;
             chunk.set_data(p, n);
             return writer->Write(chunk);
         },
         &err);
+    if (!may.ok()) return may;
     if (!ok) {
         if (err.empty()) return {StatusCode::NOT_FOUND, "no such blob"};
         return Internal("read blob", err);

@@ -51,6 +51,16 @@ type KVCacheClusterSpec struct {
 	// it is here and in allowedIdentities of the tenant.
 	TenantIdentities []TenantIdentityApproval `json:"tenantIdentities,omitempty"`
 
+	// Whom the nodes let in.
+	TenantAccess *TenantAccessSpec `json:"tenantAccess,omitempty"`
+
+	// How long a node goes by its list of tenants after the operator last said that
+	// it is the current one. Default: for good. OnlyListed needs it. Otherwise the nodes
+	// only measure the age (kvcache_identity_list_age_seconds). A change restarts them.
+	// +kubebuilder:validation:Minimum=10
+	// +kubebuilder:validation:Maximum=86400
+	TenantListMaxAgeSeconds *int32 `json:"tenantListMaxAgeSeconds,omitempty"`
+
 	// The calls that clients of this cluster make. The condition ExpectedCallsKept and
 	// the ConfigMap <cluster>-expected-calls say what would happen to them if only the
 	// list of tenants counted.
@@ -62,6 +72,25 @@ type KVCacheClusterSpec struct {
 
 	// Extra resource requests / limits applied to node pods.
 	NodeResources corev1.ResourceRequirements `json:"nodeResources,omitempty"`
+}
+
+// Modes of TenantAccessSpec.
+const (
+	AnyCertificate = "AnyCertificate"
+	OnlyListed     = "OnlyListed"
+)
+
+// TenantAccessSpec says whom the nodes let in. A change restarts them one by one.
+type TenantAccessSpec struct {
+	// AnyCertificate, the default: whoever has a certificate from the CA of the
+	// cluster, for the tenant that the certificate names. OnlyListed: only whom the
+	// list of tenants names. The condition OnlyListedTenants says how far that is.
+	// +kubebuilder:validation:Enum=AnyCertificate;OnlyListed
+	Mode string `json:"mode"`
+	// The nodes of a cluster that has run without OnlyListed change to it when
+	// ExpectedCallsKept and ExpectedCallsCompared are true. If there is nobody whose
+	// calls could be listed, write here why, and they do not wait for that.
+	WithoutExpectedCalls string `json:"withoutExpectedCalls,omitempty"`
 }
 
 // AgentStateSpec configures the volume for agent session state: conversation
@@ -98,6 +127,16 @@ type AgentStateVolume struct {
 	// The KVCacheCluster that the claim is recorded for. Empty when the claim
 	// has no such record.
 	FromClusterUID types.UID `json:"fromClusterUID,omitempty"`
+	// A tenant reads what is on the volume under the name of its data. So this is
+	// needed when the cluster has tenants, and again after a change of their list.
+	ComparedWith *TenantListVersion `json:"comparedWith,omitempty"`
+}
+
+// TenantListVersion names a version of the list of tenants.
+type TenantListVersion struct {
+	// metadata.uid of the ConfigMap <cluster>-tenants.
+	RecordID    string `json:"recordID"`
+	ListVersion int64  `json:"listVersion"`
 }
 
 // TenantDataSpec is about who owns stored data. It is here and not in the
@@ -123,6 +162,10 @@ type TenantDataApproval struct {
 	// metadata.uid of the ConfigMap <cluster>-tenants, the record of who owns
 	// what. If it gets lost, the approvals do not count for the next one.
 	RecordID string `json:"recordID"`
+	// Goes up when volumes of another cluster are taken over: they can have data with
+	// this name. So an approval from before that does not count any more, unless the
+	// tenant has the data already.
+	VolumesVersion int64 `json:"volumesVersion,omitempty"`
 }
 
 // TenantIdentityApproval is an entry of allowedIdentities, all of it, with the

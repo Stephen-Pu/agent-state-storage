@@ -72,7 +72,7 @@ func newReconciler(t *testing.T, objs ...client.Object) (*KVCacheClusterReconcil
 	scheme := newScheme(t)
 	cli := fake.NewClientBuilder().
 		WithScheme(scheme).
-		WithStatusSubresource(&kvcachev1alpha1.KVCacheCluster{}).
+		WithStatusSubresource(&kvcachev1alpha1.KVCacheCluster{}, &kvcachev1alpha1.KVCacheTenant{}).
 		WithObjects(objs...).
 		Build()
 	return &KVCacheClusterReconciler{Client: cli, Scheme: scheme}, cli

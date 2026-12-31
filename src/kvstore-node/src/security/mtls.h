@@ -18,6 +18,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "security/boot_clock.h"
+
 namespace kvcache::node::security {
 
 // Parsed identity material lifted out of a peer's X.509 leaf cert.
@@ -99,7 +101,10 @@ class MtlsRegistry {
     struct ListVersion {
         std::uint64_t replaced = 0;  // how often Replace was called; 0: there is no list
         std::uint64_t version  = 0;  // the one that the operator gave it
+        std::uint64_t first    = 0;  // the version of the first list of this process
         std::uint64_t round    = 0;  // of the comparison with the expected calls; 0: none
+        // It was the current one then, or later. min(): nobody has said so.
+        BootClock::time_point confirmed = BootClock::time_point::min();
     };
     std::optional<Identity> ResolveCert(const CertInfo& cert, ListVersion* from = nullptr,
                                         bool* cn_listed = nullptr) const;
@@ -107,7 +112,11 @@ class MtlsRegistry {
     // Puts other tables in the place of both, in one step.
     void Replace(std::unordered_map<std::string, Identity> by_cn,
                  std::unordered_map<std::string, Identity> by_spiffe, std::uint64_t version = 0,
-                 std::uint64_t round = 0);
+                 std::uint64_t round = 0,
+                 BootClock::time_point confirmed = BootClock::time_point::min());
+    // The list with this version was the current one at `when`, or later. Says nothing
+    // about another one, and a later time stays.
+    void        Confirm(std::uint64_t version, BootClock::time_point when);
     ListVersion List() const;
 
     // Parse + validate a SPIFFE ID. Returns {trust_domain, path} on a

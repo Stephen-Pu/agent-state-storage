@@ -128,11 +128,24 @@ func (r *KVCacheClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	tenants, err := ensureTenantRecord(ctx, r.Client, r.reader(), &cluster)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	access, err := r.planTenantAccess(ctx, &cluster, live, tenants)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if !access.onlyListed || live != nil && !isOnlyListed(live) {
+		if tenants, err = notFromStart(ctx, r.Client, tenants); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
 	agentState := []metav1.Condition{planAgentState(&cluster, live)}
 	onVolume := agentState[0].Status == metav1.ConditionTrue
 	held := false
 	if onVolume {
-		owned, err := r.ownAgentStateVolumes(ctx, &cluster, live)
+		owned, err := r.ownAgentStateVolumes(ctx, &cluster, live, tenants)
 		if err == errTakeoverChanged {
 			// Replan with the new cluster before touching the StatefulSet.
 			return ctrl.Result{Requeue: true}, nil
@@ -144,7 +157,10 @@ func (r *KVCacheClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		agentState = append(agentState, owned)
 	}
 	sts := DesiredStatefulSet(&cluster, onVolume, etcd.secured)
-	if held {
+	if access.onlyListed {
+		setOnlyListed(sts)
+	}
+	if held || access.hold {
 		err = r.shrinkNodes(ctx, &cluster, live)
 	} else {
 		err = r.ensureOwned(ctx, &cluster, sts, mergeStatefulSet)
@@ -188,7 +204,7 @@ func (r *KVCacheClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	if etcd.replace || etcdAccess.Status == metav1.ConditionUnknown {
 		return ctrl.Result{RequeueAfter: etcdRetryInterval}, nil
 	}
-	if held || notOurs || etcdAccess.Reason == "NotOwned" {
+	if held || notOurs || etcdAccess.Reason == "NotOwned" || len(access.missing) > 0 {
 		return ctrl.Result{RequeueAfter: heldRequeueInterval}, nil
 	}
 	return ctrl.Result{RequeueAfter: mtlsRotationCheckInterval}, nil
@@ -408,6 +424,14 @@ func mergeStatefulSet(existing, desired client.Object) bool {
 	e := existing.(*appsv1.StatefulSet)
 	d := desired.(*appsv1.StatefulSet)
 	changed := false
+	if v := d.Annotations[onlyListedAnnotation]; e.Annotations[onlyListedAnnotation] != v {
+		if v == "" {
+			delete(e.Annotations, onlyListedAnnotation)
+		} else {
+			metav1.SetMetaDataAnnotation(&e.ObjectMeta, onlyListedAnnotation, v)
+		}
+		changed = true
+	}
 	if e.Spec.Replicas == nil || *e.Spec.Replicas != *d.Spec.Replicas {
 		e.Spec.Replicas = d.Spec.Replicas
 		changed = true

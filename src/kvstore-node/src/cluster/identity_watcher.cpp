@@ -5,11 +5,14 @@
 
 #include <utility>
 
+#include "cluster/random_id.h"
+
 namespace kvcache::node::cluster {
 
 namespace {
 
-constexpr int kSchemaVersion = 2;
+constexpr int kSchemaVersion        = 2;
+constexpr int kAnswersSchemaVersion = 1;
 
 std::optional<std::string> String(const nlohmann::json& object, const char* key) {
     const auto it = object.find(key);
@@ -59,7 +62,11 @@ bool AddTenant(const nlohmann::json& tenant, IdentityWatcher::List* list) {
 
 IdentityWatcher::IdentityWatcher(IEtcdClient& etcd, security::MtlsRegistry& registry,
                                  Options opts)
-    : etcd_(etcd), registry_(registry), opts_(std::move(opts)) {}
+    : etcd_(etcd),
+      registry_(registry),
+      opts_(std::move(opts)),
+      prefix_("/kvcache/identities/" + opts_.cluster + "/"),
+      process_(RandomId()) {}
 
 IdentityWatcher::~IdentityWatcher() { Stop(); }
 
@@ -85,26 +92,78 @@ std::optional<IdentityWatcher::List> IdentityWatcher::ParseList(const std::strin
     return list;
 }
 
+security::BootClock::time_point IdentityWatcher::Confirmed(std::uint64_t      version,
+                                                           const std::string& answers) const {
+    constexpr auto kNever = security::BootClock::time_point::min();
+    const auto     j      = nlohmann::json::parse(answers, /*cb=*/nullptr, /*allow_exceptions=*/false);
+    const auto schema = j.find("schema_version"), about = j.find("version"), all = j.find("answers");
+    if (schema == j.end() || *schema != kAnswersSchemaVersion || about == j.end() || *about != version ||
+        all == j.end()) {
+        return kNever;
+    }
+    const auto text = String(*all, process_.c_str());
+    for (const Question& q : questions_) {
+        if (text == q.text) return q.asked;
+    }
+    return kNever;
+}
+
 bool IdentityWatcher::Read() {
-    std::string err;
-    const auto  kv = etcd_.Get(opts_.key, &err);
+    std::string err, body, answers;
+    bool        found = false;
+    // Both in one request. Otherwise they could be from before and after a change.
+    for (auto& kv : etcd_.GetPrefix(prefix_, &err)) {
+        if (kv.key == ListKey()) {
+            body  = std::move(kv.value);
+            found = true;
+        } else if (kv.key == prefix_ + "answers") {
+            answers = std::move(kv.value);
+        }
+    }
     if (!err.empty()) return false;
-    if (!kv || kv->value == body_) return true;
-    body_     = kv->value;
+    if (!found) return true;
+    if (body == body_) {
+        if (version_ > 0) registry_.Confirm(version_, Confirmed(version_, answers));
+        return true;
+    }
+    body_     = std::move(body);
     auto list = ParseList(body_);
+    version_  = list ? list->version : 0;
     if (!list) {
-        if (opts_.log) opts_.log("cannot read the list of tenants in " + opts_.key + "; the last one stays in force");
+        if (opts_.log) opts_.log("cannot read the list of tenants in " + ListKey() + "; the last one stays in force");
         return true;
     }
     registry_.Replace(std::move(list->by_cn), std::move(list->by_spiffe), list->version,
-                      list->round);
+                      list->round, Confirmed(list->version, answers));
     if (opts_.changed) opts_.changed();
     return true;
 }
 
+void IdentityWatcher::Ask() {
+    const auto now = opts_.now();
+    while (!questions_.empty() && questions_.front().asked + opts_.max_age < now) questions_.pop_front();
+    if (questions_.empty() || questions_.back().asked + opts_.max_age / 3 <= now) {
+        questions_.push_back({RandomId(), now});
+        sent_ = false;
+    }
+    const auto now_by  = registry_.List();
+    const auto version = now_by.confirmed + opts_.max_age >= now ? now_by.version : 0;
+    if (sent_ && version == sent_list_) return;
+    sent_list_ = version;
+    const auto    ttl   = std::chrono::ceil<std::chrono::seconds>(2 * opts_.max_age).count();
+    const auto    value = nlohmann::json{{"node", opts_.node_id}, {"question", questions_.back().text},
+                                         {"only_listed", opts_.only_listed}, {"list", version},
+                                         {"first", now_by.first}}.dump();
+    std::string   err;
+    const LeaseId lease = etcd_.LeaseGrant(static_cast<std::uint32_t>(ttl), &err);
+    if (lease == kNoLease) return;
+    sent_ = etcd_.Put("/kvcache/identity-questions/" + opts_.cluster + "/" + process_, value, lease, nullptr, &err);
+    if (!sent_) etcd_.LeaseRevoke(lease, &err);
+}
+
 bool IdentityWatcher::Start() {
     if (worker_.joinable()) return true;
-    handle_ = etcd_.WatchPrefix(opts_.key, [this](const WatchEvent&) {
+    handle_ = etcd_.WatchPrefix(prefix_, [this](const WatchEvent&) {
         // etcd clients may hold their own lock here, and take it in every call.
         {
             std::lock_guard lk(mu_);
@@ -118,19 +177,26 @@ bool IdentityWatcher::Start() {
 }
 
 void IdentityWatcher::WorkerLoop(bool complete) {
+    const bool asks = opts_.max_age > security::BootClock::duration::zero();
+    bool       read = false;
+    if (asks) Ask();
     for (;;) {
         {
             std::unique_lock lk(mu_);
             const auto       ready = [&] { return stop_ || changed_; };
-            if (complete) {
+            if (complete && asks) {
+                cv_.wait_for(lk, opts_.retry_period, ready);
+            } else if (complete) {
                 cv_.wait(lk, ready);
             } else {
                 cv_.wait_for(lk, opts_.retry_period, [&] { return stop_; });
             }
             if (stop_) return;
+            read     = changed_ || !complete;
             changed_ = false;
         }
-        complete = Read();
+        if (read) complete = Read();
+        if (asks) Ask();
     }
 }
 

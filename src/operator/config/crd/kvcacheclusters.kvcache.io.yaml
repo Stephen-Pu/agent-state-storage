@@ -77,6 +77,12 @@ spec:
                             properties:
                               claimUID:       {type: string, minLength: 1}
                               fromClusterUID: {type: string}
+                              comparedWith:
+                                type: object
+                                required: [recordID, listVersion]
+                                properties:
+                                  recordID:    {type: string, minLength: 1}
+                                  listVersion: {type: integer, format: int64, minimum: 1}
                 tenantData:
                   type: object
                   properties:
@@ -91,6 +97,7 @@ spec:
                           fromTenantUID: {type: string}
                           freeSince:     {type: integer, format: int64, minimum: 0}
                           recordID:      {type: string, minLength: 1}
+                          volumesVersion: {type: integer, format: int64, minimum: 0}
                 tenantIdentities:
                   type: array
                   items:
@@ -104,6 +111,13 @@ spec:
                       spiffeID:  {type: string, pattern: "^spiffe://.+"}
                       cn:        {type: string, minLength: 1}
                       kind:      {type: string, enum: [tenant, internal, admin]}
+                tenantAccess:
+                  type: object
+                  required: [mode]
+                  properties:
+                    mode:                 {type: string, enum: [AnyCertificate, OnlyListed]}
+                    withoutExpectedCalls: {type: string}
+                tenantListMaxAgeSeconds: {type: integer, format: int32, minimum: 10, maximum: 86400}
                 expectedCallsRound:
                   type: object
                   required: [number, reason]

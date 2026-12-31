@@ -13,6 +13,7 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"go.etcd.io/etcd/api/v3/etcdserverpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
 
 	kvcachev1alpha1 "github.com/Stephen-Pu/kvcache/operator/api/v1alpha1"
@@ -362,14 +363,12 @@ func (r *callReport) comparedCondition(name string) metav1.Condition {
 func (e *etcdTenantList) Reports(ctx context.Context) (nodeReports, error) {
 	ctx, cancel := context.WithTimeout(ctx, e.timeout)
 	defer cancel()
-	const registered = "/kvcache/nodes/"
 	prefix := nodeReportsPrefix(e.cluster)
-	resp, err := e.Txn(ctx).Then(clientv3.OpGet(prefix, clientv3.WithPrefix()),
-		clientv3.OpGet(registered, clientv3.WithPrefix(), clientv3.WithKeysOnly())).Commit()
+	resp, err := e.Txn(ctx).Then(clientv3.OpGet(prefix, clientv3.WithPrefix()), opGetRegistered()).Commit()
 	if err != nil {
 		return nodeReports{}, fmt.Errorf("etcd get: %w", err)
 	}
-	all := nodeReports{Revision: resp.Header.Revision, Registered: map[string]bool{}}
+	all := nodeReports{Revision: resp.Header.Revision, Registered: registeredNodes(resp.Responses[1].GetResponseRange())}
 	for _, kv := range resp.Responses[0].GetResponseRange().Kvs {
 		var p nodeReport
 		if json.Unmarshal(kv.Value, &p) != nil {
@@ -379,10 +378,22 @@ func (e *etcdTenantList) Reports(ctx context.Context) (nodeReports, error) {
 		p.Node, p.Instance, _ = strings.Cut(strings.TrimPrefix(p.key, prefix), "/")
 		all.Processes = append(all.Processes, p)
 	}
-	for _, kv := range resp.Responses[1].GetResponseRange().Kvs {
-		all.Registered[strings.TrimPrefix(string(kv.Key), registered)] = true
-	}
 	return all, nil
+}
+
+// Where each node says every few seconds that it is there.
+const registeredNodesPrefix = "/kvcache/nodes/"
+
+func opGetRegistered() clientv3.Op {
+	return clientv3.OpGet(registeredNodesPrefix, clientv3.WithPrefix(), clientv3.WithKeysOnly())
+}
+
+func registeredNodes(r *etcdserverpb.RangeResponse) map[string]bool {
+	nodes := map[string]bool{}
+	for _, kv := range r.Kvs {
+		nodes[strings.TrimPrefix(string(kv.Key), registeredNodesPrefix)] = true
+	}
+	return nodes
 }
 
 func (e *etcdTenantList) DeleteReports(ctx context.Context, keys []string) error {

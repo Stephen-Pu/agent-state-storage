@@ -314,8 +314,10 @@ jobs:
           KVSTORE_NODE_BIN: ${{ github.workspace }}/build/kvstore-node/kvstore-node
         run: |
           KVCACHE_CP_BIN="$RUNNER_TEMP/cp" KVCACHE_TEST_ETCD="$RUNNER_TEMP/etcd" \
-            go test -count=1 -v -run '^TestRealEtcdNodeAndControlPlaneRegister$' ./internal/controller | tee log
+            go test -count=1 -v -run '^TestRealEtcd(NodeAndControlPlaneRegister|OnlyTheListCounts|OnlyTheListCountsFromTheStart)$' ./internal/controller | tee log
           grep -q '^--- PASS: TestRealEtcdNodeAndControlPlaneRegister' log
+          grep -q '^--- PASS: TestRealEtcdOnlyTheListCounts ' log
+          grep -q '^--- PASS: TestRealEtcdOnlyTheListCountsFromTheStart' log
 
   # ---------------------------------------------------------------------------
   # Phase S-7 — scheduler fairness + P0-starvation regression gate.

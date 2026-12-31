@@ -23,6 +23,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "security/identity_gate.h"
 #include "security/mtls.h"
 
 namespace kvcache::metrics {
@@ -50,8 +51,7 @@ class IdentityCheck {
     // result than before. The operator compares it with its own (tenant_calls.go).
     static constexpr int kRule = 1;
 
-    // Turns a name of the list into what a request has in its place.
-    using Form = std::string (*)(const std::string&);
+    using Form = TenantForm;
 
     // Two calls that agree in all this get the same data.
     struct Call {
@@ -74,7 +74,8 @@ class IdentityCheck {
 
     // `log` gets one line for each difference with a list, without a line end. It
     // is called by several threads.
-    IdentityCheck(const MtlsRegistry* list, std::function<void(const std::string&)> log);
+    // `in_force`: the list already decides, so the log says who is refused, not who would be.
+    IdentityCheck(const MtlsRegistry* list, std::function<void(const std::string&)> log, bool in_force = false);
 
     // `named` is the tenant in the request, empty if it leaves that to the
     // certificate. It may be the ID of the tenant or the name of its data. `used`
@@ -112,6 +113,7 @@ class IdentityCheck {
 
     const MtlsRegistry*                     list_;
     std::function<void(const std::string&)> log_;
+    const bool                              in_force_;
     metrics::Gauge&                         requests_;
     metrics::Gauge&                         version_;
 

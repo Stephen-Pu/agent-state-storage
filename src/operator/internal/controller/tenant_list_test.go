@@ -90,13 +90,13 @@ func show(l tenantList) string {
 		for _, i := range t.Identities {
 			ids = append(ids, strings.Trim(i.SpiffeID+"+"+i.CN, "+"))
 		}
-		out = append(out, fmt.Sprintf("%s=%s%v", t.TenantID, t.Data, ids))
+		out = append(out, fmt.Sprintf("%s=%s%s%v", t.TenantID, t.Data, map[bool]string{true: "?"}[t.Unapproved], ids))
 	}
 	if len(l.Retired) > 0 {
 		out = append(out, "|")
 	}
 	for _, r := range l.Retired {
-		out = append(out, fmt.Sprintf("%s<%s/%d", r.Data, r.UID, r.Since))
+		out = append(out, fmt.Sprintf("%s%s<%s/%d", r.Data, map[bool]string{true: "?"}[r.Unapproved], r.UID, r.Since))
 	}
 	return strings.Join(out, " ")
 }
@@ -417,6 +417,131 @@ func TestAnIdentityMovesThroughAListWithoutIt(t *testing.T) {
 	}
 }
 
+// nodesAt reads nodes like "5 7/2 old5": the first goes by version 5 since it started,
+// the second one by version 7 and started with 2, and the last one lets everybody in.
+func nodesAt(s string) *nodeLists {
+	n := &nodeLists{inEtcd: 1000, onlyListed: true, settled: true, restart: "restart them"}
+	for i, one := range strings.Fields(s) {
+		p := askingProcess{Node: fmt.Sprint("n", i), OnlyListed: !strings.HasPrefix(one, "old")}
+		list, first, two := strings.Cut(strings.TrimPrefix(one, "old"), "/")
+		if !two {
+			first = list
+		}
+		p.List, _ = strconv.ParseInt(list, 10, 64)
+		p.First, _ = strconv.ParseInt(first, 10, 64)
+		n.nodes = append(n.nodes, p)
+	}
+	return n
+}
+
+func (r tenantRules) at(n *nodeLists) tenantRules { r.nodes = n; return r }
+
+// The record would grow with each identity that anybody ever had.
+func TestWhoHadAnIdentityIsForgottenWhenNobodyHasToWait(t *testing.T) {
+	rules := approving("1:A 2:B 3:C").letting("x@A y@B z@C")
+	A, B, C := wants("A", "1", "", "x"), wants("B", "2", "", "y"), wants("C", "3", "", "z")
+	list, _ := nextTenantList(tenantList{}, []tenantClaim{A, B, C}, rules.at(nodesAt("0 0")))
+	for _, x := range []struct {
+		nodes  string
+		claims []tenantClaim
+		want   string
+	}{
+		{"1 1", []tenantClaim{wants("A", "1", ""), B, C}, "[{CN x A A 2}]"},
+		{"2 1", []tenantClaim{wants("A", "1", ""), wants("B", "2", ""), C}, "[{CN x A A 2} {CN y B B 3}]"},
+		{"2 2", []tenantClaim{wants("A", "1", ""), wants("B", "2", ""), wants("C", "3", "")}, "[{CN y B B 3} {CN z C C 4}]"},
+	} {
+		list, _ = nextTenantList(list, x.claims, rules.at(nodesAt(x.nodes)))
+		if got := fmt.Sprint(list.Freed); got != x.want {
+			t.Errorf("nodes %s: %s, want %s", x.nodes, got, x.want)
+		}
+	}
+}
+
+// A node can still go by a list where the other one had it. And what it has let in by
+// such a list can still write, until the process ends.
+func TestWhatAnotherTenantHadWaitsForTheNodes(t *testing.T) {
+	A, B, none := wants("A", "1", "", "x"), wants("B", "2", ""), wants("A", "1", "")
+	Bx, Bd := wants("B", "2", "", "x"), wants("B", "2", "1")
+	Amoved := wants("A", "1", "other", "x")
+	rules := approving("1:A 2:B other:A 1:B<A/2 1:B<A/4").letting("x@A x@B")
+	unlisted := &nodeLists{inEtcd: 1}
+
+	type step struct {
+		nodes   *nodeLists
+		claims  []tenantClaim
+		want    string
+		version int64
+		says    string // to B
+	}
+	const start, gap, given = "1=1[x] 2=2[]", "1=1[] 2=2[]", "1=1[] 2=2[x]"
+	for name, steps := range map[string][]step{
+		"an identity": {
+			{nodesAt("0 0"), []tenantClaim{A, B}, start, 1, ""},
+			{nodesAt("1 1"), []tenantClaim{none, Bx}, gap, 2, `CN "x" was one of KVCacheTenant "A": waits until all nodes go by version 2 of the list; not yet: n0, n1`},
+			{nodesAt("2/1 1"), []tenantClaim{none, Bx}, gap, 2, "not yet: n1"},
+			{nodesAt("2 old2"), []tenantClaim{none, Bx}, gap, 2, "not yet: n1"},
+			{&nodeLists{inEtcd: 9, onlyListed: true, nodes: nodesAt("2 2").nodes}, []tenantClaim{none, Bx}, gap, 2, "Kubernetes"},
+			{nodesAt("2/1 7/1"), []tenantClaim{none, Bx}, given, 3, ""},
+		},
+		"its owner takes it back and gives it up again": {
+			{nodesAt("0 0"), []tenantClaim{A, B}, start, 1, ""},
+			{nodesAt("1 1"), []tenantClaim{none, Bx}, gap, 2, "version 2"},
+			{nodesAt("1 1"), []tenantClaim{A, B}, start, 3, ""},
+			{nodesAt("3 3"), []tenantClaim{none, Bx}, gap, 4, "version 4"},
+			{nodesAt("4 3"), []tenantClaim{none, Bx}, gap, 4, "not yet: n1"},
+			{nodesAt("4 4"), []tenantClaim{none, Bx}, given, 5, ""},
+		},
+		"it stays known who had it": {
+			{nodesAt("0 0"), []tenantClaim{A, B}, start, 1, ""},
+			{nodesAt("1 1"), []tenantClaim{none, B}, gap, 2, ""},
+			{nodesAt("1 1"), []tenantClaim{none, B, wants("C", "3", "")}, gap, 2, ""},
+			{nodesAt("1 1"), []tenantClaim{wants("A", "4", ""), Bx}, "4=1[] 2=2[]", 3, "version 2"}, // another version
+			{nodesAt("2 1"), []tenantClaim{wants("A", "4", ""), Bx}, "4=1[] 2=2[]", 3, "version 2"},
+			{nodesAt("2 2"), []tenantClaim{wants("A", "4", ""), Bx}, "4=1[] 2=2[x]", 4, ""},
+		},
+		"data": {
+			{nodesAt("0 0"), []tenantClaim{A, B}, start, 1, ""},
+			{nodesAt("1 1"), []tenantClaim{Amoved, Bd}, "1=other[x] 2=2[] | 1<A/2", 2, `the data "1" was stored by KVCacheTenant "A": waits until all nodes ` +
+				"were restarted since version 2 of the list (restart them); not yet: n0, n1"},
+			{nodesAt("2 2/1"), []tenantClaim{Amoved, Bd}, "1=other[x] 2=2[] | 1<A/2", 2, "not yet: n1"},
+			{nodesAt("2 old2"), []tenantClaim{Amoved, Bd}, "1=other[x] 2=2[] | 1<A/2", 2, "not yet: n1"},
+			{nodesAt("2 2"), []tenantClaim{Amoved, Bd}, "1=other[x] 2=1[] | 2<B/3", 3, ""},
+		},
+		"data that its owner took back and left again": {
+			{nodesAt("0 0"), []tenantClaim{A, B}, start, 1, ""},
+			{nodesAt("1 1"), []tenantClaim{Amoved, Bd}, "1=other[x] 2=2[] | 1<A/2", 2, "version 2"},
+			{nodesAt("1 1"), []tenantClaim{wants("A", "1", "1", "x"), B}, "1=1[x] 2=2[] | other<A/3", 3, ""},
+			{nodesAt("3 3"), []tenantClaim{Amoved, Bd}, "1=other[x] 2=2[] | 1<A/4", 4, "version 4"},
+			{nodesAt("4 4/3"), []tenantClaim{Amoved, Bd}, "1=other[x] 2=2[] | 1<A/4", 4, "not yet: n1"},
+			{nodesAt("4 4"), []tenantClaim{Amoved, Bd}, "1=other[x] 2=1[] | 2<B/5", 5, ""},
+		},
+		// The nodes let everybody in and are about to change. One that starts now must
+		// not find a list from before the gap.
+		"before the change": {
+			{unlisted, []tenantClaim{A, B}, start, 1, ""},
+			{unlisted, []tenantClaim{none, Bx}, gap, 2, "a moment"},
+			{&nodeLists{inEtcd: 2}, []tenantClaim{none, Bx}, given, 3, ""},
+		},
+		"the nodes do not go by the list": {
+			{nil, []tenantClaim{A, B}, start, 1, ""},
+			{nil, []tenantClaim{none, Bx}, given, 3, ""},
+		},
+	} {
+		list := tenantList{}
+		for i, s := range steps {
+			versions, out := settle(t, list, rules.at(s.nodes), s.claims...)
+			list = last(list, versions)
+			got := out["B"].problems()
+			if show(list) != s.want && show(list) != s.want+" 3=3[]" || list.Version != s.version || (s.says == "") != (got == "") || !strings.Contains(got, s.says) {
+				t.Errorf("%s, step %d: %q, version %d, says %q; want %q, version %d, %q", name, i, show(list), list.Version, got, s.want, s.version, s.says)
+			}
+		}
+		if len(list.Freed) != 0 { // or they would only become more
+			t.Errorf("%s: %+v is still known", name, list.Freed)
+		}
+	}
+}
+
 // Whatever people write, in whatever order, and wherever the operator stops.
 func TestTenantListAlwaysHolds(t *testing.T) {
 	for seed := int64(0); seed < 3000; seed++ {
@@ -450,6 +575,11 @@ func TestTenantListAlwaysHolds(t *testing.T) {
 				identities = append(identities, fmt.Sprintf("%s@u%d", pick("x", "y", "z"), 1+rnd.Intn(born)))
 			}
 			rules := approving(strings.Join(approvals, " ")).letting(strings.Join(identities, " "))
+			if rnd.Intn(4) > 0 {
+				at := func() string { return fmt.Sprint(max(0, list.Version-int64(rnd.Intn(3)))) }
+				rules = rules.at(nodesAt(pick(at(), "old", at()+"/"+at()) + " " + at()))
+				rules.nodes.settled = rnd.Intn(5) > 0
+			}
 			for range [maxListSteps]int{} {
 				shuffled := append([]tenantClaim{}, claims...)
 				rnd.Shuffle(len(shuffled), func(i, j int) { shuffled[i], shuffled[j] = shuffled[j], shuffled[i] })
@@ -524,6 +654,44 @@ func checkStep(t *testing.T, seed int64, before, after tenantList, claims []tena
 	fail := func(what string) {
 		t.Fatalf("seed %d: %s\nbefore %q\nafter  %q\nclaims %+v\nrules %+v", seed, what, show(before), show(after),
 			sortedClaims(claims), rules)
+	}
+	goBy, startedWith := int64(1<<60), int64(1<<60) // the oldest list of any node
+	if n := rules.nodes; n != nil {
+		for _, p := range n.nodes {
+			if !p.OnlyListed || !n.settled {
+				p = askingProcess{}
+			}
+			goBy, startedWith = min(goBy, p.List), min(startedWith, p.First)
+		}
+	}
+	freed, still := map[string]freedIdentity{}, map[string]freedIdentity{}
+	for _, f := range before.Freed {
+		freed[f.Identity] = f
+	}
+	for _, f := range after.Freed {
+		still[f.Identity] = f
+		if a.keys[f.Identity] != "" {
+			fail(f.Identity + " is free and has an owner")
+		}
+	}
+	for k, f := range freed {
+		uid, owned := a.keys[k]
+		if owned && uid != f.UID && goBy < f.Since {
+			fail(k + " got another owner too early")
+		}
+		if !owned && still[k] != f && goBy < f.Since {
+			fail("nobody knows any more who had " + k)
+		}
+	}
+	for k, uid := range b.keys {
+		if _, owned := a.keys[k]; !owned && (still[k].UID != uid || still[k].Since != after.Version) {
+			fail("nobody knows who had " + k)
+		}
+	}
+	for d, was := range b.retired {
+		if uid, owned := a.data[d]; owned && a.retired[d] == "" && uid != was && startedWith < b.since[d] {
+			fail("the data " + d + " got another owner too early")
+		}
 	}
 	for k, uid := range a.keys {
 		if !isApproved(rules, uid, strings.TrimPrefix(k, "CN ")) {

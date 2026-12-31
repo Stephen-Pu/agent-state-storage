@@ -37,6 +37,14 @@ type memListEtcd struct {
 	err  error
 	got  func()
 
+	// What the nodes ask, and what they were answered. `asks` runs after the questions
+	// are read, `put` before a write.
+	asked    askingNodes
+	askedErr error
+	answers  string
+	asks     func()
+	put      func() error
+
 	reports    nodeReports
 	reportsErr error
 }
@@ -55,20 +63,37 @@ func (m *memListEtcd) Open(context.Context, *kvcachev1alpha1.KVCacheCluster) (Te
 	return m, m.err
 }
 func (m *memListEtcd) Close() error { return nil }
-func (m *memListEtcd) Get(context.Context) (string, int64, error) {
-	body, rev := m.body, m.rev
+func (m *memListEtcd) Get(context.Context) (publishedKeys, error) {
+	live := publishedKeys{m.body, m.answers, m.rev}
 	if m.got != nil {
 		m.got()
 	}
-	return body, rev, nil
+	return live, nil
 }
-func (m *memListEtcd) Put(_ context.Context, body string, rev int64) (int64, error) {
-	if rev != m.rev {
-		return 0, errTenantListChanged
+func (m *memListEtcd) Questions(context.Context) (askingNodes, error) {
+	asked := m.asked
+	if m.asks != nil {
+		m.asks()
 	}
-	m.body, m.rev = body, m.rev+1
-	m.puts = append(m.puts, show(listOf(body)))
-	return m.rev, nil
+	return asked, m.askedErr
+}
+func (m *memListEtcd) Put(_ context.Context, live publishedKeys, list, answers string) (publishedKeys, error) {
+	if m.put != nil {
+		if err := m.put(); err != nil {
+			return live, err
+		}
+	}
+	if live.revision != m.rev {
+		return live, errTenantListChanged
+	}
+	if list != m.body {
+		m.body, m.rev = list, m.rev+1
+		m.puts = append(m.puts, show(listOf(list)))
+	}
+	if answers != "" {
+		m.answers = answers
+	}
+	return publishedKeys{m.body, m.answers, m.rev}, nil
 }
 
 func listOf(body string) tenantList {
@@ -387,11 +412,50 @@ func TestTheRecordOfTheListCanBeLost(t *testing.T) {
 	}
 	l.must()
 	l.holds("the record is old", "| acme<uid-a/2", 2)
+	volumes := func(when, want string) { // nobody knows whether there was a takeover meanwhile
+		t.Helper()
+		if got := l.record().Data[volumesVersionKey]; got != want {
+			t.Errorf("%s: the version of the volumes is %q, want %q", when, got, want)
+		}
+	}
+	volumes("the record is old", "1")
 
 	// etcd still knows the owners.
 	l.remove(l.record())
 	l.must()
 	l.holds("the record is gone", "| acme<uid-a/2", 2)
+	volumes("the record is gone", "1")
+
+	// So a tenant does not get back what it gave up before the last takeover.
+	record := l.record()
+	record.Data[volumesVersionKey] = "7"
+	if err := l.cli.Update(context.Background(), record); err != nil {
+		t.Fatal(err)
+	}
+	l.create(listedAs("b", "2", "beta"))
+	approved := approval("beta", "uid-b", "", string(record.UID))
+	approved.VolumesVersion = 7
+	l.approve(approved)
+	l.must()
+	l.edit("b", func(s *kvcachev1alpha1.KVCacheTenantSpec) { s.DataName = "gamma" })
+	approved.DataName = "gamma"
+	l.approve(approved)
+	l.must()
+	l.edit("b", func(s *kvcachev1alpha1.KVCacheTenantSpec) { s.DataName = "beta" })
+	l.remove(l.record())
+	l.must()
+	volumes("the record is gone again", "8")
+	l.expect("it goes back", "b", "DataBound", "False", 3, "fromTenantUID: uid-b")
+
+	record = l.record()
+	record.Data[volumesVersionKey] = "x"
+	if err := l.cli.Update(context.Background(), record); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.reconcile(); err != nil {
+		t.Fatal(err)
+	}
+	l.expect("a version that is no number", "b", "IdentitiesPublished", "False", 3, `volumesVersion is "x"`)
 }
 
 // After that nobody knows whose data the volumes hold. The approvals that are still

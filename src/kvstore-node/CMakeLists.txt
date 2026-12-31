@@ -50,6 +50,7 @@ set(NODE_CORE_SRCS
     # security
     src/security/mtls.cpp
     src/security/identity_check.cpp         # compares allowedIdentities, refuses nothing
+    src/security/identity_gate.cpp          # lets in only who is on that list
     src/security/rbac.cpp
     src/security/audit.cpp
     src/security/boundary_guard.cpp         # A10 — BoundaryGuard

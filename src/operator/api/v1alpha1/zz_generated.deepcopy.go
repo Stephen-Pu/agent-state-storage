@@ -103,6 +103,14 @@ func (in *KVCacheClusterSpec) DeepCopyInto(out *KVCacheClusterSpec) {
 			in.ExpectedCalls[i].DeepCopyInto(&out.ExpectedCalls[i])
 		}
 	}
+	if in.TenantAccess != nil {
+		out.TenantAccess = new(TenantAccessSpec)
+		*out.TenantAccess = *in.TenantAccess
+	}
+	if in.TenantListMaxAgeSeconds != nil {
+		out.TenantListMaxAgeSeconds = new(int32)
+		*out.TenantListMaxAgeSeconds = *in.TenantListMaxAgeSeconds
+	}
 	if in.ExpectedCallsRound != nil {
 		out.ExpectedCallsRound = new(ExpectedCallsRound)
 		*out.ExpectedCallsRound = *in.ExpectedCallsRound
@@ -147,6 +155,12 @@ func (in *AgentStateTakeover) DeepCopyInto(out *AgentStateTakeover) {
 	if in.Volumes != nil {
 		out.Volumes = make([]AgentStateVolume, len(in.Volumes))
 		copy(out.Volumes, in.Volumes)
+		for i, v := range in.Volumes {
+			if v.ComparedWith != nil {
+				out.Volumes[i].ComparedWith = new(TenantListVersion)
+				*out.Volumes[i].ComparedWith = *v.ComparedWith
+			}
+		}
 	}
 }
 

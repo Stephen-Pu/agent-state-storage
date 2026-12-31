@@ -49,11 +49,12 @@ tenants](#whose-data-it-is), with their data and their identities, to
 Compare their `observedGeneration` with `.metadata.generation`: only when they are
 equal is the condition about the current spec.
 
-**Published does not mean enforced.** No quota, no priority, no `dataName` and no
-`allowedIdentities` of a `KVCacheTenant` has an effect on what the nodes or the
-control plane do. A node with mTLS takes the tenant of the agent session
-API from the client certificate (SPIFFE path, else CN): any certificate that the
-cluster's CA signed is accepted as the tenant it names. Deleting a `KVCacheTenant`
+**Published does not mean enforced.** No quota and no priority of a `KVCacheTenant` has
+an effect on what the nodes or the control plane do. `dataName` and `allowedIdentities`
+have one only [if you turn it on](#let-in-only-whom-the-list-names). Otherwise a node with
+mTLS takes the tenant of the agent session API from the client certificate (SPIFFE path,
+else CN): any certificate that the cluster's CA signed is accepted as the tenant it names.
+Deleting a `KVCacheTenant`
 leaves its quota in etcd, and `deletionPending` erases nothing.
 
 ### Whose data it is
@@ -73,7 +74,8 @@ spec:
 Without `dataName`, a new tenant asks for data with its `tenantID` as the name.
 Taking the field out again changes nothing.
 
-**A tenant asks. Whoever manages the `KVCacheCluster` approves it there.** Until then
+**A tenant asks. Whoever manages the `KVCacheCluster` approves it there**
+([one case](#a-new-cluster-with-this-mode) needs no approval). Until then
 `DataBound` or `IdentitiesPublished` is `False` with the reason `NeedsApproval`, and the
 message has what to add:
 
@@ -87,6 +89,7 @@ spec:
         fromTenantUID: 93c1…    # the earlier owner, if the operator knows one,
         freeSince: 12           # and the version of the list since which it does not have the data
         recordID: 7ad2…         # metadata.uid of the ConfigMap <cluster>-tenants
+        volumesVersion: 1       # only once volumes of another cluster were taken over
   tenantIdentities:
     - tenantUID: 0f6b…
       cn: acme                  # the entry of allowedIdentities, all of it
@@ -99,8 +102,15 @@ spec:
 | Taking it out later | takes nothing away; change the `dataName` of the tenant or delete it | takes the identity off the list, also if the spec of the tenant is not valid |
 
 - **Find out whose data it is before you approve.** The operator knows the tenants of
-  its record, not who has stored something on the nodes. They take data under any name,
-  so this is also needed in a new cluster and for data that is called like a `tenantID`.
+  its record, not who has stored something on the nodes. Unless they
+  [let in only whom the list names](#let-in-only-whom-the-list-names), they take data under
+  any name, so this is also needed for data that is called like a `tenantID`.
+- **After a [takeover of volumes](#volumes-of-an-earlier-cluster), approvals of data from
+  before do not count any more,** unless the tenant has the data already: the name can be on
+  the volumes, with data of somebody else. The number `volumesVersion` in the ConfigMap goes
+  up. The message says which one an approval needs now, and which volumes to look at; the
+  ConfigMap has all of them in `volumesTakenOver`, also one that is just being taken over. A tenant that goes back to a name
+  that it gave up before the takeover needs one as well.
 - **All values must match, and an entry has one name:** a `spiffeID` or a `cn`. An entry
   of `allowedIdentities` with both is left out until you write two, and each needs its own
   approval.
@@ -126,7 +136,9 @@ spec:
   that entry is left out.
 - **To move an identity**, add it to the `allowedIdentities` of the other tenant and
   approve it for that one in place of the first. The list passes through a version in
-  which nobody has it.
+  which nobody has it. **Do this only if the same workload changes its tenant.** If
+  somebody else is to act for the other tenant, give them a new identity: the old
+  certificate stays valid until it expires, and whoever has it would get in as well.
 - **A deleted tenant leaves the list at once; its data stays reserved.** A new
   `KVCacheTenant` with the same name, or the same one from a backup, has another
   `metadata.uid` and needs an approval that names the deleted one.
@@ -138,6 +150,18 @@ ConfigMap `<cluster>-tenants` and copies it to etcd. The ConfigMap stays when th
 `KVCacheCluster` is deleted, like the volumes with the sessions: it says whose they
 are. Keep the two together, and delete them together. If it cannot be read, the
 operator changes nothing and `IdentitiesPublished` says why.
+
+**To restore something** (this ConfigMap, etcd, or volumes with sessions), stop the operator
+first. When all is back, and before you start the operator again, run
+
+```bash
+kubectl patch configmap <cluster>-tenants --namespace <namespace> --type merge \
+  -p '{"data":{"onlyListedFromStart":"no","volumesVersion":"'$(date +%s)'"}}'
+```
+
+Then every name that a tenant does not have at that moment needs a new approval. The operator
+cannot see that old content came back into an object that kept its `uid`, and a copy of the
+ConfigMap brings back the old values. `volumesVersion` only has to be higher than ever before.
 
 **If the ConfigMap gets lost,** approvals for the old one do not count any more.
 
@@ -154,8 +178,8 @@ counts `not_read`.
 
 ### What would change if the list counted
 
-A node compares each request with the list and refuses nothing.
-`kvcache_identity_check_requests` on its metrics port says what would happen if only
+Unless you [turn it on](#let-in-only-whom-the-list-names), a node compares each request
+with the list and refuses nothing. `kvcache_identity_check_requests` on its metrics port says what would happen if only
 the list counted. It has the label `api` (`session` or `kv`) and:
 
 | `result` | Meaning |
@@ -178,6 +202,36 @@ Zero differences can also mean that nobody called, or that no request was compar
 The numbers do not tell tenants apart, so they cannot show that each of them called.
 For cached KV only `Lookup` and `Reserve` count, on the node that the client calls.
 `Lookup` is compared by its `tenant_id_hash`, if it has one: that decides which data it reads.
+
+Where only the list counts, the numbers go on, compared with what a node without that rule
+would do. The log then says who is refused.
+
+### How old the list of a node is
+
+A node that has lost etcd does not learn who was withdrawn. Nor does it if etcd answers and
+the operator is gone. With a limit it finds out:
+
+```yaml
+kind: KVCacheCluster
+spec:
+  tenantListMaxAgeSeconds: 300   # 10 to 86400; a change restarts the nodes
+```
+
+Each node then asks the operator, through etcd, whether its list is still the current one,
+three times in this time. The answer counts from the moment of the question. The operator
+gives one only after it has read the cluster, the record and all tenants from the API server.
+
+- `kvcache_identity_list_age_seconds` is the time since the list was last known to be the
+  current one, `+Inf` before the first answer. Look at its highest value during an update of
+  the operator before you choose a limit: up to about half of the limit is normal, and the
+  time without an operator comes on top.
+- **Without `OnlyListed` the limit is only measured.** With it, a node whose list is older
+  than the limit lets nobody in. It answers `UNAVAILABLE`, also to those who are not on its
+  list, because it does not know any better.
+- The condition `TenantListCurrent` of the `KVCacheCluster` says whether each node has a list
+  that counts, and which one does not.
+- The limit is for what a node lets in from then on: new calls, the next part of a download,
+  and the end of an upload. A write that was let in before may still finish later.
 
 ### Calls that you expect
 
@@ -209,8 +263,7 @@ spec:
 - **What you accept counts for one call and one version of the list.** After any change of the
   entry, or of the tenants, their identities or their data, look again.
 - **`True` is not a permission to switch.** Nothing was measured: a node can have another
-  version of the list, and a call that nobody wrote down is not in here. Nodes do not refuse
-  anything yet in any case.
+  version of the list, and a call that nobody wrote down is not in here.
 
 **The condition `ExpectedCallsCompared`** says what the nodes found. Each process of a node
 keeps every kind of call that it gets, compares it again with each new list, and reports that
@@ -243,6 +296,83 @@ out again from that call, but nobody has made it since.
 **This covers only the processes that reported.** One that never reached etcd has left no
 trace, whatever calls it has served. So `True` in both conditions is still no proof that no
 other call exists.
+
+### Let in only whom the list names
+
+```yaml
+kind: KVCacheCluster
+spec:
+  tenantListMaxAgeSeconds: 300
+  tenantAccess:
+    mode: OnlyListed          # AnyCertificate, the default: as before
+    withoutExpectedCalls: no clients yet   # only if there is nobody whose calls you could list
+```
+
+A node then gives a client the data that the list says, whatever the certificate or the
+request calls it, and refuses everybody else with `PERMISSION_DENIED`.
+
+**The operator restarts the nodes one by one with the new rule, once nothing is missing:**
+
+- the limit is set, and `nixlBackend` is empty or `loopback`: other backends do not ask who connects;
+- `EtcdAccessControl` is `True`, or you run etcd yourself. **Whoever can write to that etcd can
+  write the list**, so protect it;
+- `DataBound` and `IdentitiesPublished` are `True` for each tenant;
+- `ExpectedCallsKept` and `ExpectedCallsCompared` are `True`, or `withoutExpectedCalls` says why not.
+
+The last two are not asked of a cluster that has this mode from the start.
+**The condition `OnlyListedTenants` says how far it is:**
+
+| Reason | |
+|---|---|
+| `NotReady` | Something is missing; the message says what. The nodes go on with the old rule |
+| `Switching` | Not all nodes have the new rule. **Until then, who connects to one of the others gets in as before, and what they store stays.** To keep them out from a certain moment on, cut off the clients first. Cached KV that one node would get from another can fail with `UNAVAILABLE` meanwhile |
+| `AllNodes` | `True`: every node has said so, and Kubernetes runs no other |
+| `Held` | Something is missing without which the nodes do not start or must not; the message says what. They keep the settings that they have, and a new cluster has no nodes yet |
+
+New differences do not bring the old rule back, and neither does `kubectl rollout undo`: the
+operator then changes the nodes again. Only `mode: AnyCertificate` does, or taking `tenantAccess`
+out: the nodes restart one by one, and everybody with a certificate gets in.
+
+#### A new cluster with this mode
+
+If the `KVCacheCluster` has `mode: OnlyListed` before it has any node, nobody can have stored
+anything there under the `tenantID` of a new tenant. So **a tenant without a `dataName` gets
+its data without an approval.** All else needs one as before: every identity, every other
+`dataName`, and data that a deleted tenant had.
+
+The operator settles this once, before it makes the nodes: the ConfigMap `<cluster>-tenants`
+then has `onlyListedFromStart` with the UIDs of the cluster and of the ConfigMap. It says `no`
+if there were nodes, volumes of nodes or a list already. It becomes `no` for good before the
+nodes change to another mode, when the operator finds them without the flag, and before they
+get [volumes of another cluster](#volumes-of-an-earlier-cluster).
+
+From then on, who got their data this way keeps it, but `DataBound` is `False` with the reason
+`NeedsApproval` until you approve it. Nodes that you have deleted or changed to the other mode
+do not come back with this one before that.
+
+#### From one tenant to another
+
+**What one tenant had, another one gets only when no node can mix up the two.** Until then the
+condition of the new one has the reason `WaitsForNodes` and the message says what for. To
+withdraw something never waits.
+
+| | The other tenant gets it when | |
+|---|---|---|
+| An identity | every node goes by a list in which nobody had it | takes some seconds |
+| Data | every node was restarted since such a list | `kubectl rollout restart statefulset/<cluster>-nodes --namespace <namespace>` |
+
+The restart is for writes that a node had let in before: one can be on its way for as long as
+the process lives. While the nodes are switching to this mode, all of this waits.
+
+- **After a change of the list, some calls for cached KV fail with `UNAVAILABLE` for a moment.**
+  A node does not take a call from another one that let the client in by an older list. Try again.
+- **Do not delete a Pod of a node by force** (`--force`), unless you know that its process has
+  ended. Kubernetes then starts another one while the old one may still write.
+- **After you restore etcd from a snapshot, restart the nodes.** The list in it can be older than
+  the one that they have.
+- **The certificate in `<cluster>-mtls` is for the nodes.** It has the SPIFFE ID
+  `spiffe://<cluster>.<namespace>.kvcache/node/<cluster>`, and whoever has it can call a node as
+  another node. Do not give it to clients.
 
 Membership status (`.status.nodesActive` etc.) is sourced from the
 in-cluster etcd's `/nodes/` prefix when reachable; the operator falls
@@ -408,7 +538,23 @@ spec:
       volumes:
         - claimUID: <metadata.uid of the PersistentVolumeClaim>
           fromClusterUID: <the UID it records; leave out if it has none>
+          comparedWith:              # if this cluster has tenants, see below
+            recordID: <metadata.uid of the ConfigMap <cluster>-tenants>
+            listVersion: <the version of the list in it>
 ```
+
+**A tenant of this cluster gets what is on the volume under the name of its data,** also if
+that is from somebody else. With `comparedWith` you say for this volume that you have compared
+the names on it with that version of the list, and that they are of the same tenants. Without
+it the condition has the reason `TenantsNotCompared` and says what to add. Each volume needs its
+own, also one that you add later, and a new one if the list has changed before a node has the
+volume. Until then the claim has the annotation `kvcache.io/compared-with`, also if it already
+records this cluster. If a name there is of somebody else, do not take the volume over: neither an approval
+nor `comparedWith` keeps the two apart.
+
+The operator writes to the ConfigMap `<cluster>-tenants` before it takes a volume over. If the
+list has changed since it was compared, that fails and you are asked again. If not, approvals of
+data that have had no effect until then [do not count any more](#whose-data-it-is).
 
 The confirmation covers only these claims. It does not cover others of the same
 source, a claim that replaces one of them, or a later cluster made from the same

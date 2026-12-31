@@ -18,6 +18,7 @@
 #include <grpcpp/security/auth_context.h>
 
 
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -26,6 +27,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <openssl/sha.h>
@@ -33,7 +35,9 @@
 #include "cluster/bloom_publisher.h"  // SketchKeyForTokens
 #include "cluster/drain_gate.h"       // Phase A2.3 — Reserve gate
 #include "cluster/node_directory.h"
+#include "grpc/refusal.h"
 #include "security/identity_check.h"
+#include "security/identity_gate.h"
 #include "security/mtls.h"            // Phase B8.2 — ResolveTenant
 #include "hashing.h"                  // Phase W-2 — canonical kvcache::Fnv1a64
 #include "kvcache/kv_errors.h"
@@ -90,11 +94,20 @@ std::string AsHash(uint64_t hash) {
 }
 std::string NameAsHash(const std::string& tenant) { return AsHash(HashTenantString(tenant)); }
 
-std::string AsLocator(std::string_view bytes) { return "locator " + Hex(bytes); }
-std::string NameAsLocator(const std::string& tenant) {
+// Locator.tenant_id of the tenant.
+std::string LocatorTenant(const std::string& tenant) {
     uint8_t hash[SHA_DIGEST_LENGTH];
     SHA1(reinterpret_cast<const uint8_t*>(tenant.data()), tenant.size(), hash);
-    return AsLocator({reinterpret_cast<const char*>(hash), 16});
+    return std::string(reinterpret_cast<const char*>(hash), 16);
+}
+std::string AsLocator(std::string_view bytes) { return "locator " + Hex(bytes); }
+std::string NameAsLocator(const std::string& tenant) { return AsLocator(LocatorTenant(tenant)); }
+
+// One certificate, as far as the list looks at it.
+std::string CertKey(const security::CertInfo& cert) {
+    std::string key = cert.cn;
+    for (const std::string& uri : cert.uri_sans) key += '\n' + uri;
+    return key;
 }
 
 ::grpc::Status ToGrpcStatus(int rc, const char* op) {
@@ -136,15 +149,22 @@ constexpr std::chrono::seconds kPeerBytesTimeout{120};
 // Clients take messages of up to 4 MiB if they do not ask for more.
 constexpr std::size_t kReadPiece = 1 << 20;
 
+// What the header for calls of other nodes says if the list of tenants has let the
+// client in. The version of the list follows.
+constexpr std::string_view kListed = "listed:";
+
 // For passing a call on to another node, which must not pass it on again. Ends
 // with the call it is for, and at `deadline` in any case: a peer that stands
-// still would otherwise hold the thread for good.
+// still would otherwise hold the thread for good. `list`: the version of the list of
+// tenants that has let the client in, if this node goes by it. Such a node takes no
+// other calls.
 std::unique_ptr<::grpc::ClientContext> PeerContext(
     const ::grpc::ServerContext*          context,
+    std::optional<std::uint64_t>          list,
     std::chrono::system_clock::time_point deadline = PeerDeadline()) {
     auto c = context ? ::grpc::ClientContext::FromServerContext(*context)
                      : std::make_unique<::grpc::ClientContext>();
-    c->AddMetadata("x-kvcache-forwarded", "1");
+    c->AddMetadata("x-kvcache-forwarded", list ? std::string(kListed) + std::to_string(*list) : "1");
     c->set_deadline(deadline);
     return c;
 }
@@ -313,15 +333,16 @@ void NodeDataServiceImpl::RememberForwardedHandle(uint64_t handle,
 }
 
 void NodeDataServiceImpl::ForgetForwardedHandle(uint64_t handle) {
-    std::scoped_lock lk(fwd_handle_mu_, lease_mu_);
+    std::scoped_lock lk(mu_, fwd_handle_mu_, lease_mu_);
     leases_.erase(handle);
     forwarded_handles_.erase(handle);
+    handle_owner_.erase(handle);
 }
 
 std::string NodeDataServiceImpl::ForwardOwnerForHandle(
     ::grpc::ServerContext* context, uint64_t handle) const {
     // The node that forwarded this call to us has already found the owner.
-    if (IsForwardedCall(context)) return {};
+    if (FromPeer(context)) return {};
     std::lock_guard<std::mutex> lk(fwd_handle_mu_);
     auto it = forwarded_handles_.find(handle);
     if (it == forwarded_handles_.end()) return {};
@@ -375,7 +396,7 @@ std::size_t NodeDataServiceImpl::CachedCtxCount() const {
 
 std::size_t NodeDataServiceImpl::TrackedHandles() const {
     std::scoped_lock lk(mu_, fwd_handle_mu_);
-    return handle_to_ctx_.size() + forwarded_handles_.size();
+    return std::max(handle_to_ctx_.size() + forwarded_handles_.size(), handle_owner_.size());
 }
 
 kv_ctx_t* NodeDataServiceImpl::GetOrOpenCtx(uint64_t tenant_hash,
@@ -417,6 +438,7 @@ void NodeDataServiceImpl::ForgetHandle(uint64_t h) {
     handle_to_ctx_.erase(h);
     handle_to_hashes_.erase(h);
     handle_to_cn_.erase(h);
+    handle_owner_.erase(h);
 }
 
 void NodeDataServiceImpl::RememberLease(uint64_t h, std::chrono::seconds ttl) {
@@ -487,7 +509,65 @@ NodeDataServiceImpl::BytesInUse::~BytesInUse() {
 
 bool NodeDataServiceImpl::MayUse(::grpc::ServerContext* context, uint64_t h) {
     return !tenant_cert_binding_enabled_.load(std::memory_order_relaxed) ||
-           IsForwardedCall(context) || CheckHandleOwnership(h, ClientCertCN(context));
+           FromPeer(context) || CheckHandleOwnership(h, ClientCertCN(context));
+}
+
+bool NodeDataServiceImpl::IsNode(::grpc::ServerContext* context) const {
+    if (trust_domain_.empty()) return false;
+    const auto peer = security::MtlsRegistry::VerifyInternalPeer(ClientCertInfo(context), trust_domain_);
+    return peer && peer->kind == security::MtlsRegistry::WorkloadKind::kNode;
+}
+
+bool NodeDataServiceImpl::FromPeer(::grpc::ServerContext* context) const {
+    if (!gate_ || !IsForwardedCall(context)) return IsForwardedCall(context);
+    const auto       value = context->client_metadata().find("x-kvcache-forwarded")->second;
+    std::string_view how(value.data(), value.size());
+    if (!how.starts_with(kListed)) return false;
+    how.remove_prefix(kListed.size());
+    std::uint64_t version  = 0;
+    const auto [end, err] = std::from_chars(how.data(), how.data() + how.size(), version);
+    return err == std::errc() && end == how.data() + how.size() && gate_->Takes(version) && IsNode(context);
+}
+
+::grpc::Status NodeDataServiceImpl::Admit(::grpc::ServerContext* context, const std::string& named,
+                                          security::TenantForm form, Admitted* got) const {
+    if (IsForwardedCall(context) && IsNode(context)) {
+        return {::grpc::StatusCode::UNAVAILABLE, "the node that passed this call on does not go by the list of tenants "
+                                                 "yet, or by one that is older than the list of this node"};
+    }
+    auto d = gate_->Decide(ClientCertInfo(context), named, form);
+    if (auto s = Refusal(d); !s.ok()) return s;
+    *got = {std::move(d.data), d.version};
+    return ::grpc::Status::OK;
+}
+
+::grpc::Status NodeDataServiceImpl::AdmitHandle(::grpc::ServerContext* context, uint64_t h,
+                                                std::optional<uint64_t>* list, bool to_release) const {
+    if (!gate_ || FromPeer(context)) return ::grpc::Status::OK;
+    HandleOwner owner;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (const auto it = handle_owner_.find(h); it != handle_owner_.end()) owner = it->second;
+    }
+    // Who is not on the list any more can still let go of what it has. Nobody else
+    // would, and the entry would stay in memory. That goes for another node as well.
+    if (to_release && !owner.cert.empty() && owner.cert == CertKey(ClientCertInfo(context))) {
+        return ::grpc::Status::OK;
+    }
+    Admitted who;
+    if (auto s = Admit(context, "", nullptr, &who); !s.ok()) return s;
+    if (owner.data != LocatorTenant(who.data)) {
+        return {::grpc::StatusCode::PERMISSION_DENIED, "the handle is not one of this tenant"};
+    }
+    *list = who.list;
+    return ::grpc::Status::OK;
+}
+
+void NodeDataServiceImpl::RememberOwner(::grpc::ServerContext* context, uint64_t h, std::string data) {
+    if (!gate_) return;
+    HandleOwner owner{std::move(data), CertKey(ClientCertInfo(context))};
+    std::lock_guard<std::mutex> lk(mu_);
+    handle_owner_[h] = std::move(owner);
 }
 
 void NodeDataServiceImpl::ForgetExpiredWrites() {
@@ -547,12 +627,7 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
     // `x-kvcache-forwarded` metadata header; receivers that see the
     // header serve the request locally regardless of HRW (the sender
     // already made the routing decision).
-    static constexpr char kForwardedHeader[] = "x-kvcache-forwarded";
-    bool already_forwarded = false;
-    if (context) {
-        const auto& md = context->client_metadata();
-        already_forwarded = md.find(kForwardedHeader) != md.end();
-    }
+    const bool already_forwarded = FromPeer(context);
     // Phase N-3 — direct (non-forwarded) requests must show a client
     // cert whose CN matches the request's tenant. Forwarded requests
     // ride the cluster's peer cert (N-2) so the binding was already
@@ -560,8 +635,9 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
     // a chicken-and-egg loop.
     // Phase Q-6 — the hash on the wire decides which data is read. Zero means that the
     // client does not send one; then it is derived from the name the way Reserve does.
-    const uint64_t th = request->tenant_id_hash() != 0 ? request->tenant_id_hash()
-                                                       : HashTenantString(request->tenant_id());
+    uint64_t th = request->tenant_id_hash() != 0 ? request->tenant_id_hash()
+                                                 : HashTenantString(request->tenant_id());
+    const bool by_name = th == HashTenantString(request->tenant_id());
     if (tenant_cert_binding_enabled_.load(std::memory_order_relaxed) &&
         !already_forwarded) {
         // Phase B8.2 — resolve the cert's authoritative tenant via the
@@ -586,13 +662,28 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
     }
     if (identity_check_ && !already_forwarded) {
         const auto cert = ClientCertInfo(context);
-        if (th == HashTenantString(request->tenant_id())) {
+        if (by_name) {
             identity_check_->Record(security::IdentityCheck::Api::kKv, cert, request->tenant_id(),
                                     request->tenant_id());
         } else {
             identity_check_->Record(security::IdentityCheck::Api::kKv, cert, AsHash(th), AsHash(th),
                                     NameAsHash);
         }
+    }
+    kvcache::proto::LookupRequest admitted;  // names the data that the client gets
+    std::optional<uint64_t>       list;      // the version that says so
+    if (gate_ && !already_forwarded) {
+        Admitted who;
+        if (auto s = by_name ? Admit(context, request->tenant_id(), nullptr, &who)
+                             : Admit(context, AsHash(th), NameAsHash, &who); !s.ok()) {
+            return s;
+        }
+        list     = who.list;
+        th       = HashTenantString(who.data);
+        admitted = *request;
+        admitted.set_tenant_id(who.data);
+        admitted.set_tenant_id_hash(th);
+        request = &admitted;
     }
     if (ring_ && !already_forwarded && !self_node_id_.empty()) {
         // Token vector is read repeatedly; pack as bytes once.
@@ -610,13 +701,14 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
                 return {::grpc::StatusCode::UNAVAILABLE,
                          "Lookup forward: peer '" + owner + "' unreachable"};
             }
-            const auto fctx = PeerContext(context);
+            const auto fctx = PeerContext(context, list);
             auto status = peer->stub->Lookup(fctx.get(), *request, response);
             // Phase Q-2 — remember (handle → owner) so subsequent
             // Fetch/Release on this read handle also forwards here.
             if (status.ok() && response->hit() &&
                 response->server_handle() != 0) {
                 RememberForwardedHandle(response->server_handle(), owner);
+                RememberOwner(context, response->server_handle(), LocatorTenant(request->tenant_id()));
             }
             return status;
         }
@@ -669,7 +761,7 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
                 if (!directory_->PeerMaybeHas(peer_id, skey)) continue;
                 auto peer = GetPeerStub(peer_id);
                 if (!peer) continue;  // try next peer
-                const auto fctx = PeerContext(context, probe_until);
+                const auto fctx = PeerContext(context, list, probe_until);
                 auto status =
                     peer->stub->Lookup(fctx.get(), *request, response);
                 // A successful forward (hit OR clean miss) ends the
@@ -681,6 +773,8 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
                         response->server_handle() != 0) {
                         RememberForwardedHandle(
                             response->server_handle(), peer_id);
+                        RememberOwner(context, response->server_handle(),
+                                      LocatorTenant(request->tenant_id()));
                     }
                     return status;
                 }
@@ -696,6 +790,7 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
     if (tenant_cert_binding_enabled_.load(std::memory_order_relaxed)) {
         RecordHandleCN(handle, ClientCertCN(context));
     }
+    RememberOwner(context, handle, LocatorTenant(request->tenant_id()));
     response->set_hit(true);
     ToProtoLocator(meta, response->mutable_locator());
     response->set_server_handle(handle);
@@ -728,12 +823,7 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
     // primary off those and forward when we're not the owner. The
     // x-kvcache-forwarded metadata header guards against forward
     // loops the same way Lookup's path does.
-    static constexpr char kForwardedHeader[] = "x-kvcache-forwarded";
-    bool already_forwarded = false;
-    if (context) {
-        const auto& md = context->client_metadata();
-        already_forwarded = md.find(kForwardedHeader) != md.end();
-    }
+    const bool already_forwarded = FromPeer(context);
     // Phase N-4 — extend tenant-cert binding to Reserve. The wire's
     // 16-byte locator.tenant_id MUST equal SHA-1(cert_CN)[:16] when
     // binding is enabled and the request is direct (not forwarded).
@@ -769,6 +859,19 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
         identity_check_->Record(security::IdentityCheck::Api::kKv, ClientCertInfo(context), named,
                                 named, NameAsLocator);
     }
+    kvcache::proto::ReserveRequest admitted;  // names the data that the client gets
+    std::optional<uint64_t>        list;      // the version that says so
+    if (gate_ && !already_forwarded) {
+        Admitted who;
+        if (auto s = Admit(context, AsLocator(request->locator().tenant_id().substr(0, 17)),
+                           NameAsLocator, &who); !s.ok()) {
+            return s;
+        }
+        list     = who.list;
+        admitted = *request;
+        admitted.mutable_locator()->set_tenant_id(LocatorTenant(who.data));
+        request = &admitted;
+    }
     if (ring_ && !already_forwarded && !self_node_id_.empty()) {
         // The "key bytes" mirror Lookup's encoding but use the
         // Locator's 16-byte tenant_id (already bytes) directly + the
@@ -792,10 +895,11 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
                 return {::grpc::StatusCode::UNAVAILABLE,
                          "Reserve forward: peer '" + owner + "' unreachable"};
             }
-            const auto fctx = PeerContext(context);
+            const auto fctx = PeerContext(context, list);
             auto status = peer->stub->Reserve(fctx.get(), *request, response);
             if (status.ok() && response->server_handle() != 0) {
                 RememberForwardedHandle(response->server_handle(), owner);
+                RememberOwner(context, response->server_handle(), request->locator().tenant_id());
                 RememberLease(response->server_handle(), ttl);
             }
             return status;
@@ -850,6 +954,7 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
     if (tenant_cert_binding_enabled_.load(std::memory_order_relaxed)) {
         RecordHandleCN(h, ClientCertCN(context));
     }
+    RememberOwner(context, h, request->locator().tenant_id());
     response->set_server_handle(h);
     response->set_slot_iova(reinterpret_cast<uint64_t>(slot.addr));
     response->set_slot_bytes(slot.len);
@@ -886,7 +991,9 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
     kvcache::proto::WriteResponse*                        response) {
     kvcache::proto::WriteRequest m;
     if (!in->Read(&m)) return {::grpc::StatusCode::INVALID_ARGUMENT, "Write: no message"};
-    const uint64_t   handle = m.server_handle();
+    const uint64_t handle = m.server_handle();
+    std::optional<uint64_t> list;  // the version that lets the client in
+    if (auto s = AdmitHandle(context, handle, &list); !s.ok()) return s;
     const LeaseInUse in_use(this, handle);
     if (const std::string owner = ForwardOwnerForHandle(context, handle);
         !owner.empty() && owner != self_node_id_) {
@@ -894,7 +1001,7 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
         if (!peer) return {::grpc::StatusCode::UNAVAILABLE,
                             "Write forward: peer '" + owner + "' down"};
         const auto fctx =
-            PeerContext(context, std::chrono::system_clock::now() + kPeerBytesTimeout);
+            PeerContext(context, list, std::chrono::system_clock::now() + kPeerBytesTimeout);
         auto out = peer->stub->Write(fctx.get(), response);
         // If the client breaks off, the owner sees that bytes are missing.
         while (out->Write(m) && in->Read(&m)) {}
@@ -938,45 +1045,57 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
     const kvcache::proto::ReadRequest*                    request,
     ::grpc::ServerWriter<kvcache::proto::ReadResponse>* out) {
     const uint64_t handle = request->server_handle();
+    std::optional<uint64_t> list;
+    ::grpc::Status may    = AdmitHandle(context, handle, &list);  // looked at again for each piece
+    if (!may.ok()) return may;
     if (const std::string owner = ForwardOwnerForHandle(context, handle);
         !owner.empty() && owner != self_node_id_) {
         auto peer = GetPeerStub(owner);
         if (!peer) return {::grpc::StatusCode::UNAVAILABLE,
                             "Read forward: peer '" + owner + "' down"};
         const auto fctx =
-            PeerContext(context, std::chrono::system_clock::now() + kPeerBytesTimeout);
+            PeerContext(context, list, std::chrono::system_clock::now() + kPeerBytesTimeout);
         auto                         in = peer->stub->Read(fctx.get(), *request);
         kvcache::proto::ReadResponse m;
         while (in->Read(&m)) {
-            if (out->Write(m)) continue;
-            fctx->TryCancel();  // the client has gone
+            may = AdmitHandle(context, handle, &list);
+            if (may.ok() && out->Write(m)) continue;
+            fctx->TryCancel();  // the client has gone, or gets no more
             break;
         }
-        return in->Finish();
+        const auto status = in->Finish();
+        return may.ok() ? status : may;
     }
     if (!MayUse(context, handle)) {
         return {::grpc::StatusCode::UNAUTHENTICATED, "Read: handle not owned by caller"};
     }
     kv_ctx_t* ctx = CtxForHandle(handle);
     if (!ctx) return {::grpc::StatusCode::FAILED_PRECONDITION, "no ctx"};
+    const auto piece = [&](const kvcache::proto::ReadResponse& m) {
+        may = AdmitHandle(context, handle, &list);
+        return may.ok() && out->Write(m);
+    };
     const auto send = [](void* user, const void* data, std::size_t n) -> int {
-        auto* to = static_cast<::grpc::ServerWriter<kvcache::proto::ReadResponse>*>(user);
+        auto& to = *static_cast<decltype(piece)*>(user);
         kvcache::proto::ReadResponse m;
         m.set_bytes(n);
         for (std::size_t at = 0; at < n; at += m.data().size()) {
             m.set_data(static_cast<const char*>(data) + at, std::min(kReadPiece, n - at));
-            if (!to->Write(m)) return KV_E_TRANSPORT;  // the client has gone
+            if (!to(m)) return KV_E_TRANSPORT;  // the client has gone, or gets no more
             m.clear_bytes();
         }
         return KV_OK;
     };
-    return ToGrpcStatus(kv_read(ctx, handle, send, out), "kv_read");
+    const auto status = ToGrpcStatus(kv_read(ctx, handle, send, const_cast<void*>(static_cast<const void*>(&piece))), "kv_read");
+    return may.ok() ? status : may;
 }
 
 ::grpc::Status NodeDataServiceImpl::Publish(
     ::grpc::ServerContext* context,
     const kvcache::proto::PublishRequest* request,
     kvcache::proto::PublishResponse*      response) {
+    std::optional<uint64_t> list;
+    if (auto s = AdmitHandle(context, request->server_handle(), &list); !s.ok()) return s;
     const LeaseInUse in_use(this, request->server_handle());
     // Phase Q-2 — if this handle was minted on a peer via a forwarded
     // Reserve, route Publish to the same peer.
@@ -986,12 +1105,12 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
         auto peer = GetPeerStub(owner);
         if (!peer) return {::grpc::StatusCode::UNAVAILABLE,
                             "Publish forward: peer '" + owner + "' down"};
-        const auto fctx = PeerContext(context);
+        const auto fctx = PeerContext(context, list);
         return peer->stub->Publish(fctx.get(), *request, response);
     }
     // Phase N-5 — verify handle ownership for direct calls.
     if (tenant_cert_binding_enabled_.load(std::memory_order_relaxed) &&
-        !IsForwardedCall(context) &&
+        !FromPeer(context) &&
         !CheckHandleOwnership(request->server_handle(),
                                ClientCertCN(context))) {
         return {::grpc::StatusCode::UNAUTHENTICATED,
@@ -1020,18 +1139,20 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
     ::grpc::ServerContext* context,
     const kvcache::proto::FetchRequest* request,
     kvcache::proto::FetchResponse*      response) {
+    std::optional<uint64_t> list;
+    if (auto s = AdmitHandle(context, request->server_handle(), &list); !s.ok()) return s;
     if (const std::string owner =
             ForwardOwnerForHandle(context, request->server_handle());
         !owner.empty() && owner != self_node_id_) {
         auto peer = GetPeerStub(owner);
         if (!peer) return {::grpc::StatusCode::UNAVAILABLE,
                             "Fetch forward: peer '" + owner + "' down"};
-        const auto fctx = PeerContext(context);
+        const auto fctx = PeerContext(context, list);
         return peer->stub->Fetch(fctx.get(), *request, response);
     }
     // Phase N-5 — verify handle ownership for direct calls.
     if (tenant_cert_binding_enabled_.load(std::memory_order_relaxed) &&
-        !IsForwardedCall(context) &&
+        !FromPeer(context) &&
         !CheckHandleOwnership(request->server_handle(),
                                ClientCertCN(context))) {
         return {::grpc::StatusCode::UNAUTHENTICATED,
@@ -1093,6 +1214,8 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
     ::grpc::ServerContext* context,
     const kvcache::proto::SealRequest* request,
     kvcache::proto::SealResponse*      response) {
+    std::optional<uint64_t> list;
+    if (auto s = AdmitHandle(context, request->server_handle(), &list); !s.ok()) return s;
     const LeaseInUse in_use(this, request->server_handle());
     if (const std::string owner =
             ForwardOwnerForHandle(context, request->server_handle());
@@ -1100,14 +1223,14 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
         auto peer = GetPeerStub(owner);
         if (!peer) return {::grpc::StatusCode::UNAVAILABLE,
                             "Seal forward: peer '" + owner + "' down"};
-        const auto fctx = PeerContext(context);
+        const auto fctx = PeerContext(context, list);
         auto status = peer->stub->Seal(fctx.get(), *request, response);
         if (status.ok()) ForgetForwardedHandle(request->server_handle());
         return status;
     }
     // Phase N-5 — verify handle ownership for direct calls.
     if (tenant_cert_binding_enabled_.load(std::memory_order_relaxed) &&
-        !IsForwardedCall(context) &&
+        !FromPeer(context) &&
         !CheckHandleOwnership(request->server_handle(),
                                ClientCertCN(context))) {
         return {::grpc::StatusCode::UNAUTHENTICATED,
@@ -1157,20 +1280,22 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
     ::grpc::ServerContext* context,
     const kvcache::proto::ReleaseRequest* request,
     kvcache::proto::ReleaseResponse*      response) {
+    std::optional<uint64_t> list;
+    if (auto s = AdmitHandle(context, request->server_handle(), &list, /*to_release=*/true); !s.ok()) return s;
     if (const std::string owner =
             ForwardOwnerForHandle(context, request->server_handle());
         !owner.empty() && owner != self_node_id_) {
         auto peer = GetPeerStub(owner);
         if (!peer) return {::grpc::StatusCode::UNAVAILABLE,
                             "Release forward: peer '" + owner + "' down"};
-        const auto fctx = PeerContext(context);
+        const auto fctx = PeerContext(context, list);
         auto status = peer->stub->Release(fctx.get(), *request, response);
         if (status.ok()) ForgetForwardedHandle(request->server_handle());
         return status;
     }
     // Phase N-5 — verify handle ownership for direct calls.
     if (tenant_cert_binding_enabled_.load(std::memory_order_relaxed) &&
-        !IsForwardedCall(context) &&
+        !FromPeer(context) &&
         !CheckHandleOwnership(request->server_handle(),
                                ClientCertCN(context))) {
         return {::grpc::StatusCode::UNAUTHENTICATED,
@@ -1316,6 +1441,10 @@ void SubBridgeCallback(const kv_event_t* event, void* user) {
     ::grpc::ServerContext* context,
     const kvcache::proto::SubscribeRequest* /*request*/,
     ::grpc::ServerWriter<kvcache::proto::Event>* writer) {
+    if (gate_ && !IsNode(context)) {
+        return {::grpc::StatusCode::PERMISSION_DENIED,
+                "Subscribe: these events are about the entries of all tenants"};
+    }
     // Subscribe carries only tenant_id (no model); we use the bootstrap
     // default ctx since HeadlessNode events are process-wide anyway.
     kv_ctx_t* ctx = default_ctx_;

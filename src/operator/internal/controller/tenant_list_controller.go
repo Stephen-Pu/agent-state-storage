@@ -34,6 +34,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
@@ -65,15 +66,22 @@ type TenantListEtcd interface {
 }
 
 type TenantListKey interface {
-	// Get returns the list and the revision of its key, "" and 0 if there is none.
-	Get(ctx context.Context) (string, int64, error)
-	// Put writes the list if the key still has this revision, and returns the new
-	// one. Otherwise it returns errTenantListChanged.
-	Put(ctx context.Context, body string, revision int64) (int64, error)
+	Get(ctx context.Context) (publishedKeys, error)
+	// Put writes the list, and the answers if there are any, in one step. It does so
+	// only if the list is still the one of `live`, and else returns errTenantListChanged.
+	Put(ctx context.Context, live publishedKeys, list, answers string) (publishedKeys, error)
+	// Questions returns what each process of a node asks (tenant_list_age.go).
+	Questions(ctx context.Context) (askingNodes, error)
 	// Reports returns what the nodes have written about the calls that they have seen.
 	Reports(ctx context.Context) (nodeReports, error)
 	DeleteReports(ctx context.Context, keys []string) error
 	Close() error
+}
+
+// publishedKeys is what the nodes find in etcd. "" and 0 if there is none.
+type publishedKeys struct {
+	list, answers string
+	revision      int64 // of the list
 }
 
 // TenantListReconciler works on one cluster at a time, not on one tenant: only who
@@ -102,8 +110,25 @@ func (r *TenantListReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		return ctrl.Result{}, nil
 	}
 
+	// The questions before all that the list is made of, the approvals included.
+	var asked askingNodes
+	etcd, etcdErr := r.Etcd.Open(ctx, &cluster)
+	if etcdErr == nil {
+		defer etcd.Close()
+		if cluster.Spec.TenantListMaxAgeSeconds != nil {
+			asked, etcdErr = etcd.Questions(ctx)
+			was := cluster.DeepCopy()
+			if err := r.reader().Get(ctx, req.NamespacedName, &cluster); err != nil {
+				return ctrl.Result{}, client.IgnoreNotFound(err)
+			}
+			if cluster.UID != was.UID || !equality.Semantic.DeepEqual(cluster.Spec, was.Spec) || !cluster.DeletionTimestamp.IsZero() {
+				return ctrl.Result{}, errTenantListChanged // maybe it has another etcd now
+			}
+		}
+	}
+
 	// The record first: then the tenants are never older than what it says.
-	record, listErr := r.ensureRecord(ctx, &cluster)
+	record, listErr := ensureTenantRecord(ctx, r.Client, r.reader(), &cluster)
 	var all kvcachev1alpha1.KVCacheTenantList
 	if err := r.reader().List(ctx, &all, client.InNamespace(cluster.Namespace)); err != nil {
 		return ctrl.Result{}, err
@@ -118,17 +143,14 @@ func (r *TenantListReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		claims = append(claims, tenantClaim{tenant: t, valid: reason == ""})
 	}
 
-	var etcd TenantListKey
 	if listErr == nil {
-		if etcd, listErr = r.Etcd.Open(ctx, &cluster); listErr == nil {
-			defer etcd.Close()
-		}
+		listErr = etcdErr
 	}
 	var list tenantList
 	var outcomes map[types.UID]tenantOutcome
 	published := r.roundToPublish(ctx, &cluster)
 	if listErr == nil {
-		list, outcomes, listErr = r.write(ctx, etcd, &cluster, record, claims, published)
+		list, outcomes, listErr = r.write(ctx, etcd, &cluster, record, claims, published, asked)
 	}
 	if apierrors.IsConflict(listErr) || apierrors.IsAlreadyExists(listErr) || errors.Is(listErr, errTenantListChanged) {
 		return ctrl.Result{}, listErr // somebody else was faster: again from the start
@@ -147,19 +169,32 @@ func (r *TenantListReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			statusErr = errors.Join(statusErr, client.IgnoreNotFound(r.Status().Update(ctx, c.tenant)))
 		}
 	}
+	again := func(after time.Duration) ctrl.Result { // nobody says when a node asks, either
+		if wantsOnlyListed(&cluster) && (after == 0 || after > tenantListRetryTime) { // nor when the last thing is there
+			after = tenantListRetryTime
+		}
+		if limit := cluster.Spec.TenantListMaxAgeSeconds; limit != nil && (after == 0 || after > questionsReadTime(*limit)) {
+			after = questionsReadTime(*limit)
+		}
+		return ctrl.Result{RequeueAfter: after}
+	}
+	var unapproved []string
+	if listErr == nil && !isFromStart(record, &cluster) {
+		unapproved = list.unapproved()
+	}
 	round, reportErr := r.reportCalls(ctx, etcd, &cluster, record, list, listErr)
-	statusErr = errors.Join(statusErr, reportErr)
+	statusErr = errors.Join(statusErr, reportErr, r.reportAccess(ctx, &cluster, all.Items, unapproved, asked, listErr))
 	if listErr != nil {
 		ctrl.LoggerFrom(ctx).Error(listErr, "the list of tenants is not written")
-		return ctrl.Result{RequeueAfter: tenantListRetryTime}, statusErr
+		return again(tenantListRetryTime), statusErr
 	}
 	if round != published && statusErr == nil {
-		return ctrl.Result{RequeueAfter: roundStartTime}, nil
+		return again(roundStartTime), nil
 	}
 	if len(cluster.Spec.ExpectedCalls) > 0 { // nobody says when a node has reported
-		return ctrl.Result{RequeueAfter: nodeReportsReadTime}, statusErr
+		return again(nodeReportsReadTime), statusErr
 	}
-	return ctrl.Result{}, statusErr
+	return again(0), statusErr
 }
 
 func tenantListConditions(t *kvcachev1alpha1.KVCacheTenant, o tenantOutcome, err error) []metav1.Condition {
@@ -184,8 +219,11 @@ func tenantListConditions(t *kvcachev1alpha1.KVCacheTenant, o tenantOutcome, err
 		}
 		ids.Reason = "IdentityTaken"
 		ids.Message = fmt.Sprintf("%d of %d identities; left out: %s", o.listed, total, strings.Join(left, "; "))
+		if o.waits {
+			ids.Reason = "WaitsForNodes"
+		}
 		if o.unapproved {
-			ids.Reason = "NeedsApproval"
+			ids.Reason = "NeedsApproval" // the others wait anyway
 			ids.Message += fmt.Sprintf(". To approve one, copy its entry of allowedIdentities to spec.tenantIdentities "+
 				"of the KVCacheCluster and add tenantUID: %s", t.UID)
 		}
@@ -196,17 +234,19 @@ func tenantListConditions(t *kvcachev1alpha1.KVCacheTenant, o tenantOutcome, err
 }
 
 // write brings the record and etcd to the list that the claims ask for. Every
-// version gets to etcd, also one that an earlier attempt left in the record.
+// version gets to etcd, also one that an earlier attempt left in the record. Only the
+// one that the claims ask for gets the answers: an earlier one was the current one
+// before the questions, and may have an identity that was withdrawn since.
 func (r *TenantListReconciler) write(ctx context.Context, etcd TenantListKey, cluster *kvcachev1alpha1.KVCacheCluster,
-	record *corev1.ConfigMap, claims []tenantClaim, round int64) (tenantList, map[types.UID]tenantOutcome, error) {
-	live, revision, err := etcd.Get(ctx)
+	record *corev1.ConfigMap, claims []tenantClaim, round int64, asked askingNodes) (tenantList, map[types.UID]tenantOutcome, error) {
+	live, err := etcd.Get(ctx)
 	if err != nil {
 		return tenantList{}, nil, err
 	}
 
 	if round == sameRound {
 		var there publishedList
-		_ = json.Unmarshal([]byte(live), &there) // none if that is not a list
+		_ = json.Unmarshal([]byte(live.list), &there) // none if that is not a list
 		round = there.Round
 	}
 
@@ -216,21 +256,39 @@ func (r *TenantListReconciler) write(ctx context.Context, etcd TenantListKey, cl
 			return tenantList{}, nil, fmt.Errorf("ConfigMap %s: %w", record.Name, err)
 		}
 	}
-	if there, err := parseTenantList(live); err == nil {
+	if there, err := parseTenantList(live.list); err == nil {
 		if there.Namespace != cluster.Namespace {
 			return tenantList{}, nil, fmt.Errorf("a KVCacheCluster %q of namespace %q uses the same etcd; give one of the two another name",
 				cluster.Name, there.Namespace)
 		}
 		if there.Version > list.Version { // the record is lost, or an old one was restored
 			list = there
+			var least int64
+			for _, old := range list.Retired {
+				least = max(least, old.Volumes)
+			}
+			if record, err = otherVolumes(ctx, r.Client, record, least); err != nil { // nobody knows what there was
+				return tenantList{}, nil, err
+			}
 		}
 	}
 
-	rules := tenantRules{record: string(record.UID), identities: cluster.Spec.TenantIdentities}
+	nodes, err := r.nodeLists(ctx, cluster, asked, listVersion(live.list)) // after the read of the list
+	if err != nil {
+		return tenantList{}, nil, err
+	}
+	volumes, err := volumesVersion(record)
+	if err != nil {
+		return tenantList{}, nil, err
+	}
+	rules := tenantRules{record: string(record.UID), identities: cluster.Spec.TenantIdentities, nodes: nodes,
+		fromStart: isFromStart(record, cluster), volumes: volumes, takenOver: volumesTakenOver(record)}
 	if cluster.Spec.TenantData != nil {
 		rules.approvals = cluster.Spec.TenantData.Approvals
 	}
 	for range [maxListSteps]int{} {
+		next, outcomes := nextTenantList(list, claims, rules)
+		current := next.Version == list.Version
 		if list.Version > 0 {
 			body, err := json.Marshal(list)
 			if err != nil {
@@ -242,29 +300,35 @@ func (r *TenantListReconciler) write(ctx context.Context, etcd TenantListKey, cl
 				if err := r.checkApprovals(ctx, cluster); err != nil {
 					return tenantList{}, nil, err
 				}
-				record = record.DeepCopy()
-				record.Data = map[string]string{tenantListKey: string(body)}
-				if err := r.Update(ctx, record); err != nil { // fails if it was changed since it was read
+				if record, err = changeRecord(ctx, r.Client, record, map[string]string{tenantListKey: string(body)}); err != nil {
 					return tenantList{}, nil, err
 				}
 			}
 			if body, err = json.Marshal(publishedList{list, round}); err != nil {
 				return tenantList{}, nil, err
 			}
-			if live != string(body) {
-				if revision, err = etcd.Put(ctx, string(body), revision); err != nil {
+			answers := ""
+			if current {
+				answers = answersFor(list.Version, asked)
+			}
+			if live.list != string(body) || (answers != "" && answers != live.answers) {
+				if live, err = etcd.Put(ctx, live, string(body), answers); err != nil {
 					return tenantList{}, nil, err
 				}
-				live = string(body)
 			}
 		}
-		next, outcomes := nextTenantList(list, claims, rules)
-		if next.Version == list.Version {
+		if current {
 			return list, outcomes, nil
 		}
 		list = next
 	}
 	return tenantList{}, nil, errors.New("the list of tenants does not settle") // a bug: see maxListSteps
+}
+
+// listVersion is 0 if that is no list.
+func listVersion(body string) int64 {
+	l, _ := parseTenantList(body)
+	return l.Version
 }
 
 func parseTenantList(body string) (tenantList, error) {
@@ -279,28 +343,16 @@ func parseTenantList(body string) (tenantList, error) {
 	return l, nil
 }
 
-// ensureRecord returns the record, and makes an empty one if there is none: the
-// approvals have to name its uid.
-func (r *TenantListReconciler) ensureRecord(ctx context.Context, cluster *kvcachev1alpha1.KVCacheCluster) (*corev1.ConfigMap, error) {
-	record := &corev1.ConfigMap{}
-	err := r.reader().Get(ctx, types.NamespacedName{Namespace: cluster.Namespace, Name: TenantListRecordName(cluster.Name)}, record)
-	if apierrors.IsNotFound(err) {
-		record = &corev1.ConfigMap{ObjectMeta: childObjectMeta(cluster, "tenants")}
-		record.Annotations = map[string]string{aboutAnnotation: "Says which tenant owns which data of this cluster. " +
-			"Keep it for as long as the volumes with the sessions."}
-		err = r.Create(ctx, record)
-	}
-	return record, err
-}
-
 // checkApprovals tells whether the cluster and its approvals are still what they
-// were when the list was worked out.
+// were when the list was worked out. The mode as well: nodes that go by the list can
+// only have started after it changed, so with a list that is in etcd by now.
 func (r *TenantListReconciler) checkApprovals(ctx context.Context, cluster *kvcachev1alpha1.KVCacheCluster) error {
 	var now kvcachev1alpha1.KVCacheCluster
 	if err := r.reader().Get(ctx, client.ObjectKeyFromObject(cluster), &now); client.IgnoreNotFound(err) != nil {
 		return err
 	}
 	if now.UID != cluster.UID || !now.DeletionTimestamp.IsZero() ||
+		!equality.Semantic.DeepEqual(now.Spec.TenantAccess, cluster.Spec.TenantAccess) ||
 		!equality.Semantic.DeepEqual(now.Spec.TenantData, cluster.Spec.TenantData) ||
 		!equality.Semantic.DeepEqual(now.Spec.TenantIdentities, cluster.Spec.TenantIdentities) {
 		return errTenantListChanged
@@ -324,6 +376,8 @@ func (r *TenantListReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			builder.WithPredicates(predicate.Or(predicate.GenerationChangedPredicate{}, etcdAccessChanged))).
 		Watches(&kvcachev1alpha1.KVCacheTenant{}, handler.EnqueueRequestsFromMapFunc(clusterOfTenant),
 			builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		// An etcd that does not answer must not make the lists of other clusters old.
+		WithOptions(controller.Options{MaxConcurrentReconciles: 8}).
 		Complete(r)
 }
 
@@ -355,35 +409,54 @@ type etcdTenantList struct {
 	timeout time.Duration
 }
 
-func (e *etcdTenantList) Get(ctx context.Context) (string, int64, error) {
+func (e *etcdTenantList) Get(ctx context.Context) (publishedKeys, error) {
 	ctx, cancel := context.WithTimeout(ctx, e.timeout)
 	defer cancel()
-	resp, err := e.Client.Get(ctx, TenantListEtcdKey(e.cluster))
+	list, answers := TenantListEtcdKey(e.cluster), tenantListAnswersKey(e.cluster)
+	resp, err := e.Txn(ctx).Then(clientv3.OpGet(list), clientv3.OpGet(answers)).Commit()
 	if err != nil {
-		return "", 0, fmt.Errorf("etcd get: %w", err)
+		return publishedKeys{}, fmt.Errorf("etcd get: %w", err)
 	}
-	if len(resp.Kvs) == 0 {
-		return "", 0, nil
+	var live publishedKeys
+	for _, r := range resp.Responses {
+		for _, kv := range r.GetResponseRange().Kvs {
+			if string(kv.Key) == list {
+				live.list, live.revision = string(kv.Value), kv.ModRevision
+			} else {
+				live.answers = string(kv.Value)
+			}
+		}
 	}
-	return string(resp.Kvs[0].Value), resp.Kvs[0].ModRevision, nil
+	return live, nil
 }
 
-func (e *etcdTenantList) Put(ctx context.Context, body string, revision int64) (int64, error) {
+func (e *etcdTenantList) Put(ctx context.Context, live publishedKeys, list, answers string) (publishedKeys, error) {
 	ctx, cancel := context.WithTimeout(ctx, e.timeout)
 	defer cancel()
-	key, prefix := TenantListEtcdKey(e.cluster), tenantListEtcdPrefix(e.cluster)
-	resp, err := e.Txn(ctx).
-		If(clientv3.Compare(clientv3.ModRevision(key), "=", revision)).
-		// Older operators wrote one entry per identity beside this key.
-		Then(clientv3.OpDelete(prefix, clientv3.WithRange(key)),
-			clientv3.OpPut(key, body),
-			clientv3.OpDelete(key+"\x00", clientv3.WithRange(clientv3.GetPrefixRangeEnd(prefix)))).
-		Commit()
+	key, answersKey, prefix := TenantListEtcdKey(e.cluster), tenantListAnswersKey(e.cluster), tenantListEtcdPrefix(e.cluster)
+	ops := []clientv3.Op{ // older operators wrote one entry per identity beside these keys
+		clientv3.OpDelete(prefix, clientv3.WithRange(answersKey)),
+		clientv3.OpDelete(answersKey+"\x00", clientv3.WithRange(key)),
+		clientv3.OpDelete(key+"\x00", clientv3.WithRange(clientv3.GetPrefixRangeEnd(prefix))),
+	}
+	now := live
+	if list != live.list {
+		now.list = list
+		ops = append(ops, clientv3.OpPut(key, list))
+	}
+	if answers != "" {
+		now.answers = answers
+		ops = append(ops, clientv3.OpPut(answersKey, answers))
+	}
+	resp, err := e.Txn(ctx).If(clientv3.Compare(clientv3.ModRevision(key), "=", live.revision)).Then(ops...).Commit()
 	if err != nil {
-		return 0, fmt.Errorf("etcd put: %w", err)
+		return live, fmt.Errorf("etcd put: %w", err)
 	}
 	if !resp.Succeeded {
-		return 0, errTenantListChanged
+		return live, errTenantListChanged
 	}
-	return resp.Header.Revision, nil
+	if list != live.list {
+		now.revision = resp.Header.Revision
+	}
+	return now, nil
 }

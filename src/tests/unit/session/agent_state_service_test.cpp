@@ -8,9 +8,11 @@
 #include <grpcpp/grpcpp.h>
 #include <grpcpp/security/credentials.h>
 
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <set>
 #include <sstream>
@@ -23,6 +25,8 @@
 #include "kvcache/kv_abi.h"
 #include "node.grpc.pb.h"
 #include "security/identity_check.h"
+#include "security/identity_gate.h"
+#include "../tls_certs.h"
 
 namespace asv1 = ::agentstate::v1;
 using kvcache::node::grpc_server::GrpcServer;
@@ -589,6 +593,181 @@ TEST(AgentStateServiceTls, TlsTenantComesFromCertificate) {
     EXPECT_EQ(resp.items_size(), 3);
     server.Stop();
     Sh("rm -rf " + d);
+}
+
+// ---- Only the list of tenants counts ---------------------------------------
+
+namespace {
+
+using ::grpc::StatusCode;
+namespace security = kvcache::node::security;
+
+struct OnlyListedTls : ::testing::Test {
+    void SetUp() override {
+        if (!ca.Ok()) GTEST_SKIP() << "openssl(1) not on PATH";
+        ASSERT_TRUE(ca.Make("acme", "acme"));
+        std::string err;
+        store = OrderedLogStore::Open("", &err);
+        blobs = BlobStore::Open(ca.Path("blobs"), &err);
+        ASSERT_TRUE(store && blobs) << err;
+        svc = std::make_unique<AgentStateServiceImpl>(store.get(), blobs.get());
+        svc->EnableCertTenant(nullptr);
+        svc->SetIdentityGate(&gate);
+        server = std::make_unique<GrpcServer>(ca.Listener(), svc.get());
+        ASSERT_TRUE(server->Ok()) << server->error();
+        stub = asv1::AgentState::NewStub(ca.Connect(server->BoundPort(), "acme"));
+    }
+    void TearDown() override {
+        if (server) server->Stop();
+    }
+
+    // acme acts for the tenant 0af, whose data has this name.
+    void List(const std::string& data) {
+        security::Identity id;
+        id.tenant = "0af";
+        id.data   = data;
+        list.Replace({{"acme", id}}, {}, list.List().version + 1);
+    }
+    void ListNobody() { list.Replace({}, {}, list.List().version + 1); }
+
+    ::grpc::Status Append(const std::string& tenant) {
+        ::grpc::ClientContext    ctx;
+        asv1::AppendItemsRequest req;
+        req.set_tenant(tenant);
+        req.set_session("s");
+        req.add_items("x");
+        asv1::AppendItemsResponse resp;
+        return stub->AppendItems(&ctx, req, &resp);
+    }
+    int Items() {
+        ::grpc::ClientContext ctx;
+        asv1::GetItemsRequest req;
+        req.set_session("s");
+        asv1::GetItemsResponse resp;
+        const auto             s = stub->GetItems(&ctx, req, &resp);
+        EXPECT_TRUE(s.ok()) << s.error_message();
+        return resp.items_size();
+    }
+    // Uploads "ab" in two pieces, and calls `between` when the node has the first one.
+    ::grpc::Status Upload(const std::function<void()>& between) {
+        const auto files = [&] {
+            std::error_code ec;
+            int             n = 0;
+            for (std::filesystem::recursive_directory_iterator it(ca.Path("blobs"), ec), end; !ec && it != end; it.increment(ec)) {
+                n += it->is_regular_file(ec);
+            }
+            return n;
+        };
+        const int             before = files();
+        ::grpc::ClientContext ctx;
+        asv1::PutBlobResponse resp;
+        auto                  out = stub->PutBlob(&ctx, &resp);
+        asv1::PutBlobChunk    chunk;
+        chunk.set_name("b");
+        chunk.set_data("a");
+        EXPECT_TRUE(out->Write(chunk));
+        const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (files() == before && std::chrono::steady_clock::now() < end) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        EXPECT_GT(files(), before);
+        between();
+        chunk.set_data("b");
+        out->Write(chunk);
+        out->WritesDone();
+        return out->Finish();
+    }
+    bool HasBlob() {
+        ::grpc::ClientContext ctx;
+        asv1::StatBlobRequest req;
+        req.set_name("b");
+        asv1::StatBlobResponse resp;
+        EXPECT_TRUE(stub->StatBlob(&ctx, req, &resp).ok());
+        return resp.exists();
+    }
+
+    TestCa                                 ca;
+    security::MtlsRegistry                 list;
+    security::IdentityGate                 gate{&list};
+    std::unique_ptr<OrderedLogStore>       store;
+    std::unique_ptr<BlobStore>             blobs;
+    std::unique_ptr<AgentStateServiceImpl> svc;
+    std::unique_ptr<GrpcServer>            server;
+    std::unique_ptr<asv1::AgentState::Stub> stub;
+};
+
+}  // namespace
+
+TEST_F(AgentStateServiceTest, WithoutACertificateNobodyIsListed) {
+    security::MtlsRegistry list;
+    security::IdentityGate gate(&list);
+    svc_->SetIdentityGate(&gate);
+    security::Identity id;
+    id.tenant = id.data = "t";
+    list.Replace({{"t", id}}, {}, 1);
+    ::grpc::ClientContext ctx;
+    asv1::GetItemsRequest req;
+    req.set_tenant("t");
+    req.set_session("s");
+    asv1::GetItemsResponse resp;
+    EXPECT_EQ(stub_->GetItems(&ctx, req, &resp).error_code(), StatusCode::PERMISSION_DENIED);
+}
+
+TEST_F(OnlyListedTls, TheListSaysWhoGetsWhichData) {
+    EXPECT_EQ(Append("").error_code(), StatusCode::UNAVAILABLE);  // the list has not been read
+    ListNobody();
+    EXPECT_EQ(Append("").error_code(), StatusCode::PERMISSION_DENIED);
+    EXPECT_EQ(Append("acme").error_code(), StatusCode::PERMISSION_DENIED);
+
+    List("acme-data");
+    for (const char* tenant : {"", "0af", "acme-data"}) EXPECT_TRUE(Append(tenant).ok()) << tenant;
+    const auto s = Append("acme");  // what the certificate says is no name of a tenant any more
+    EXPECT_EQ(s.error_code(), StatusCode::PERMISSION_DENIED);
+    EXPECT_EQ(s.error_message().find("acme-data"), std::string::npos) << s.error_message();
+    EXPECT_EQ(Items(), 3);
+    List("other-data");
+    EXPECT_EQ(Items(), 0);
+    List("acme-data");
+    EXPECT_EQ(Items(), 3);
+
+    ListNobody();
+    EXPECT_EQ(Append("").error_code(), StatusCode::PERMISSION_DENIED);
+}
+
+TEST_F(OnlyListedTls, AnUploadIsLookedAtAgainBeforeItCounts) {
+    List("acme-data");
+    EXPECT_EQ(Upload([&] { ListNobody(); }).error_code(), StatusCode::PERMISSION_DENIED);
+    List("acme-data");
+    EXPECT_FALSE(HasBlob());
+    // The data that it was meant for belongs to somebody else by now.
+    EXPECT_EQ(Upload([&] { List("other-data"); }).error_code(), StatusCode::ABORTED);
+    EXPECT_FALSE(HasBlob());
+    List("acme-data");
+    EXPECT_FALSE(HasBlob());
+    EXPECT_TRUE(Upload([&] { List("acme-data"); }).ok());  // another list, the same data
+    EXPECT_TRUE(HasBlob());
+}
+
+TEST_F(OnlyListedTls, ADownloadEndsWithTheIdentity) {
+    List("acme-data");
+    std::string err;
+    auto        w = blobs->Create("acme-data", "b", &err);
+    ASSERT_TRUE(w) << err;
+    const std::string mib(1 << 20, 'x');
+    for (int i = 0; i < 64; ++i) ASSERT_TRUE(w->Write(mib.data(), mib.size(), &err)) << err;
+    ASSERT_TRUE(w->Commit(&err)) << err;
+
+    ::grpc::ClientContext ctx;
+    asv1::GetBlobRequest  req;
+    req.set_name("b");
+    auto            in = stub->GetBlob(&ctx, req);
+    asv1::BlobChunk chunk;
+    ASSERT_TRUE(in->Read(&chunk));
+    ListNobody();
+    std::size_t got = chunk.data().size();
+    while (in->Read(&chunk)) got += chunk.data().size();
+    EXPECT_EQ(in->Finish().error_code(), StatusCode::PERMISSION_DENIED);
+    EXPECT_LT(got, 64u << 20);
 }
 
 // ---- Wiring: NodeData and AgentState on one GrpcServer --------------------
