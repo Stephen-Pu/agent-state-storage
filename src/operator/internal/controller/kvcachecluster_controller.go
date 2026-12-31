@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -34,6 +35,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -302,6 +304,48 @@ func (o notOwned) Error() string {
 		"kubectl -n %s delete %s %s", o.kind, o.GetName(), o.GetNamespace(), strings.ToLower(o.kind), o.GetName())
 }
 
+// leftover returns a notOwned error if something that a deleted cluster of the same name has
+// left still mounts a Secret of this one. A pod mounts it by name, so it would get the new
+// Secret as soon as there is one. Pods that the operator did not make do not count: they may
+// wait for the Secret.
+func (r *KVCacheClusterReconciler) leftover(ctx context.Context, cluster *kvcachev1alpha1.KVCacheCluster) error {
+	mounts := func(pod *corev1.PodSpec) bool {
+		return slices.ContainsFunc(pod.Volumes, func(v corev1.Volume) bool {
+			return v.Secret != nil && (v.Secret.SecretName == MtlsSecretName(cluster.Name) ||
+				v.Secret.SecretName == EtcdAccessSecretName(cluster.Name))
+		})
+	}
+	of := []client.ListOption{client.InNamespace(cluster.Namespace), client.MatchingLabels{"kvcache.io/cluster": cluster.Name}}
+	var sets appsv1.StatefulSetList
+	if err := r.reader().List(ctx, &sets, of...); err != nil {
+		return err
+	}
+	ours := map[types.UID]bool{}
+	for i := range sets.Items {
+		s := &sets.Items[i]
+		if metav1.IsControlledBy(s, cluster) {
+			ours[s.UID] = true
+		} else if mounts(&s.Spec.Template.Spec) {
+			return notOwned{"StatefulSet", s}
+		}
+	}
+	// After the StatefulSets: one of them could make another pod in between.
+	var pods corev1.PodList
+	if err := r.reader().List(ctx, &pods, of...); err != nil {
+		return err
+	}
+	for i := range pods.Items {
+		p := &pods.Items[i]
+		if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed || !mounts(&p.Spec) {
+			continue
+		}
+		if o := metav1.GetControllerOf(p); o == nil || !ours[o.UID] {
+			return notOwned{"Pod", p}
+		}
+	}
+	return nil
+}
+
 // waitIfNotOwned is for a Secret that every pod would start with. Whoever has a certificate or
 // a password of the other cluster could use this one with it, so nothing is started or changed.
 func (r *KVCacheClusterReconciler) waitIfNotOwned(ctx context.Context,
@@ -364,6 +408,8 @@ func (r *KVCacheClusterReconciler) ensureMtlsSecret(
 			return time.Time{}, notOwned{"Secret", live}
 		}
 	} else if !apierrors.IsNotFound(err) {
+		return time.Time{}, err
+	} else if err := r.leftover(ctx, cluster); err != nil {
 		return time.Time{}, err
 	}
 

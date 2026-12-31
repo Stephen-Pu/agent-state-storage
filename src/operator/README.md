@@ -616,7 +616,10 @@ or change these objects when they belong to another cluster, or to nobody. Meanw
 
 - `<cluster>-mtls` and `<cluster>-etcd-access`: no pod is started or changed. With the CA of the
   deleted cluster, whoever has a certificate from it would get into the new one under the same name.
-- the StatefulSet `<cluster>-nodes`: no node is started or changed.
+- StatefulSets and pods of the deleted cluster: while one of them mounts these Secrets, the new
+  cluster gets no Secrets and no pods. A pod mounts a Secret by its name, so an old one would have
+  the new certificate and the new password of etcd a minute or so after they are made. A pod of
+  your own that mounts one of them is not waited for, and gets the new one.
 
 So a new cluster has a new CA, and its clients need new certificates. **To go on with a CA on
 purpose,** for example after a restore, make this cluster the controller of the Secret. Then every

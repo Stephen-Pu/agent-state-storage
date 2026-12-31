@@ -438,7 +438,11 @@ func TestStatefulSetOfAnotherClusterIsLeftAlone(t *testing.T) {
 	a.UID = "uid-a"
 	left := DesiredStatefulSet(a, true, false)
 	b := clusterB(3)
-	r, cli := newReconciler(t, b, left)
+	r, cli := newReconciler(t, b)
+	withSecrets(t, r, b)
+	if err := cli.Create(context.Background(), left); err != nil {
+		t.Fatal(err)
+	}
 	reconcileOnce(t, r, b)
 	sts := liveNodes(t, cli, b)
 	if *sts.Spec.Replicas != 1 || len(sts.OwnerReferences) != 0 {

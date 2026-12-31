@@ -18,6 +18,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -343,6 +344,7 @@ func TestEtcdOfAnotherOwnerIsNotReplaced(t *testing.T) {
 	c.UID = "uid-b"
 	c.Spec.Etcd = &kvcachev1alpha1.EtcdSpec{AccessControl: "Enabled"}
 	r, cli := newReconciler(t, c)
+	withSecrets(t, r, c)
 	openEtcd(t, r, deleted)
 	reconcileOnce(t, r, c)
 	if child(t, cli, c, "etcd") == nil {
@@ -500,6 +502,135 @@ func TestSecretsOfAnotherOwnerAreNotUsed(t *testing.T) {
 		}
 		if s := live(); !metav1.IsControlledBy(s, c) || bytes.Equal(s.Data[mtlsKeyCACert], old.Data[mtlsKeyCACert]) || users.calls != 1 {
 			t.Errorf("%s: after it was gone: owned by %+v, etcd got passwords %d times", name, s.OwnerReferences, users.calls)
+		}
+	}
+}
+
+// A pod mounts a Secret by its name. One that a deleted cluster has left would get the new
+// Secret as soon as there is one: the CA, a certificate of a node and a password of etcd.
+func TestLeftoversOfADeletedClusterDoNotGetTheNewSecrets(t *testing.T) {
+	ctx := context.Background()
+	deleted, c, other := sampleCluster(), sampleCluster(), sampleCluster()
+	deleted.UID, c.UID, other.UID, other.Name = "uid-a", "uid-b", "uid-c", "demo-2"
+	podOf := func(sts *appsv1.StatefulSet, phase corev1.PodPhase) *corev1.Pod {
+		return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: sts.Namespace, Name: sts.Name + "-0", Labels: sts.Spec.Template.Labels,
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(sts, appsv1.SchemeGroupVersion.WithKind("StatefulSet"))}},
+			Spec: sts.Spec.Template.Spec, Status: corev1.PodStatus{Phase: phase}}
+	}
+	set := func(c *kvcachev1alpha1.KVCacheCluster, sts *appsv1.StatefulSet) *appsv1.StatefulSet {
+		sts.UID = "sts-of-" + c.UID
+		return ownedBy(c, sts)
+	}
+	nodes := set(deleted, DesiredStatefulSet(deleted, false, true))
+	etcd := set(deleted, DesiredEtcdStatefulSet(deleted, true))
+	cp := set(deleted, DesiredControlPlaneStatefulSet(deleted, "cp:1", true))
+	orphan, unlabelled := podOf(nodes, corev1.PodRunning), podOf(nodes, corev1.PodPending)
+	orphan.OwnerReferences = nil
+	unlabelled.Name, unlabelled.Labels = "client", map[string]string{"app": "client"}
+	certificatesOnly := set(deleted, DesiredStatefulSet(deleted, false, false))
+	for name, x := range map[string]struct {
+		left  client.Object
+		waits string
+		has   int // Secrets that the new cluster has already
+	}{
+		"StatefulSet of the nodes":     {nodes, "StatefulSet demo-nodes ", 0},
+		"StatefulSet of etcd":          {etcd, "StatefulSet demo-etcd ", 0},
+		"control plane":                {cp, "StatefulSet demo-cp ", 0},
+		"node":                         {podOf(nodes, corev1.PodRunning), "Pod demo-nodes-0 ", 0},
+		"node without a user of etcd":  {podOf(certificatesOnly, corev1.PodRunning), "Pod demo-nodes-0 ", 0},
+		"node of nobody":               {orphan, "Pod demo-nodes-0 ", 0},
+		"node that nobody hears of":    {podOf(nodes, corev1.PodUnknown), "Pod demo-nodes-0 ", 0},
+		"etcd":                         {podOf(etcd, corev1.PodRunning), "Pod demo-etcd-0 ", 0},
+		"etcd, only no passwords yet":  {podOf(etcd, corev1.PodRunning), "Pod demo-etcd-0 ", 1},
+		"node that has ended":          {podOf(nodes, corev1.PodFailed), "", 0},
+		"client that waits for the CA": {unlabelled, "", 0},
+		"node of another cluster":      {podOf(set(other, DesiredStatefulSet(other, false, true)), corev1.PodRunning), "", 0},
+	} {
+		r, cli := newReconciler(t, c.DeepCopy())
+		if x.has > 0 {
+			if _, err := r.ensureMtlsSecret(ctx, c); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := cli.Create(ctx, x.left.DeepCopyObject().(client.Object)); err != nil {
+			t.Fatal(err)
+		}
+		r.EtcdAccess = &fakeEtcdAccess{}
+		secrets := func() (n int) {
+			for _, s := range []string{MtlsSecretName(c.Name), EtcdAccessSecretName(c.Name)} {
+				if err := cli.Get(ctx, client.ObjectKey{Namespace: c.Namespace, Name: s}, &corev1.Secret{}); err == nil {
+					n++
+				}
+			}
+			return n
+		}
+		for range 2 {
+			res, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(c)})
+			if err != nil || x.waits != "" && (res.RequeueAfter == 0 || res.RequeueAfter > heldRequeueInterval) {
+				t.Errorf("%s: it looks again after %v: %v", name, res.RequeueAfter, err)
+			}
+		}
+		ready := meta.FindStatusCondition(liveCluster(t, cli, c).Status.Conditions, "Ready")
+		if x.waits == "" {
+			if secrets() != 2 || ready.Reason == "NotOwned" {
+				t.Errorf("%s: %d Secrets, %+v", name, secrets(), ready)
+			}
+			continue
+		}
+		if n := secrets(); n != x.has {
+			t.Errorf("%s: gets %d new Secrets", name, n-x.has)
+		}
+		if ready == nil || ready.Status != "False" || ready.Reason != "NotOwned" || !strings.HasPrefix(ready.Message, x.waits) {
+			t.Errorf("%s: %+v", name, ready)
+		}
+		if err := cli.Delete(ctx, x.left.DeepCopyObject().(client.Object)); err != nil {
+			t.Fatal(err)
+		}
+		reconcileOnce(t, r, c)
+		if secrets() != 2 || child(t, cli, c, "nodes") == nil {
+			t.Errorf("%s: it is gone, but there are %d Secrets", name, secrets())
+		}
+	}
+}
+
+// Whoever deletes a Secret of a running cluster gets a new one.
+func TestADeletedSecretIsMadeAgainWhileThePodsRun(t *testing.T) {
+	ctx := context.Background()
+	c := sampleCluster()
+	c.UID = "uid-b"
+	r, cli := newReconciler(t, c)
+	r.EtcdAccess = &fakeEtcdAccess{}
+	cli = interceptor.NewClient(cli.(client.WithWatch), interceptor.Funcs{
+		Create: func(ctx context.Context, w client.WithWatch, o client.Object, opts ...client.CreateOption) error {
+			o.SetUID(types.UID("made-" + o.GetName()))
+			return w.Create(ctx, o, opts...)
+		}})
+	r.Client = cli
+	reconcileOnce(t, r, c)
+	for _, suffix := range []string{"nodes", "etcd"} {
+		sts := child(t, cli, c, suffix)
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: sts.Namespace, Name: sts.Name + "-0", Labels: sts.Spec.Template.Labels,
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(sts, appsv1.SchemeGroupVersion.WithKind("StatefulSet"))}},
+			Spec: sts.Spec.Template.Spec, Status: corev1.PodStatus{Phase: corev1.PodRunning}}
+		if sts.UID == "" {
+			t.Fatal("no UID")
+		}
+		if err := cli.Create(ctx, pod); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{MtlsSecretName(c.Name), EtcdAccessSecretName(c.Name)} {
+		key := client.ObjectKey{Namespace: c.Namespace, Name: name}
+		var s corev1.Secret
+		if err := cli.Get(ctx, key, &s); err != nil {
+			t.Fatal(err)
+		}
+		if err := cli.Delete(ctx, &s); err != nil {
+			t.Fatal(err)
+		}
+		reconcileOnce(t, r, c)
+		if err := cli.Get(ctx, key, &s); err != nil {
+			t.Errorf("%s: %v", name, err)
 		}
 	}
 }
