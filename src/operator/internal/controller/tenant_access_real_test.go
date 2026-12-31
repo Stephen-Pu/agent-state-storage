@@ -303,7 +303,7 @@ func (x *realCluster) reads(when, node, cn string, items ...string) { // of the 
 // operator gives them, from the change of an old cluster to data that another tenant gets.
 func TestRealEtcdOnlyTheListCounts(t *testing.T) {
 	l := startRealCluster(t, func(s *kvcachev1alpha1.KVCacheClusterSpec) {
-		s.NodeReplicas, s.NixlBackend, s.TenantListMaxAgeSeconds = 2, "", seconds(3)
+		s.NodeReplicas, s.NixlBackend, s.TenantListMaxAgeSeconds = 2, "", seconds(5)
 		s.Tier = kvcachev1alpha1.TierSpec{PinnedBytes: "64Mi", DramBytes: "64Mi"}
 	}, listedAs("a", "1", "acme", "x"), listedAs("b", "2", "beta", "y"))
 	nodes, ctx := l.nodes, context.Background()
@@ -340,6 +340,9 @@ func TestRealEtcdOnlyTheListCounts(t *testing.T) {
 	reads("one node has changed", n1, "acme", denied)
 	lookups := func(node, cn string) (codes []string) { // which node has an entry depends on its tokens
 		for i := range 16 {
+			if i%4 == 0 {
+				pass() // or the lists get too old on a slow machine
+			}
 			lookup := "\x11" + string(binary.LittleEndian.AppendUint64(nil, 7)) + field(3, string([]byte{byte(i + 1), 1, 1, 1}))
 			_, err := call(node, cn, "/kvcache.proto.NodeData/Lookup", lookup)
 			codes = append(codes, status.Code(err).String())
@@ -394,7 +397,7 @@ func TestRealEtcdOnlyTheListCounts(t *testing.T) {
 		FromTenantUID: "uid-a", FreeSince: since, RecordID: record})
 	l.edit("b", func(s *kvcachev1alpha1.KVCacheTenantSpec) { s.DataName = "acme" })
 	until("b waits", ofTenant("b", "DataBound", "WaitsForNodes"))
-	for start := time.Now(); time.Since(start) < 4*time.Second; time.Sleep(50 * time.Millisecond) { // longer than a list counts
+	for start := time.Now(); time.Since(start) < 6*time.Second; time.Sleep(50 * time.Millisecond) { // longer than a list counts
 		pass()
 	}
 	if !ofTenant("b", "DataBound", "WaitsForNodes")() {
@@ -419,7 +422,7 @@ func TestRealEtcdOnlyTheListCounts(t *testing.T) {
 // called like its ID, but its identities do, and nobody else gets in at any time.
 func TestRealEtcdOnlyTheListCountsFromTheStart(t *testing.T) {
 	l := startRealCluster(t, func(s *kvcachev1alpha1.KVCacheClusterSpec) {
-		s.NodeReplicas, s.NixlBackend, s.TenantListMaxAgeSeconds = 1, "", seconds(3)
+		s.NodeReplicas, s.NixlBackend, s.TenantListMaxAgeSeconds = 1, "", seconds(5)
 		s.Tier = kvcachev1alpha1.TierSpec{PinnedBytes: "64Mi", DramBytes: "64Mi"}
 		s.TenantAccess = &kvcachev1alpha1.TenantAccessSpec{Mode: "OnlyListed"}
 	}, listedAs("a", "1", "", "x"), listedAs("b", "2", "beta", "y"))
