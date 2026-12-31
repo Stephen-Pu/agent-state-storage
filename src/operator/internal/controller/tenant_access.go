@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -23,6 +24,8 @@ import (
 
 const (
 	onlyListedFlag = "--only-listed-tenants"
+	// On the StatefulSet itself: `kubectl rollout undo` brings back earlier flags, not this.
+	onlyListedAnnotation = "kvcache.io/only-listed-tenants"
 
 	conditionOnlyListed  = "OnlyListedTenants"
 	conditionListCurrent = "TenantListCurrent"
@@ -43,6 +46,7 @@ func isOnlyListed(sts *appsv1.StatefulSet) bool {
 func setOnlyListed(sts *appsv1.StatefulSet) {
 	c := &sts.Spec.Template.Spec.Containers[0]
 	c.Args = append(c.Args, onlyListedFlag)
+	metav1.SetMetaDataAnnotation(&sts.ObjectMeta, onlyListedAnnotation, "true")
 }
 
 // nodesOfCluster is nil if there are none.
@@ -58,12 +62,13 @@ func nodesOfCluster(ctx context.Context, from client.Reader, cluster *kvcachev1a
 type tenantAccessPlan struct {
 	onlyListed bool
 	missing    []string
-	hold       bool // leave the nodes as they are: with the new settings they would not start
+	hold       bool // leave the nodes as they are: with the new settings they would not start, or must not
 }
 
-// planTenantAccess is for the nodes that are live, nil if there are none.
+// planTenantAccess is for the nodes that are live, nil if there are none. `unapproved` are
+// the tenants that got their data without an approval, where that does not count any more.
 func planTenantAccess(cluster *kvcachev1alpha1.KVCacheCluster, live *appsv1.StatefulSet,
-	tenants []kvcachev1alpha1.KVCacheTenant) tenantAccessPlan {
+	tenants []kvcachev1alpha1.KVCacheTenant, unapproved []string) tenantAccessPlan {
 	if !wantsOnlyListed(cluster) {
 		return tenantAccessPlan{}
 	}
@@ -74,7 +79,7 @@ func planTenantAccess(cluster *kvcachev1alpha1.KVCacheCluster, live *appsv1.Stat
 	if b := cluster.Spec.NixlBackend; b != "" && b != "loopback" {
 		missing = append(missing, fmt.Sprintf("spec.nixlBackend: loopback (%s does not ask who connects)", b))
 	}
-	if isOnlyListed(live) { // and it stays so, whatever else changes
+	if isOnlyListed(live) || live != nil && live.Annotations[onlyListedAnnotation] != "" { // and it stays so, whatever else changes
 		return tenantAccessPlan{true, missing, len(missing) > 0}
 	}
 	// Whoever can write to etcd can write the list. A new cluster has no such condition yet.
@@ -83,6 +88,9 @@ func planTenantAccess(cluster *kvcachev1alpha1.KVCacheCluster, live *appsv1.Stat
 	if !cluster.Spec.ByoEtcd && (disabled || etcd != nil && etcd.Status == metav1.ConditionFalse ||
 		live != nil && (etcd == nil || etcd.Status != metav1.ConditionTrue)) {
 		missing = append(missing, conditionEtcdAccess)
+	}
+	for _, name := range unapproved { // others may have stored something under these names since
+		missing = append(missing, ofTenant(dataBoundConditionType, name))
 	}
 	was := meta.FindStatusCondition(cluster.Status.Conditions, conditionOnlyListed)
 	if live == nil && (was == nil || was.Reason != reasonNotReady) { // new: it has no clients yet
@@ -93,8 +101,8 @@ func planTenantAccess(cluster *kvcachev1alpha1.KVCacheCluster, live *appsv1.Stat
 			continue
 		}
 		for _, typ := range []string{dataBoundConditionType, identitiesPublishedConditionType} {
-			if !isTrueNow(t.Status.Conditions, typ, t.Generation) {
-				missing = append(missing, fmt.Sprintf("%s of KVCacheTenant %s", typ, t.Name))
+			if m := ofTenant(typ, t.Name); !isTrueNow(t.Status.Conditions, typ, t.Generation) && !slices.Contains(missing, m) {
+				missing = append(missing, m)
 			}
 		}
 	}
@@ -108,20 +116,33 @@ func planTenantAccess(cluster *kvcachev1alpha1.KVCacheCluster, live *appsv1.Stat
 	return tenantAccessPlan{onlyListed: len(missing) == 0, missing: missing}
 }
 
+func ofTenant(condition, name string) string {
+	return fmt.Sprintf("%s of KVCacheTenant %s", condition, name)
+}
+
 func isTrueNow(conditions []metav1.Condition, typ string, generation int64) bool {
 	c := meta.FindStatusCondition(conditions, typ)
 	return c != nil && c.Status == metav1.ConditionTrue && c.ObservedGeneration == generation
 }
 
 func (r *KVCacheClusterReconciler) planTenantAccess(ctx context.Context, cluster *kvcachev1alpha1.KVCacheCluster,
-	live *appsv1.StatefulSet) (tenantAccessPlan, error) {
-	var tenants kvcachev1alpha1.KVCacheTenantList
-	if wantsOnlyListed(cluster) {
-		if err := r.List(ctx, &tenants, client.InNamespace(cluster.Namespace)); err != nil {
-			return tenantAccessPlan{}, err
-		}
+	live *appsv1.StatefulSet, record *corev1.ConfigMap) (tenantAccessPlan, error) {
+	if !wantsOnlyListed(cluster) {
+		return tenantAccessPlan{}, nil
 	}
-	return planTenantAccess(cluster, live, tenants.Items), nil
+	var tenants kvcachev1alpha1.KVCacheTenantList
+	if err := r.List(ctx, &tenants, client.InNamespace(cluster.Namespace)); err != nil {
+		return tenantAccessPlan{}, err
+	}
+	var unapproved []string
+	if body := record.Data[tenantListKey]; body != "" && !isFromStart(record, cluster) {
+		list, err := parseTenantList(body)
+		if err != nil {
+			return tenantAccessPlan{}, fmt.Errorf("ConfigMap %s: %w", record.Name, err)
+		}
+		unapproved = list.unapproved()
+	}
+	return planTenantAccess(cluster, live, tenants.Items, unapproved), nil
 }
 
 // ---- from one tenant to another --------------------------------------------
@@ -218,14 +239,14 @@ func allUpdated(sts *appsv1.StatefulSet, replicas int32) bool {
 // they have a list that counts. The two differ: a node with the new rule whose list is
 // too old lets nobody in.
 func (r *TenantListReconciler) reportAccess(ctx context.Context, cluster *kvcachev1alpha1.KVCacheCluster,
-	tenants []kvcachev1alpha1.KVCacheTenant, asked askingNodes, listErr error) error {
+	tenants []kvcachev1alpha1.KVCacheTenant, unapproved []string, asked askingNodes, listErr error) error {
 	before := cluster.Status.DeepCopy()
 	if wantsOnlyListed(cluster) {
 		live, err := nodesOfCluster(ctx, r.Client, cluster)
 		if err != nil {
 			return err
 		}
-		plan := planTenantAccess(cluster, live, tenants)
+		plan := planTenantAccess(cluster, live, tenants, unapproved)
 		meta.SetStatusCondition(&cluster.Status.Conditions, onlyListedCondition(cluster, live, plan, asked, listErr))
 	} else {
 		meta.RemoveStatusCondition(&cluster.Status.Conditions, conditionOnlyListed)
@@ -245,8 +266,11 @@ func onlyListedCondition(cluster *kvcachev1alpha1.KVCacheCluster, live *appsv1.S
 	asked askingNodes, listErr error) metav1.Condition {
 	c := metav1.Condition{Type: conditionOnlyListed, ObservedGeneration: cluster.Generation, Status: metav1.ConditionFalse}
 	switch {
-	case isOnlyListed(live) && len(plan.missing) > 0:
-		c.Reason, c.Message = "Held", "the nodes keep their old settings, because they would not start without "+strings.Join(plan.missing, ", ")
+	case plan.hold:
+		c.Reason, c.Message = "Held", "the nodes are not started without "+strings.Join(shorten(plan.missing), ", ")
+		if live != nil {
+			c.Message = "the nodes keep their old settings, because they would not start without " + strings.Join(shorten(plan.missing), ", ")
+		}
 		return c
 	case len(plan.missing) > 0:
 		c.Reason, c.Message = reasonNotReady, "missing: "+strings.Join(shorten(plan.missing), ", ")

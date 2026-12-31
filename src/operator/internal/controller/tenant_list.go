@@ -73,6 +73,8 @@ type listedTenant struct {
 	UID        types.UID        `json:"uid"`
 	Name       string           `json:"name"`
 	Identities []listedIdentity `json:"identities"`
+	// It got the data because nobody could have stored anything under that name yet.
+	Unapproved bool `json:"unapproved,omitempty"`
 }
 
 type listedIdentity struct {
@@ -87,6 +89,8 @@ type retiredData struct {
 	UID   types.UID `json:"uid"`
 	Name  string    `json:"name"`
 	Since int64     `json:"since"` // the version of the list
+
+	Unapproved bool `json:"unapproved,omitempty"` // as in listedTenant
 }
 
 type freedIdentity struct {
@@ -134,6 +138,8 @@ type tenantRules struct {
 	identities []kvcachev1alpha1.TenantIdentityApproval
 
 	nodes *nodeLists // nil if they do not go by the list
+
+	fromStart bool // no node has ever let in anybody else (tenant_record.go)
 }
 
 // approvedIdentity is false for an entry with two names. A node lets in a certificate
@@ -148,6 +154,11 @@ func (r tenantRules) approvedIdentity(i listedIdentity, who types.UID) bool {
 		}
 	}
 	return false
+}
+
+// free is true for data that nobody can have stored anything in.
+func (r tenantRules) free(data, tenantID string, old retiredData) bool {
+	return r.fromStart && data == tenantID && old == retiredData{}
 }
 
 // approved takes the zero value for `old` if nobody had the data yet. That, and a
@@ -268,7 +279,8 @@ func nextTenantList(prev tenantList, claims []tenantClaim, rules tenantRules) (t
 			continue
 		}
 		old := retired[w.data]
-		w.mayHave = old.UID == w.who.UID || rules.approved(w.data, w.who.UID, old) // the first: back to a name that it had
+		w.mayHave = old.UID == w.who.UID && (rules.fromStart || !old.Unapproved) || // back to a name that it had
+			rules.approved(w.data, w.who.UID, old) || rules.free(w.data, w.id, old)
 		wishes = append(wishes, w)
 
 		_, idTaken := ownsID[w.id]
@@ -329,6 +341,20 @@ func nextTenantList(prev tenantList, claims []tenantClaim, rules tenantRules) (t
 			out.why += fmt.Sprintf(". It still uses %q as tenant %s", w.data, w.id)
 		}
 		t := listedTenant{TenantID: w.id, Data: w.data, UID: w.who.UID, Name: w.who.Name, Identities: []listedIdentity{}}
+		old := retired[t.Data]
+		if was != nil && was.Data == t.Data {
+			t.Unapproved = was.Unapproved
+		} else {
+			t.Unapproved = old.Unapproved || rules.free(t.Data, t.TenantID, old)
+		}
+		if t.Unapproved = t.Unapproved && !rules.approved(t.Data, t.UID, old); t.Unapproved && !rules.fromStart {
+			if out.why != "" {
+				out.why += ". "
+			}
+			out.reason = "NeedsApproval"
+			out.why += fmt.Sprintf("the data %q was free when the cluster was new, so it got it without an approval. "+
+				"Now it %s", t.Data, needsApproval(t.Data, w.who, old, rules.record))
+		}
 		for _, i := range w.identities {
 			why, keys := "", i.keys()
 			if len(keys) == 0 {
@@ -381,7 +407,7 @@ func nextTenantList(prev tenantList, claims []tenantClaim, rules tenantRules) (t
 	}
 	sort.Slice(next.Freed, func(i, j int) bool { return next.Freed[i].Identity < next.Freed[j].Identity })
 	for _, t := range prev.Tenants {
-		retired[t.Data] = retiredData{t.Data, t.UID, t.Name, next.Version}
+		retired[t.Data] = retiredData{t.Data, t.UID, t.Name, next.Version, t.Unapproved}
 	}
 	for _, t := range next.Tenants {
 		delete(retired, t.Data)

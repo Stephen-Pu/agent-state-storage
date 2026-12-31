@@ -162,11 +162,13 @@ func TestWhatIsMissingForOnlyListed(t *testing.T) {
 	}
 	const ofA = "DataBound of KVCacheTenant a, IdentitiesPublished of KVCacheTenant a"
 	for name, x := range map[string]struct {
-		change  func(*kvcachev1alpha1.KVCacheCluster)
-		live    *appsv1.StatefulSet
-		etcd    string // its access control, if not True
-		tenants []kvcachev1alpha1.KVCacheTenant
-		want    tenantAccessPlan
+		change func(*kvcachev1alpha1.KVCacheCluster)
+		live   *appsv1.StatefulSet
+		etcd   string // its access control, if not True
+
+		unapproved []string
+		tenants    []kvcachev1alpha1.KVCacheTenant
+		want       tenantAccessPlan
 	}{
 		"old nodes":                  {live: old, want: tenantAccessPlan{missing: calls}},
 		"it says why not":            {live: old, change: func(c *kvcachev1alpha1.KVCacheCluster) { c.Spec.TenantAccess.WithoutExpectedCalls = "none yet" }, want: tenantAccessPlan{onlyListed: true}},
@@ -178,10 +180,13 @@ func TestWhatIsMissingForOnlyListed(t *testing.T) {
 		"new, etcd is to be open": {etcd: "none", change: func(c *kvcachev1alpha1.KVCacheCluster) {
 			c.Spec.Etcd = &kvcachev1alpha1.EtcdSpec{AccessControl: "Disabled"}
 		}, want: tenantAccessPlan{onlyListed: true, hold: true, missing: []string{"EtcdAccessControl"}}},
-		"old nodes, open etcd":         {live: old, etcd: "False", want: tenantAccessPlan{missing: append([]string{"EtcdAccessControl"}, calls...)}},
-		"old nodes, etcd is not known": {live: old, etcd: "Unknown", want: tenantAccessPlan{missing: append([]string{"EtcdAccessControl"}, calls...)}},
-		"old nodes, etcd of before":    {live: old, etcd: "none", want: tenantAccessPlan{missing: append([]string{"EtcdAccessControl"}, calls...)}},
-		"new, no limit":                {change: func(c *kvcachev1alpha1.KVCacheCluster) { c.Spec.TenantListMaxAgeSeconds = nil }, want: tenantAccessPlan{onlyListed: true, hold: true, missing: []string{"spec.tenantListMaxAgeSeconds"}}},
+		"old nodes, open etcd":              {live: old, etcd: "False", want: tenantAccessPlan{missing: append([]string{"EtcdAccessControl"}, calls...)}},
+		"old nodes, etcd is not known":      {live: old, etcd: "Unknown", want: tenantAccessPlan{missing: append([]string{"EtcdAccessControl"}, calls...)}},
+		"old nodes, etcd of before":         {live: old, etcd: "none", want: tenantAccessPlan{missing: append([]string{"EtcdAccessControl"}, calls...)}},
+		"new, others have been there":       {unapproved: []string{"a", "b"}, want: tenantAccessPlan{onlyListed: true, hold: true, missing: []string{"DataBound of KVCacheTenant a", "DataBound of KVCacheTenant b"}}},
+		"old nodes, others have been there": {live: old, unapproved: []string{"a"}, tenants: tenant(1, "False"), want: tenantAccessPlan{missing: append([]string{"DataBound of KVCacheTenant a", "IdentitiesPublished of KVCacheTenant a"}, calls...)}},
+		"they go by the list already":       {live: is, unapproved: []string{"a"}, want: tenantAccessPlan{onlyListed: true}},
+		"new, no limit":                     {change: func(c *kvcachev1alpha1.KVCacheCluster) { c.Spec.TenantListMaxAgeSeconds = nil }, want: tenantAccessPlan{onlyListed: true, hold: true, missing: []string{"spec.tenantListMaxAgeSeconds"}}},
 		"deleted while it waited": {change: func(c *kvcachev1alpha1.KVCacheCluster) {
 			c.Status.Conditions = []metav1.Condition{{Type: "OnlyListedTenants", Status: "False", Reason: "NotReady"}}
 		}, want: tenantAccessPlan{missing: calls}},
@@ -211,7 +216,7 @@ func TestWhatIsMissingForOnlyListed(t *testing.T) {
 			}
 			meta.SetStatusCondition(&c.Status.Conditions, metav1.Condition{Type: "EtcdAccessControl", Status: status})
 		}
-		got := planTenantAccess(c, x.live, x.tenants)
+		got := planTenantAccess(c, x.live, x.tenants, x.unapproved)
 		if got.onlyListed != x.want.onlyListed || got.hold != x.want.hold || strings.Join(got.missing, ", ") != strings.Join(x.want.missing, ", ") {
 			t.Errorf("%s: %+v, want %+v", name, got, x.want)
 		}

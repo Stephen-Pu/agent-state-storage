@@ -128,7 +128,7 @@ func (r *TenantListReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	}
 
 	// The record first: then the tenants are never older than what it says.
-	record, listErr := r.ensureRecord(ctx, &cluster)
+	record, listErr := ensureTenantRecord(ctx, r.Client, r.reader(), &cluster)
 	var all kvcachev1alpha1.KVCacheTenantList
 	if err := r.reader().List(ctx, &all, client.InNamespace(cluster.Namespace)); err != nil {
 		return ctrl.Result{}, err
@@ -178,8 +178,12 @@ func (r *TenantListReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		}
 		return ctrl.Result{RequeueAfter: after}
 	}
+	var unapproved []string
+	if listErr == nil && !isFromStart(record, &cluster) {
+		unapproved = list.unapproved()
+	}
 	round, reportErr := r.reportCalls(ctx, etcd, &cluster, record, list, listErr)
-	statusErr = errors.Join(statusErr, reportErr, r.reportAccess(ctx, &cluster, all.Items, asked, listErr))
+	statusErr = errors.Join(statusErr, reportErr, r.reportAccess(ctx, &cluster, all.Items, unapproved, asked, listErr))
 	if listErr != nil {
 		ctrl.LoggerFrom(ctx).Error(listErr, "the list of tenants is not written")
 		return again(tenantListRetryTime), statusErr
@@ -259,6 +263,9 @@ func (r *TenantListReconciler) write(ctx context.Context, etcd TenantListKey, cl
 		}
 		if there.Version > list.Version { // the record is lost, or an old one was restored
 			list = there
+			if record, err = notFromStart(ctx, r.Client, record); err != nil {
+				return tenantList{}, nil, err
+			}
 		}
 	}
 
@@ -266,7 +273,8 @@ func (r *TenantListReconciler) write(ctx context.Context, etcd TenantListKey, cl
 	if err != nil {
 		return tenantList{}, nil, err
 	}
-	rules := tenantRules{record: string(record.UID), identities: cluster.Spec.TenantIdentities, nodes: nodes}
+	rules := tenantRules{record: string(record.UID), identities: cluster.Spec.TenantIdentities, nodes: nodes,
+		fromStart: isFromStart(record, cluster)}
 	if cluster.Spec.TenantData != nil {
 		rules.approvals = cluster.Spec.TenantData.Approvals
 	}
@@ -285,7 +293,7 @@ func (r *TenantListReconciler) write(ctx context.Context, etcd TenantListKey, cl
 					return tenantList{}, nil, err
 				}
 				record = record.DeepCopy()
-				record.Data = map[string]string{tenantListKey: string(body)}
+				record.Data = map[string]string{tenantListKey: string(body), fromStartKey: record.Data[fromStartKey]}
 				if err := r.Update(ctx, record); err != nil { // fails if it was changed since it was read
 					return tenantList{}, nil, err
 				}
@@ -327,20 +335,6 @@ func parseTenantList(body string) (tenantList, error) {
 			l.SchemaVersion, l.Version)
 	}
 	return l, nil
-}
-
-// ensureRecord returns the record, and makes an empty one if there is none: the
-// approvals have to name its uid.
-func (r *TenantListReconciler) ensureRecord(ctx context.Context, cluster *kvcachev1alpha1.KVCacheCluster) (*corev1.ConfigMap, error) {
-	record := &corev1.ConfigMap{}
-	err := r.reader().Get(ctx, types.NamespacedName{Namespace: cluster.Namespace, Name: TenantListRecordName(cluster.Name)}, record)
-	if apierrors.IsNotFound(err) {
-		record = &corev1.ConfigMap{ObjectMeta: childObjectMeta(cluster, "tenants")}
-		record.Annotations = map[string]string{aboutAnnotation: "Says which tenant owns which data of this cluster. " +
-			"Keep it for as long as the volumes with the sessions."}
-		err = r.Create(ctx, record)
-	}
-	return record, err
 }
 
 // checkApprovals tells whether the cluster and its approvals are still what they

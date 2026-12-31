@@ -112,10 +112,16 @@ type securedEtcd struct {
 	address string
 }
 
-func startSecuredEtcd(t *testing.T) securedEtcd {
+func startSecuredEtcd(t *testing.T, change ...func(*kvcachev1alpha1.KVCacheClusterSpec)) securedEtcd {
 	t.Helper()
 	c := sampleCluster()
+	c.UID = "uid-demo"
+	for _, f := range change {
+		f(&c.Spec)
+	}
 	r, cli := newReconciler(t, c)
+	cli = withUIDs(cli)
+	r.Client = cli
 	reconcileOnce(t, r, c)
 	secret := accessSecret(t, cli, c)
 	return securedEtcd{c, secret, cli, startEtcd(t, secret)}

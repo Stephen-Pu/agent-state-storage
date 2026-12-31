@@ -90,13 +90,13 @@ func show(l tenantList) string {
 		for _, i := range t.Identities {
 			ids = append(ids, strings.Trim(i.SpiffeID+"+"+i.CN, "+"))
 		}
-		out = append(out, fmt.Sprintf("%s=%s%v", t.TenantID, t.Data, ids))
+		out = append(out, fmt.Sprintf("%s=%s%s%v", t.TenantID, t.Data, map[bool]string{true: "?"}[t.Unapproved], ids))
 	}
 	if len(l.Retired) > 0 {
 		out = append(out, "|")
 	}
 	for _, r := range l.Retired {
-		out = append(out, fmt.Sprintf("%s<%s/%d", r.Data, r.UID, r.Since))
+		out = append(out, fmt.Sprintf("%s%s<%s/%d", r.Data, map[bool]string{true: "?"}[r.Unapproved], r.UID, r.Since))
 	}
 	return strings.Join(out, " ")
 }

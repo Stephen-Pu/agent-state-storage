@@ -45,9 +45,9 @@ var errTakeoverChanged = errors.New("cluster changed during volume takeover")
 // ownAgentStateVolumes checks the volumes of all nodes that the spec asks for,
 // and records the confirmed ones for this cluster. Unless it returns True, the
 // caller must not create or grow the StatefulSet, nor restart its pods.
-// `live` is nil when there is no StatefulSet.
+// `live` is nil when there is no StatefulSet. `tenants` says who has which data.
 func (r *KVCacheClusterReconciler) ownAgentStateVolumes(
-	ctx context.Context, cluster *kvcachev1alpha1.KVCacheCluster, live *appsv1.StatefulSet,
+	ctx context.Context, cluster *kvcachev1alpha1.KVCacheCluster, live *appsv1.StatefulSet, tenants *corev1.ConfigMap,
 ) (metav1.Condition, error) {
 	c := metav1.Condition{Type: conditionVolumesOwned, Status: metav1.ConditionFalse}
 	name := childName(cluster.Name, "nodes")
@@ -71,6 +71,7 @@ func (r *KVCacheClusterReconciler) ownAgentStateVolumes(
 	}
 
 	var confirmed []*corev1.PersistentVolumeClaim
+	compared := map[string]*kvcachev1alpha1.TenantListVersion{} // by the name of the claim
 	var open []string
 	for i := int32(0); i < cluster.Spec.NodeReplicas; i++ {
 		claim := claims[fmt.Sprintf("%s-%s-%d", agentStateVolume, name, i)]
@@ -81,7 +82,8 @@ func (r *KVCacheClusterReconciler) ownAgentStateVolumes(
 		if owner != "" && owner == cluster.UID {
 			continue
 		}
-		if !takeoverNames(cluster, claim.UID, owner) {
+		entry := takeoverOf(cluster, claim.UID, owner)
+		if entry == nil {
 			open = append(open, describeClaim(claim, owner))
 			continue
 		}
@@ -94,6 +96,7 @@ func (r *KVCacheClusterReconciler) ownAgentStateVolumes(
 			continue
 		}
 		confirmed = append(confirmed, claim)
+		compared[claim.Name] = entry.ComparedWith
 	}
 
 	if len(open) > 0 {
@@ -110,6 +113,17 @@ func (r *KVCacheClusterReconciler) ownAgentStateVolumes(
 				cluster.Namespace, name)
 		}
 		return c, nil
+	}
+
+	if len(confirmed) > 0 {
+		why, err := r.notCompared(ctx, cluster, live, tenants, compared)
+		if err != nil {
+			return c, err
+		}
+		if why != "" {
+			c.Reason, c.Message = "TenantsNotCompared", "nodes are not started, added or updated: "+why
+			return c, nil
+		}
 	}
 
 	// Record them only once every volume is clear. If this is interrupted, the
@@ -155,17 +169,18 @@ func createdFor(live *appsv1.StatefulSet, cluster *kvcachev1alpha1.KVCacheCluste
 	return false
 }
 
-func takeoverNames(cluster *kvcachev1alpha1.KVCacheCluster, claim, owner types.UID) bool {
+// takeoverOf returns the entry for this claim, or nil.
+func takeoverOf(cluster *kvcachev1alpha1.KVCacheCluster, claim, owner types.UID) *kvcachev1alpha1.AgentStateVolume {
 	s := cluster.Spec.AgentState
 	if s == nil || s.Takeover == nil || s.Takeover.ClusterUID != cluster.UID {
-		return false
+		return nil
 	}
-	for _, v := range s.Takeover.Volumes {
+	for i, v := range s.Takeover.Volumes {
 		if v.ClaimUID == claim && v.FromClusterUID == owner {
-			return true
+			return &s.Takeover.Volumes[i]
 		}
 	}
-	return false
+	return nil
 }
 
 // foreignUser returns a pod that mounts the claim and is not a node of this

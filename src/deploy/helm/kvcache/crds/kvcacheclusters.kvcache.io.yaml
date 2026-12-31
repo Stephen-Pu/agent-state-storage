@@ -77,6 +77,12 @@ spec:
                             properties:
                               claimUID:       {type: string, minLength: 1}
                               fromClusterUID: {type: string}
+                              comparedWith:
+                                type: object
+                                required: [recordID, listVersion]
+                                properties:
+                                  recordID:    {type: string, minLength: 1}
+                                  listVersion: {type: integer, format: int64, minimum: 1}
                 tenantData:
                   type: object
                   properties:

@@ -74,7 +74,8 @@ spec:
 Without `dataName`, a new tenant asks for data with its `tenantID` as the name.
 Taking the field out again changes nothing.
 
-**A tenant asks. Whoever manages the `KVCacheCluster` approves it there.** Until then
+**A tenant asks. Whoever manages the `KVCacheCluster` approves it there**
+([one case](#a-new-cluster-with-this-mode) needs no approval). Until then
 `DataBound` or `IdentitiesPublished` is `False` with the reason `NeedsApproval`, and the
 message has what to add:
 
@@ -100,8 +101,9 @@ spec:
 | Taking it out later | takes nothing away; change the `dataName` of the tenant or delete it | takes the identity off the list, also if the spec of the tenant is not valid |
 
 - **Find out whose data it is before you approve.** The operator knows the tenants of
-  its record, not who has stored something on the nodes. They take data under any name,
-  so this is also needed in a new cluster and for data that is called like a `tenantID`.
+  its record, not who has stored something on the nodes. Unless they
+  [let in only whom the list names](#let-in-only-whom-the-list-names), they take data under
+  any name, so this is also needed for data that is called like a `tenantID`.
 - **All values must match, and an entry has one name:** a `spiffeID` or a `cn`. An entry
   of `allowedIdentities` with both is left out until you write two, and each needs its own
   approval.
@@ -141,6 +143,16 @@ ConfigMap `<cluster>-tenants` and copies it to etcd. The ConfigMap stays when th
 `KVCacheCluster` is deleted, like the volumes with the sessions: it says whose they
 are. Keep the two together, and delete them together. If it cannot be read, the
 operator changes nothing and `IdentitiesPublished` says why.
+
+**To restore something** (this ConfigMap, etcd, or volumes with sessions), stop the operator
+first. When all is back, and before you start the operator again, run
+
+```bash
+kubectl patch configmap <cluster>-tenants --namespace <namespace> --type merge -p '{"data":{"onlyListedFromStart":"no"}}'
+```
+
+Then every name needs an approval again. The operator cannot see that old content came back
+into an object that kept its `uid`, and a copy of the ConfigMap brings back the old value.
 
 **If the ConfigMap gets lost,** approvals for the old one do not count any more.
 
@@ -306,10 +318,30 @@ The last two are not asked of a cluster that has this mode from the start.
 | `NotReady` | Something is missing; the message says what. The nodes go on with the old rule |
 | `Switching` | Not all nodes have the new rule. **Until then, who connects to one of the others gets in as before, and what they store stays.** To keep them out from a certain moment on, cut off the clients first. Cached KV that one node would get from another can fail with `UNAVAILABLE` meanwhile |
 | `AllNodes` | `True`: every node has said so, and Kubernetes runs no other |
-| `Held` | You took away something without which the nodes do not start. They keep the settings that they have |
+| `Held` | Something is missing without which the nodes do not start or must not; the message says what. They keep the settings that they have, and a new cluster has no nodes yet |
 
-New differences do not bring the old rule back. Only `mode: AnyCertificate` does, or taking
-`tenantAccess` out: the nodes restart one by one, and everybody with a certificate gets in.
+New differences do not bring the old rule back, and neither does `kubectl rollout undo`: the
+operator then changes the nodes again. Only `mode: AnyCertificate` does, or taking `tenantAccess`
+out: the nodes restart one by one, and everybody with a certificate gets in.
+
+#### A new cluster with this mode
+
+If the `KVCacheCluster` has `mode: OnlyListed` before it has any node, nobody can have stored
+anything there under the `tenantID` of a new tenant. So **a tenant without a `dataName` gets
+its data without an approval.** All else needs one as before: every identity, every other
+`dataName`, and data that a deleted tenant had.
+
+The operator settles this once, before it makes the nodes: the ConfigMap `<cluster>-tenants`
+then has `onlyListedFromStart` with the UIDs of the cluster and of the ConfigMap. It says `no`
+if there were nodes, volumes of nodes or a list already. It becomes `no` for good before the
+nodes change to another mode, when the operator finds them without the flag, and before they
+get [volumes of another cluster](#volumes-of-an-earlier-cluster).
+
+From then on, who got their data this way keeps it, but `DataBound` is `False` with the reason
+`NeedsApproval` until you approve it. Nodes that you have deleted or changed to the other mode
+do not come back with this one before that.
+
+#### From one tenant to another
 
 **What one tenant had, another one gets only when no node can mix up the two.** Until then the
 condition of the new one has the reason `WaitsForNodes` and the message says what for. To
@@ -497,7 +529,18 @@ spec:
       volumes:
         - claimUID: <metadata.uid of the PersistentVolumeClaim>
           fromClusterUID: <the UID it records; leave out if it has none>
+          comparedWith:              # if this cluster has tenants, see below
+            recordID: <metadata.uid of the ConfigMap <cluster>-tenants>
+            listVersion: <the version of the list in it>
 ```
+
+**A tenant of this cluster gets what is on the volume under the name of its data,** also if
+that is from somebody else. With `comparedWith` you say for this volume that you have compared
+the names on it with that version of the list, and that they are of the same tenants. Without
+it the condition has the reason `TenantsNotCompared` and says what to add. Each volume needs its
+own, also one that you add later, and a new one if the list has changed before the volume is
+taken over. If a name there is of somebody else, do not take the volume over: neither an approval
+nor `comparedWith` keeps the two apart.
 
 The confirmation covers only these claims. It does not cover others of the same
 source, a claim that replaces one of them, or a later cluster made from the same

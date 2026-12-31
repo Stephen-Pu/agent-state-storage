@@ -127,6 +127,16 @@ type AgentStateVolume struct {
 	// The KVCacheCluster that the claim is recorded for. Empty when the claim
 	// has no such record.
 	FromClusterUID types.UID `json:"fromClusterUID,omitempty"`
+	// A tenant reads what is on the volume under the name of its data. So this is
+	// needed when the cluster has tenants, and again after a change of their list.
+	ComparedWith *TenantListVersion `json:"comparedWith,omitempty"`
+}
+
+// TenantListVersion names a version of the list of tenants.
+type TenantListVersion struct {
+	// metadata.uid of the ConfigMap <cluster>-tenants.
+	RecordID    string `json:"recordID"`
+	ListVersion int64  `json:"listVersion"`
 }
 
 // TenantDataSpec is about who owns stored data. It is here and not in the

@@ -164,14 +164,22 @@ func field(number int, value string) string {
 	return string([]byte{byte(number<<3 | 2), byte(len(value))}) + value
 }
 
-// Where only the list of tenants counts: two real nodes and a real etcd with what the
-// operator gives them, from the change of an old cluster to data that another tenant gets.
-func TestRealEtcdOnlyTheListCounts(t *testing.T) {
+const n0, n1, denied = "demo-nodes-0", "demo-nodes-1", "PermissionDenied"
+
+// realCluster has both controllers and what they need of Kubernetes, and real nodes and etcd.
+type realCluster struct {
+	*listTest
+	main  *KVCacheClusterReconciler
+	nodes *nodeProcesses
+}
+
+func startRealCluster(t *testing.T, change func(*kvcachev1alpha1.KVCacheClusterSpec), tenants ...*kvcachev1alpha1.KVCacheTenant) *realCluster {
+	t.Helper()
 	bin := os.Getenv("KVSTORE_NODE_BIN")
 	if bin == "" {
 		t.Skip("KVSTORE_NODE_BIN is not set")
 	}
-	e, ctx := startSecuredEtcd(t), context.Background()
+	e, ctx := startSecuredEtcd(t, change), context.Background()
 	_, port, err := net.SplitHostPort(e.address)
 	if err != nil {
 		t.Fatal(err)
@@ -184,104 +192,122 @@ func TestRealEtcdOnlyTheListCounts(t *testing.T) {
 	if err := e.k8s.Status().Update(ctx, &etcd); err != nil {
 		t.Fatal(err)
 	}
-	for _, x := range []*kvcachev1alpha1.KVCacheTenant{listedAs("a", "1", "acme", "x"), listedAs("b", "2", "beta", "y")} {
+	for _, x := range tenants {
 		if err := e.k8s.Create(ctx, x); err != nil {
 			t.Fatal(err)
 		}
 	}
-	main := &KVCacheClusterReconciler{Client: e.k8s, Scheme: e.k8s.Scheme(), EtcdAccess: EtcdUsers{}}
-	l := &listTest{t, &TenantListReconciler{Client: withUIDs(e.k8s), Etcd: &EtcdTenantLists{K8s: e.k8s}}, e.k8s, nil, e.cluster}
-	nodes := &nodeProcesses{T: t, cli: e.k8s, bin: bin, etcd: "https://localhost:" + port, runs: map[string]*nodeProcess{}, dirs: map[string]string{}}
-	pass := func() {
-		t.Helper()
-		reconcileOnce(t, main, e.cluster)
-		if _, err := l.reconcile(); err != nil && !errors.Is(err, errTenantListChanged) {
-			t.Fatal(err)
-		}
-		nodes.sync()
+	return &realCluster{
+		&listTest{t, &TenantListReconciler{Client: e.k8s, Etcd: &EtcdTenantLists{K8s: e.k8s}}, e.k8s, nil, e.cluster},
+		&KVCacheClusterReconciler{Client: e.k8s, Scheme: e.k8s.Scheme(), EtcdAccess: EtcdUsers{}},
+		&nodeProcesses{T: t, cli: e.k8s, bin: bin, etcd: "https://localhost:" + port, runs: map[string]*nodeProcess{}, dirs: map[string]string{}},
 	}
-	until := func(what string, done func() bool) {
-		t.Helper()
-		for end := time.Now().Add(20 * time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
-			if pass(); done() {
-				return
-			}
-		}
-		c, _ := l.kept()
-		t.Fatalf("%s: %+v\na: %+v\nb: %+v", what, c.Status.Conditions, l.get("a").Status.Conditions, l.get("b").Status.Conditions)
-	}
-	is := func(typ string, status metav1.ConditionStatus, message string) func() bool {
-		return func() bool {
-			c := l.condition(typ)
-			return c != nil && c.Status == status && strings.Contains(c.Message, message)
-		}
-	}
-	ofTenant := func(name, typ, reason string) func() bool {
-		return func() bool {
-			c := getCondition(t, e.k8s, name, "kvcache", typ)
-			return c != nil && c.Reason == reason && c.ObservedGeneration == l.get(name).Generation
-		}
-	}
+}
 
-	const n0, n1, denied = "demo-nodes-0", "demo-nodes-1", "PermissionDenied"
+func (x *realCluster) pass() {
+	x.Helper()
+	reconcileOnce(x.T, x.main, x.cluster)
+	if _, err := x.reconcile(); err != nil && !errors.Is(err, errTenantListChanged) {
+		x.Fatal(err)
+	}
+	x.nodes.sync()
+}
 
-	// call returns the answer of a node to a client with this CN.
-	call := func(node, cn, method, request string) (string, error) {
-		t.Helper()
-		var secret corev1.Secret
-		if err := e.k8s.Get(ctx, client.ObjectKey{Namespace: "kvcache", Name: MtlsSecretName("demo")}, &secret); err != nil {
-			t.Fatal(err)
+func (x *realCluster) until(what string, done func() bool) {
+	x.Helper()
+	for end := time.Now().Add(20 * time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+		if x.pass(); done() {
+			return
 		}
-		crt, key, _, err := issueLeaf(cn, nil, secret.Data["ca.crt"], secret.Data["ca.key"], time.Hour)
-		if err != nil {
-			t.Fatal(err)
-		}
-		pair, err := tls.X509KeyPair(crt, key)
-		if err != nil {
-			t.Fatal(err)
-		}
-		pool := x509.NewCertPool()
-		pool.AppendCertsFromPEM(secret.Data["ca.crt"])
-		conn, err := grpc.Dial("127.0.0.1:"+nodes.runs[node].port, grpc.WithTransportCredentials(credentials.NewTLS(
-			&tls.Config{RootCAs: pool, Certificates: []tls.Certificate{pair}, ServerName: "demo-nodes"})))
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer conn.Close()
-		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-		in, out := []byte(request), []byte{}
-		err = conn.Invoke(ctx, method, &in, &out, grpc.ForceCodec(rawMessages{}))
-		return string(out), err
 	}
-	write := func(node, cn, item string) error {
-		_, err := call(node, cn, "/agentstate.v1.AgentState/AppendItems", field(2, "s")+field(3, item))
-		return err
+	c, _ := x.kept()
+	var all kvcachev1alpha1.KVCacheTenantList
+	_ = x.cli.List(context.Background(), &all)
+	for _, t := range all.Items {
+		x.Logf("%s: %+v", t.Name, t.Status.Conditions)
 	}
-	reads := func(when, node, cn string, items ...string) { // of the session, or the code
-		t.Helper()
-		got, err := call(node, cn, "/agentstate.v1.AgentState/GetItems", field(2, "s"))
-		if err != nil {
-			got = status.Code(err).String()
+	x.Fatalf("%s: %+v", what, c.Status.Conditions)
+}
+
+func (x *realCluster) is(typ string, status metav1.ConditionStatus, message string) func() bool {
+	return func() bool {
+		c := x.condition(typ)
+		return c != nil && c.Status == status && strings.Contains(c.Message, message)
+	}
+}
+
+func (x *realCluster) ofTenant(name, typ, reason string) func() bool {
+	return func() bool {
+		c := getCondition(x.T, x.cli, name, "kvcache", typ)
+		return c != nil && c.Reason == reason && c.ObservedGeneration == x.get(name).Generation
+	}
+}
+
+// call returns the answer of a node to a client with this CN.
+func (x *realCluster) call(node, cn, method, request string) (string, error) {
+	x.Helper()
+	var secret corev1.Secret
+	if err := x.cli.Get(context.Background(), client.ObjectKey{Namespace: "kvcache", Name: MtlsSecretName("demo")}, &secret); err != nil {
+		x.Fatal(err)
+	}
+	crt, key, _, err := issueLeaf(cn, nil, secret.Data["ca.crt"], secret.Data["ca.key"], time.Hour)
+	if err != nil {
+		x.Fatal(err)
+	}
+	pair, err := tls.X509KeyPair(crt, key)
+	if err != nil {
+		x.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(secret.Data["ca.crt"])
+	conn, err := grpc.Dial("127.0.0.1:"+x.nodes.runs[node].port, grpc.WithTransportCredentials(credentials.NewTLS(
+		&tls.Config{RootCAs: pool, Certificates: []tls.Certificate{pair}, ServerName: "demo-nodes"})))
+	if err != nil {
+		x.Fatal(err)
+	}
+	defer conn.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	in, out := []byte(request), []byte{}
+	err = conn.Invoke(ctx, method, &in, &out, grpc.ForceCodec(rawMessages{}))
+	return string(out), err
+}
+
+func (x *realCluster) write(node, cn, item string) error {
+	_, err := x.call(node, cn, "/agentstate.v1.AgentState/AppendItems", field(2, "s")+field(3, item))
+	return err
+}
+
+func (x *realCluster) reads(when, node, cn string, items ...string) { // of the session, or the code
+	x.Helper()
+	got, err := x.call(node, cn, "/agentstate.v1.AgentState/GetItems", field(2, "s"))
+	if err != nil {
+		got = status.Code(err).String()
+	} else {
+		got, _, _ = strings.Cut(got, "\x18") // first_seq
+	}
+	want := ""
+	for _, item := range items {
+		if item == denied {
+			want = item
 		} else {
-			got, _, _ = strings.Cut(got, "\x18") // first_seq
-		}
-		want := ""
-		for _, item := range items {
-			if item == denied {
-				want = item
-			} else {
-				want += field(1, item)
-			}
-		}
-		if got != want {
-			t.Errorf("%s: %s reads %q from %s, want %q (%v)", when, cn, got, node, want, err)
+			want += field(1, item)
 		}
 	}
-	l.editCluster(func(s *kvcachev1alpha1.KVCacheClusterSpec) {
+	if got != want {
+		x.Errorf("%s: %s reads %q from %s, want %q (%v)", when, cn, got, node, want, err)
+	}
+}
+
+// Where only the list of tenants counts: two real nodes and a real etcd with what the
+// operator gives them, from the change of an old cluster to data that another tenant gets.
+func TestRealEtcdOnlyTheListCounts(t *testing.T) {
+	l := startRealCluster(t, func(s *kvcachev1alpha1.KVCacheClusterSpec) {
 		s.NodeReplicas, s.NixlBackend, s.TenantListMaxAgeSeconds = 2, "", seconds(3)
 		s.Tier = kvcachev1alpha1.TierSpec{PinnedBytes: "64Mi", DramBytes: "64Mi"}
-	})
+	}, listedAs("a", "1", "acme", "x"), listedAs("b", "2", "beta", "y"))
+	nodes, ctx := l.nodes, context.Background()
+	pass, until, is, ofTenant, call, write, reads := l.pass, l.until, l.is, l.ofTenant, l.call, l.write, l.reads
 	until("two nodes", func() bool { return len(nodes.runs) == 2 && l.record() != nil && is("EtcdAccessControl", "True", "")() })
 	record := string(l.record().UID)
 	l.approve(approval("acme", "uid-a", "", record), approval("beta", "uid-b", "", record))
@@ -359,7 +385,7 @@ func TestRealEtcdOnlyTheListCounts(t *testing.T) {
 	}
 
 	// b gets the data of a. For that they have to.
-	if err := e.k8s.Delete(ctx, l.get("a")); err != nil {
+	if err := l.cli.Delete(ctx, l.get("a")); err != nil {
 		t.Fatal(err)
 	}
 	pass()
@@ -375,9 +401,9 @@ func TestRealEtcdOnlyTheListCounts(t *testing.T) {
 		t.Error("b does not wait any more")
 	}
 	reads("b waits", n0, "x", "of beta")
-	restart := nodesOf(t, e.k8s)
+	restart := nodesOf(t, l.cli)
 	metav1.SetMetaDataAnnotation(&restart.Spec.Template.ObjectMeta, "kubectl.kubernetes.io/restartedAt", "now")
-	if err := e.k8s.Update(ctx, restart); err != nil {
+	if err := l.cli.Update(ctx, restart); err != nil {
 		t.Fatal(err)
 	}
 	until("b has the data", ofTenant("b", "DataBound", "Bound"))
@@ -387,4 +413,40 @@ func TestRealEtcdOnlyTheListCounts(t *testing.T) {
 	if nodes.runs[n0].cmd == before {
 		t.Error("the node was not started again")
 	}
+}
+
+// A cluster that never let in anybody else. A tenant needs no approval for data that is
+// called like its ID, but its identities do, and nobody else gets in at any time.
+func TestRealEtcdOnlyTheListCountsFromTheStart(t *testing.T) {
+	l := startRealCluster(t, func(s *kvcachev1alpha1.KVCacheClusterSpec) {
+		s.NodeReplicas, s.NixlBackend, s.TenantListMaxAgeSeconds = 1, "", seconds(3)
+		s.Tier = kvcachev1alpha1.TierSpec{PinnedBytes: "64Mi", DramBytes: "64Mi"}
+		s.TenantAccess = &kvcachev1alpha1.TenantAccessSpec{Mode: "OnlyListed"}
+	}, listedAs("a", "1", "", "x"), listedAs("b", "2", "beta", "y"))
+	l.let("x@uid-a y@uid-b")
+	l.pass()
+	if err := l.write(n0, "x", "early"); err == nil {
+		t.Error("a node without a list lets somebody in")
+	}
+	l.until("the node has the list", func() bool { return l.is("TenantListCurrent", "True", "")() && l.is("OnlyListedTenants", "True", "")() })
+	l.until("a has its data", l.ofTenant("a", "DataBound", "Bound"))
+	l.until("b waits", l.ofTenant("b", "DataBound", "NeedsApproval"))
+	if err := l.write(n0, "x", "of a"); err != nil {
+		t.Fatal(err)
+	}
+	l.reads("new", n0, "x", "of a")
+	for _, cn := range []string{"y", "beta", "acme", id1} { // the last one is called like the data of a
+		l.reads("not listed", n0, cn, denied)
+	}
+
+	// Everybody is to get in. From then on others can store something under the ID of a new tenant.
+	l.editCluster(func(s *kvcachev1alpha1.KVCacheClusterSpec) { s.TenantAccess = nil })
+	l.until("the old rule", func() bool { return !hasFlag(nodesOf(t, l.cli)) })
+	if err := l.write(n0, id2, "of somebody"); err != nil {
+		t.Fatal(err)
+	}
+	l.edit("b", func(s *kvcachev1alpha1.KVCacheTenantSpec) { s.DataName = "" })
+	l.pass()
+	l.until("b waits again", l.ofTenant("b", "DataBound", "NeedsApproval"))
+	l.until("so does a", l.ofTenant("a", "DataBound", "NeedsApproval"))
 }

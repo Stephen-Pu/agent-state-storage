@@ -155,6 +155,12 @@ func (in *AgentStateTakeover) DeepCopyInto(out *AgentStateTakeover) {
 	if in.Volumes != nil {
 		out.Volumes = make([]AgentStateVolume, len(in.Volumes))
 		copy(out.Volumes, in.Volumes)
+		for i, v := range in.Volumes {
+			if v.ComparedWith != nil {
+				out.Volumes[i].ComparedWith = new(TenantListVersion)
+				*out.Volumes[i].ComparedWith = *v.ComparedWith
+			}
+		}
 	}
 }
 
