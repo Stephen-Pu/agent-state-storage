@@ -26,6 +26,8 @@ import (
 	"fmt"
 	"math/big"
 	"net"
+	"net/url"
+	"slices"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -122,7 +124,7 @@ func PlanMtlsSecret(cluster *kvcachev1alpha1.KVCacheCluster,
 	}
 
 	// Parse the live leaf to decide whether to rotate.
-	notAfter, err := parseLeafNotAfter(existing.Data[mtlsKeyTLSCert])
+	live, err := parseLeaf(existing.Data[mtlsKeyTLSCert])
 	if err != nil {
 		// Live leaf is unparseable. Treat as fresh and regenerate.
 		ca, caKey, err := generateCA(cluster.Name)
@@ -140,9 +142,11 @@ func PlanMtlsSecret(cluster *kvcachev1alpha1.KVCacheCluster,
 		}, nil
 	}
 
-	if !needsRotation(notAfter) {
+	// Earlier operators issued it without the ID of a node.
+	id := nodeSpiffeID(cluster).String()
+	if !needsRotation(live.NotAfter) && slices.ContainsFunc(live.URIs, func(u *url.URL) bool { return u.String() == id }) {
 		// Plenty of headroom; do nothing this reconcile.
-		return MtlsDecision{Action: MtlsNoop, LeafNotAfter: notAfter}, nil
+		return MtlsDecision{Action: MtlsNoop, LeafNotAfter: live.NotAfter}, nil
 	}
 
 	// Rotate just the leaf. Reuse the existing CA so peers keep
@@ -184,12 +188,16 @@ func buildSecret(cluster *kvcachev1alpha1.KVCacheCluster,
 	}
 }
 
-func parseLeafNotAfter(certPEM []byte) (time.Time, error) {
+func parseLeaf(certPEM []byte) (*x509.Certificate, error) {
 	block, _ := pem.Decode(certPEM)
 	if block == nil {
-		return time.Time{}, fmt.Errorf("leaf cert: PEM decode failed")
+		return nil, fmt.Errorf("leaf cert: PEM decode failed")
 	}
-	c, err := x509.ParseCertificate(block.Bytes)
+	return x509.ParseCertificate(block.Bytes)
+}
+
+func parseLeafNotAfter(certPEM []byte) (time.Time, error) {
+	c, err := parseLeaf(certPEM)
 	if err != nil {
 		return time.Time{}, err
 	}
@@ -265,12 +273,18 @@ func generateCA(clusterName string) ([]byte, []byte, error) {
 func generateLeaf(cluster *kvcachev1alpha1.KVCacheCluster,
 	caCertPEM, caKeyPEM []byte) ([]byte, []byte, time.Time, error) {
 	return issueLeaf(fmt.Sprintf("kvcache-%s", cluster.Name), dnsNamesFor(cluster),
-		caCertPEM, caKeyPEM, mtlsLeafValidity)
+		caCertPEM, caKeyPEM, mtlsLeafValidity, nodeSpiffeID(cluster))
+}
+
+// nodeSpiffeID is how a node knows another node of its cluster, and no tenant. All of
+// them have the same certificate.
+func nodeSpiffeID(cluster *kvcachev1alpha1.KVCacheCluster) *url.URL {
+	return &url.URL{Scheme: "spiffe", Host: cluster.Name + "." + cluster.Namespace + ".kvcache", Path: "/node/" + cluster.Name}
 }
 
 // issueLeaf makes a certificate for these DNS names and IP addresses.
 func issueLeaf(commonName string, names []string, caCertPEM, caKeyPEM []byte,
-	validity time.Duration) ([]byte, []byte, time.Time, error) {
+	validity time.Duration, ids ...*url.URL) ([]byte, []byte, time.Time, error) {
 	caBlock, _ := pem.Decode(caCertPEM)
 	if caBlock == nil {
 		return nil, nil, time.Time{}, fmt.Errorf("ca cert: PEM decode failed")
@@ -306,6 +320,7 @@ func issueLeaf(commonName string, names []string, caCertPEM, caKeyPEM []byte,
 		NotAfter:    notAfter,
 		KeyUsage:    x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
 		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+		URIs:        ids,
 	}
 	for _, name := range names {
 		if ip := net.ParseIP(name); ip != nil {

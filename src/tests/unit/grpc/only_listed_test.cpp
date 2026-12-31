@@ -383,9 +383,9 @@ TEST_F(OnlyListedKv, OnlyAnotherNodeCanForward) {
     at_alone.Stop();
 }
 
-// A node lets a client in, and passes the call on later. Meanwhile the data can have got
-// another owner, once every node was restarted since the list without the old one.
-TEST_F(OnlyListedKv, TakesNoDecisionFromBeforeItsFirstList) {
+// A node lets a client in, and passes the call on later. Meanwhile the client can have been
+// taken off the list, or the data have got another owner.
+TEST_F(OnlyListedKv, TakesNoDecisionByAnOlderList) {
     auto       peer   = As("peer");
     const auto passed = [&](const char* how) {
         kvcache::proto::LookupRequest q;
@@ -404,8 +404,8 @@ TEST_F(OnlyListedKv, TakesNoDecisionFromBeforeItsFirstList) {
     EXPECT_EQ(passed("listed:5"), StatusCode::OK);
     EXPECT_EQ(passed("listed:6"), StatusCode::OK);  // the other one has read the next one already
     replace(7);
-    EXPECT_EQ(passed("listed:5"), StatusCode::OK);  // the other one will hear of it in time
-    EXPECT_EQ(passed("listed:4"), StatusCode::UNAVAILABLE);
+    EXPECT_EQ(passed("listed:6"), StatusCode::UNAVAILABLE);
+    EXPECT_EQ(passed("listed:7"), StatusCode::OK);
     for (const char* how : {"listed", "listed:", "listed:x", "listed:7x", "listed:-7", "listed: 7", "7", "listed:99999999999999999999"}) {
         EXPECT_EQ(passed(how), StatusCode::UNAVAILABLE) << how;
     }
@@ -530,7 +530,7 @@ TEST_F(OnlyListedKv, ForwardsWhatItHasAllowed) {
     EXPECT_EQ(front->TrackedHandles(), 0u);
     ReadEndsWithTheIdentity(acme, [&] { its_list.Replace({}, {}, 2, 0, security::BootClock::time_point()); });
 
-    // The owner of the entries is restarted. Its first list is version 3.
+    // The owner of the entries is restarted, and has a newer list.
     server->Stop();
     owner.Stop();
     security::MtlsRegistry new_list;

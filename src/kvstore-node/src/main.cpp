@@ -465,7 +465,7 @@ int Run(int argc, char** argv) {
         const auto log = [](const std::string& line) {
             std::fprintf(stderr, "kvstore-node: %s\n", line.c_str());
         };
-        identity_check = std::make_unique<kvcache::node::security::IdentityCheck>(&identities, log);
+        identity_check = std::make_unique<kvcache::node::security::IdentityCheck>(&identities, log, only_listed);
         kvcache::node::cluster::IdentityReporter::Options so;
         so.cluster        = cluster_name;
         so.node_id        = node_id;

@@ -25,7 +25,7 @@ ByList DecideByList(const MtlsRegistry& list, const CertInfo& cert, const std::s
 
 bool IdentityGate::Takes(std::uint64_t version) const {
     const auto own = list_->List();
-    return own.replaced > 0 && version >= own.first;
+    return own.replaced > 0 && version >= own.version;
 }
 
 IdentityGate::Decision IdentityGate::Decide(const CertInfo& cert, const std::string& named,

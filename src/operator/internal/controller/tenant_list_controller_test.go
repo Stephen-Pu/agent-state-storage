@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"os"
 	"reflect"
-	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -40,7 +39,7 @@ type memListEtcd struct {
 
 	// What the nodes ask, and what they were answered. `asks` runs after the questions
 	// are read, `put` before a write.
-	asked    map[string]string
+	asked    askingNodes
 	askedErr error
 	answers  string
 	asks     func()
@@ -71,8 +70,8 @@ func (m *memListEtcd) Get(context.Context) (publishedKeys, error) {
 	}
 	return live, nil
 }
-func (m *memListEtcd) Questions(context.Context) (map[string]string, error) {
-	asked := maps.Clone(m.asked)
+func (m *memListEtcd) Questions(context.Context) (askingNodes, error) {
+	asked := m.asked
 	if m.asks != nil {
 		m.asks()
 	}

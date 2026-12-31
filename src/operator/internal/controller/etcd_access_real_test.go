@@ -434,15 +434,28 @@ func TestRealEtcdTenantList(t *testing.T) {
 	}
 
 	node := as(t, e.cluster, e.secret, "node")
-	for _, kv := range [][2]string{{"demo/p1", `{"node":"n","question":"q1"}`}, {"demo/p2", `{"node":"n"}`}, {"demo/p3", "x"},
+	earlier, err := node.Put(ctx, "/kvcache/identity-questions/demo/p1", `{"node":"n","question":"q0"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, kv := range [][2]string{{"demo/p1", `{"node":"n","question":"q1","only_listed":true,"list":7,"first":4}`}, {"demo/p2", `{"node":"n"}`}, {"demo/p3", "x"},
 		{"demo/p4", `{"question":"` + strings.Repeat("q", 200) + `"}`}, {"demo/" + strings.Repeat("p", 200), `{"question":"q"}`},
 		{"demo-2/p5", `{"question":"q5"}`}} {
 		if _, err := node.Put(ctx, "/kvcache/identity-questions/"+kv[0], kv[1]); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if got, err := list.Questions(ctx); !reflect.DeepEqual(got, map[string]string{"p1": "q1"}) || err != nil {
-		t.Errorf("the questions are %q, %v", got, err)
+	if _, err := node.Put(ctx, "/kvcache/nodes/n", "x"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := list.Questions(ctx)
+	if err != nil || len(got.Processes) != 1 || got.Processes[0].created != earlier.Header.Revision {
+		t.Fatalf("the questions are %+v, %v", got, err)
+	}
+	got.Processes[0].created = 0
+	want := askingNodes{[]askingProcess{{Node: "n", Question: "q1", OnlyListed: true, List: 7, First: 4, id: "p1"}}, map[string]bool{"n": true}}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("the questions are %+v, want %+v", got, want)
 	}
 }
 
@@ -590,7 +603,7 @@ func TestRealEtcdNodeAndControlPlaneRegister(t *testing.T) {
 			oldest = got
 		}
 	}
-	if oldest > 2 {
+	if oldest >= 3 { // then it would not count any more
 		t.Errorf("the list was %v s old although the operator answered", oldest)
 	}
 	time.Sleep(1500 * time.Millisecond)

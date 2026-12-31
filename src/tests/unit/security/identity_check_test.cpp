@@ -72,6 +72,21 @@ std::string Show(const IdentityCheck::Seen& seen) {
     return out;
 }
 
+// Where the list decides, the log says who is refused, and nothing about how it would be otherwise.
+TEST_F(IdentityCheckTest, SaysWhoIsRefusedWhereTheListDecides) {
+    using Api = IdentityCheck::Api;
+    std::vector<std::string> lines;
+    IdentityCheck            strict{&list, [&](const std::string& line) { lines.push_back(line); }, true};
+    strict.Record(Api::kSession, Cert("acme"), "", "acme");
+    strict.Record(Api::kSession, Cert("x"), "", std::nullopt);
+    strict.Record(Api::kSession, Cert("acme", "spiffe://td/no"), "", "acme");
+    strict.Record(Api::kSession, Cert("beta"), "", "beta");  // gets other data than its CN says
+    ASSERT_EQ(lines.size(), 2u);
+    EXPECT_EQ(lines[0], "identity check (session): CN 'x' is refused: it is not on the list");
+    EXPECT_EQ(lines[1], "identity check (session): 'spiffe://td/no' is refused: it is not on the list; its CN 'acme' "
+                        "is, but counts only without a SPIFFE ID");
+}
+
 TEST_F(IdentityCheckTest, KeepsEachKindOfCallAndComparesItWithEveryList) {
     using Api = IdentityCheck::Api;
     for (int i = 0; i < 3; ++i) {

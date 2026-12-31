@@ -17,11 +17,20 @@ import (
 
 func seconds(n int32) *int32 { return &n }
 
+// asking has processes and their questions, like "p1=q1".
+func asking(all ...string) (a askingNodes) {
+	for _, one := range all {
+		id, question, _ := strings.Cut(one, "=")
+		a.Processes = append(a.Processes, askingProcess{id: id, Question: question})
+	}
+	return a
+}
+
 // newAgedListTest has a limit of a minute, and one process that asks "q1".
 func newAgedListTest(t *testing.T, objects ...client.Object) *listTest {
 	l := newListTest(t, objects...)
 	l.editCluster(func(s *kvcachev1alpha1.KVCacheClusterSpec) { s.TenantListMaxAgeSeconds = seconds(60) })
-	l.etcd.asked = map[string]string{"p1": "q1"}
+	l.etcd.asked = asking("p1=q1")
 	return l
 }
 
@@ -63,7 +72,7 @@ func TestANodeHearsThatItsListIsTheCurrentOne(t *testing.T) {
 	if wrote > 0 {
 		t.Error("written again without a new question")
 	}
-	l.etcd.asked = map[string]string{"p1": "q2", "p2": "q1"}
+	l.etcd.asked = asking("p1=q2", "p2=q1")
 	l.passes()
 	l.answered("another question", `{"schema_version":1,"version":1,"answers":{"p1":"q2","p2":"q1"}}`)
 	if len(l.etcd.puts) != 1 {
@@ -72,7 +81,7 @@ func TestANodeHearsThatItsListIsTheCurrentOne(t *testing.T) {
 	l.edit("a", func(s *kvcachev1alpha1.KVCacheTenantSpec) { s.AllowedIdentities = nil })
 	l.passes()
 	l.answered("another list", `{"schema_version":1,"version":2,"answers":{"p1":"q2","p2":"q1"}}`)
-	l.etcd.asked = nil // the processes have ended
+	l.etcd.asked = askingNodes{} // the processes have ended
 	l.passes()
 	l.answered("nobody asks", `{"schema_version":1,"version":2,"answers":{"p1":"q2","p2":"q1"}}`)
 }
@@ -100,7 +109,7 @@ func TestAListThatIsOnlyBroughtUpToDateGetsNoAnswer(t *testing.T) {
 	if err := l.cli.Delete(context.Background(), l.get("b")); err != nil {
 		t.Fatal(err)
 	}
-	l.etcd.asked = map[string]string{"p1": "q9"}
+	l.etcd.asked = asking("p1=q9")
 	wrote := 0
 	l.etcd.put = func() error { // the operator ends after version 2
 		if wrote++; wrote > 1 {
@@ -135,11 +144,11 @@ func TestTheQuestionsAreReadFirst(t *testing.T) {
 	} {
 		l := newAgedListTest(t, listedAs("a", "1", "acme", "x"), listedAs("b", "2", "", "y"))
 		l.passes()
-		l.etcd.asked = map[string]string{"p1": "q2"}
+		l.etcd.asked = asking("p1=q2")
 		l.etcd.asks = func() {
 			l.etcd.asks = nil
 			change(l)
-			l.etcd.asked = map[string]string{"p1": "q3"} // comes too late for this list
+			l.etcd.asked = asking("p1=q3") // comes too late for this list
 		}
 		// With another spec it starts again: the cluster may have another etcd now.
 		if _, err := l.reconcile(); errors.Is(err, errTenantListChanged) != (name == withdrawn) || (err != nil && name != withdrawn) {
@@ -159,7 +168,7 @@ func TestTheQuestionsAreReadFirst(t *testing.T) {
 func TestNoAnswerWithoutAllThatTheListIsMadeOf(t *testing.T) {
 	l := newAgedListTest(t, listedAs("a", "1", "acme", "x"))
 	l.passes()
-	l.etcd.asked = map[string]string{"p1": "q2"}
+	l.etcd.asked = asking("p1=q2")
 	away := errors.New("the API server is away")
 	good := l.r.Client
 	for _, what := range []string{"cluster", "tenants", "record", "questions"} {
@@ -197,7 +206,7 @@ func TestNoAnswerWithoutAllThatTheListIsMadeOf(t *testing.T) {
 
 func TestWithoutALimitNobodyIsAnswered(t *testing.T) {
 	l := newListTest(t, listedAs("a", "1", "acme", "x"))
-	l.etcd.asked = map[string]string{"p1": "q1"}
+	l.etcd.asked = asking("p1=q1")
 	l.etcd.asks = func() { t.Error("read") }
 	l.must()
 	l.answered("no limit", "")

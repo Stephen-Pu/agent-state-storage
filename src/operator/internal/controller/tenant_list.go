@@ -11,7 +11,8 @@
 //     has one keeps it for as long as the spec asks for it. When several ask for
 //     the same free one, nobody gets it: nothing says who is right.
 //   - One that is given up is free in the next version, not in the same one. So no
-//     version of the list moves an identity from one tenant to another.
+//     version of the list moves an identity from one tenant to another. Where only the
+//     list counts, somebody else gets it when the nodes are ready for that (nodeLists).
 //   - A tenant can only ask for data. Whoever manages the KVCacheCluster approves
 //     it there, also for data that is called like the tenant ID: the nodes take data
 //     under any name, so there may be some already. The same goes for identities, or
@@ -53,6 +54,8 @@ type tenantList struct {
 	Version   int64          `json:"version"`
 	Tenants   []listedTenant `json:"tenants"`
 	Retired   []retiredData  `json:"retired"`
+	// Identities that a node may still take for one of who had it.
+	Freed []freedIdentity `json:"freed,omitempty"`
 }
 
 // publishedList is what the nodes get. The round is not in the record: it says nothing
@@ -84,6 +87,13 @@ type retiredData struct {
 	UID   types.UID `json:"uid"`
 	Name  string    `json:"name"`
 	Since int64     `json:"since"` // the version of the list
+}
+
+type freedIdentity struct {
+	Identity string    `json:"identity"` // as in listedIdentity.keys
+	UID      types.UID `json:"uid"`
+	Name     string    `json:"name"`
+	Since    int64     `json:"since"` // the version of the list
 }
 
 func listed(id kvcachev1alpha1.TenantIdentity) listedIdentity {
@@ -122,6 +132,8 @@ type tenantRules struct {
 	record     string // its ID; approvals for another record of owners do not count
 	approvals  []kvcachev1alpha1.TenantDataApproval
 	identities []kvcachev1alpha1.TenantIdentityApproval
+
+	nodes *nodeLists // nil if they do not go by the list
 }
 
 // approvedIdentity is false for an entry with two names. A node lets in a certificate
@@ -157,7 +169,7 @@ type tenantOutcome struct {
 	listed  int
 	refused []string // identities that are left out, each with the reason
 
-	unapproved bool // is one of the reasons
+	unapproved, waits bool // is one of the reasons
 }
 
 func (o tenantOutcome) problems() string {
@@ -210,6 +222,10 @@ func (a asked) refusal(name string, who tenantRef, owner map[string]tenantRef) s
 func nextTenantList(prev tenantList, claims []tenantClaim, rules tenantRules) (tenantList, map[types.UID]tenantOutcome) {
 	ownsID, ownsData, ownsKey := map[string]tenantRef{}, map[string]tenantRef{}, map[string]tenantRef{}
 	retired, had := map[string]retiredData{}, map[types.UID]*listedTenant{}
+	freed := map[string]freedIdentity{}
+	for _, f := range prev.Freed {
+		freed[f.Identity] = f
+	}
 	for i := range prev.Tenants {
 		t := &prev.Tenants[i]
 		ref := tenantRef{t.UID, t.Name}
@@ -287,6 +303,11 @@ func nextTenantList(prev tenantList, claims []tenantClaim, rules tenantRules) (t
 		if _, owned := ownsData[w.data]; !owned && !w.mayHave {
 			reason, why = "NeedsApproval", needsApproval(w.data, w.who, retired[w.data], rules.record)
 		}
+		if old := retired[w.data]; why == "" && old.UID != "" && old.UID != w.who.UID {
+			if r := rules.nodes.notRestarted(old.Since); r != "" {
+				reason, why = "WaitsForNodes", fmt.Sprintf("was stored by %s: waits until %s", tenantRef{old.UID, old.Name}, r)
+			}
+		}
 		if why != "" {
 			if out.why != "" {
 				out.why += "; "
@@ -319,6 +340,11 @@ func nextTenantList(prev tenantList, claims []tenantClaim, rules tenantRules) (t
 				why = describeKey(keys[0]) + " " + r
 			} else if !rules.approvedIdentity(i, w.who.UID) {
 				why, out.unapproved = describeKey(keys[0])+" is not approved", true
+			} else if f, ok := freed[keys[0]]; ok && f.UID != w.who.UID {
+				if r := rules.nodes.notAt(f.Since); r != "" {
+					why = fmt.Sprintf("%s was one of %s: waits until %s", describeKey(keys[0]), tenantRef{f.UID, f.Name}, r)
+					out.waits = true
+				}
 			}
 			if why != "" {
 				out.refused = append(out.refused, why)
@@ -331,10 +357,29 @@ func nextTenantList(prev tenantList, claims []tenantClaim, rules tenantRules) (t
 		next.Tenants = append(next.Tenants, t)
 	}
 
-	// What is retired changes only together with the tenants.
+	// What is retired or free changes only together with the tenants.
 	if prev.Version == 0 || !reflect.DeepEqual(prev.Tenants, next.Tenants) {
 		next.Version++
+		for k, f := range freed {
+			if rules.nodes.notAt(f.Since) == "" { // nobody has to wait for that any more
+				delete(freed, k)
+			}
+		}
+		for k, who := range ownsKey {
+			freed[k] = freedIdentity{k, who.UID, who.Name, next.Version}
+		}
+		for _, t := range next.Tenants {
+			for _, i := range t.Identities {
+				for _, k := range i.keys() {
+					delete(freed, k)
+				}
+			}
+		}
 	}
+	for _, f := range freed {
+		next.Freed = append(next.Freed, f)
+	}
+	sort.Slice(next.Freed, func(i, j int) bool { return next.Freed[i].Identity < next.Freed[j].Identity })
 	for _, t := range prev.Tenants {
 		retired[t.Data] = retiredData{t.Data, t.UID, t.Name, next.Version}
 	}

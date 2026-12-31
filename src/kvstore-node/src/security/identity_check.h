@@ -74,7 +74,8 @@ class IdentityCheck {
 
     // `log` gets one line for each difference with a list, without a line end. It
     // is called by several threads.
-    IdentityCheck(const MtlsRegistry* list, std::function<void(const std::string&)> log);
+    // `in_force`: the list already decides, so the log says who is refused, not who would be.
+    IdentityCheck(const MtlsRegistry* list, std::function<void(const std::string&)> log, bool in_force = false);
 
     // `named` is the tenant in the request, empty if it leaves that to the
     // certificate. It may be the ID of the tenant or the name of its data. `used`
@@ -112,6 +113,7 @@ class IdentityCheck {
 
     const MtlsRegistry*                     list_;
     std::function<void(const std::string&)> log_;
+    const bool                              in_force_;
     metrics::Gauge&                         requests_;
     metrics::Gauge&                         version_;
 

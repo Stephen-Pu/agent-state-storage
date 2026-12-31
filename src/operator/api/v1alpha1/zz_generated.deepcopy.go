@@ -103,6 +103,10 @@ func (in *KVCacheClusterSpec) DeepCopyInto(out *KVCacheClusterSpec) {
 			in.ExpectedCalls[i].DeepCopyInto(&out.ExpectedCalls[i])
 		}
 	}
+	if in.TenantAccess != nil {
+		out.TenantAccess = new(TenantAccessSpec)
+		*out.TenantAccess = *in.TenantAccess
+	}
 	if in.TenantListMaxAgeSeconds != nil {
 		out.TenantListMaxAgeSeconds = new(int32)
 		*out.TenantListMaxAgeSeconds = *in.TenantListMaxAgeSeconds

@@ -31,11 +31,32 @@ type tenantListAnswers struct {
 	Answers       map[string]string `json:"answers"` // the question of each process
 }
 
-func answersFor(version int64, asked map[string]string) string {
-	if len(asked) == 0 {
+// askingNodes is what the processes of the nodes have written.
+type askingNodes struct {
+	Processes  []askingProcess
+	Registered map[string]bool // the nodes that etcd has heard of in the last seconds
+}
+
+type askingProcess struct {
+	Node       string `json:"node"`
+	Question   string `json:"question"`
+	OnlyListed bool   `json:"only_listed"` // it refuses everybody else
+	List       int64  `json:"list"`        // the version that it goes by; 0 if it has none that counts
+	First      int64  `json:"first"`       // the version that it started with; 0 if it has none yet
+
+	id      string
+	created int64
+}
+
+func answersFor(version int64, asked askingNodes) string {
+	if len(asked.Processes) == 0 {
 		return ""
 	}
-	body, _ := json.Marshal(tenantListAnswers{tenantListAnswersSchema, version, asked}) // strings do not fail
+	a := tenantListAnswers{tenantListAnswersSchema, version, map[string]string{}}
+	for _, p := range asked.Processes {
+		a.Answers[p.id] = p.Question
+	}
+	body, _ := json.Marshal(a) // strings do not fail
 	return string(body)
 }
 
@@ -45,22 +66,19 @@ func questionsReadTime(limit int32) time.Duration {
 	return min(max(time.Duration(limit)*time.Second/12, time.Second), 10*time.Second)
 }
 
-func (e *etcdTenantList) Questions(ctx context.Context) (map[string]string, error) {
+func (e *etcdTenantList) Questions(ctx context.Context) (askingNodes, error) {
 	ctx, cancel := context.WithTimeout(ctx, e.timeout)
 	defer cancel()
 	prefix := tenantListQuestionsPrefix + e.cluster + "/"
-	resp, err := e.Client.Get(ctx, prefix, clientv3.WithPrefix())
+	resp, err := e.Txn(ctx).Then(clientv3.OpGet(prefix, clientv3.WithPrefix()), opGetRegistered()).Commit()
 	if err != nil {
-		return nil, fmt.Errorf("etcd get: %w", err)
+		return askingNodes{}, fmt.Errorf("etcd get: %w", err)
 	}
-	asked := map[string]string{}
-	for _, kv := range resp.Kvs {
-		var q struct {
-			Question string `json:"question"`
-		}
-		process := strings.TrimPrefix(string(kv.Key), prefix)
-		if json.Unmarshal(kv.Value, &q) == nil && q.Question != "" && max(len(process), len(q.Question)) <= maxQuestionLength {
-			asked[process] = q.Question
+	asked := askingNodes{Registered: registeredNodes(resp.Responses[1].GetResponseRange())}
+	for _, kv := range resp.Responses[0].GetResponseRange().Kvs {
+		p := askingProcess{id: strings.TrimPrefix(string(kv.Key), prefix), created: kv.CreateRevision}
+		if json.Unmarshal(kv.Value, &p) == nil && p.Question != "" && max(len(p.id), len(p.Question)) <= maxQuestionLength {
+			asked.Processes = append(asked.Processes, p)
 		}
 	}
 	return asked, nil

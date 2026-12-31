@@ -533,7 +533,7 @@ bool NodeDataServiceImpl::FromPeer(::grpc::ServerContext* context) const {
                                           security::TenantForm form, Admitted* got) const {
     if (IsForwardedCall(context) && IsNode(context)) {
         return {::grpc::StatusCode::UNAVAILABLE, "the node that passed this call on does not go by the list of tenants "
-                                                 "yet, or by one that is older than the first list of this node"};
+                                                 "yet, or by one that is older than the list of this node"};
     }
     auto d = gate_->Decide(ClientCertInfo(context), named, form);
     if (auto s = Refusal(d); !s.ok()) return s;

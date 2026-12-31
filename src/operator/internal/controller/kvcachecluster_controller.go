@@ -143,8 +143,15 @@ func (r *KVCacheClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		held = owned.Status != metav1.ConditionTrue
 		agentState = append(agentState, owned)
 	}
+	access, err := r.planTenantAccess(ctx, &cluster, live)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
 	sts := DesiredStatefulSet(&cluster, onVolume, etcd.secured)
-	if held {
+	if access.onlyListed {
+		setOnlyListed(sts)
+	}
+	if held || access.hold {
 		err = r.shrinkNodes(ctx, &cluster, live)
 	} else {
 		err = r.ensureOwned(ctx, &cluster, sts, mergeStatefulSet)
@@ -188,7 +195,7 @@ func (r *KVCacheClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	if etcd.replace || etcdAccess.Status == metav1.ConditionUnknown {
 		return ctrl.Result{RequeueAfter: etcdRetryInterval}, nil
 	}
-	if held || notOurs || etcdAccess.Reason == "NotOwned" {
+	if held || notOurs || etcdAccess.Reason == "NotOwned" || len(access.missing) > 0 {
 		return ctrl.Result{RequeueAfter: heldRequeueInterval}, nil
 	}
 	return ctrl.Result{RequeueAfter: mtlsRotationCheckInterval}, nil
