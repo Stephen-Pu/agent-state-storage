@@ -773,55 +773,59 @@ TEST_F(NodeDataFixture, ReleaseUnknownHandleReturnsInvalidArgument) {
 }
 
 TEST_F(NodeDataFixture, SubscribeDeliversAddEventOnSeal) {
-    // Subscribe in a worker thread; do a Reserve/Publish/Seal in the
-    // main thread; assert at least one Add event arrives on the
-    // stream. We cancel the worker via ClientContext::TryCancel as
-    // soon as we see one event so the test exits promptly.
+    // Events are not kept for who subscribes later, and the client cannot see when the
+    // server has subscribed it. So write until one arrives.
     ::grpc::ClientContext sub_ctx;
-    kvcache::proto::SubscribeRequest sub_req;
+    const auto            deadline = std::chrono::system_clock::now() + std::chrono::seconds(20);
+    sub_ctx.set_deadline(deadline);
 
-    std::atomic<int> events_seen{0};
-    std::thread sub_thread([&] {
-        auto reader = stub_->Subscribe(&sub_ctx, sub_req);
+    std::atomic<int>  events_seen{0};
+    std::atomic<bool> done{false};
+    std::thread       sub_thread([&] {
+        auto                   reader = stub_->Subscribe(&sub_ctx, kvcache::proto::SubscribeRequest{});
         kvcache::proto::Event ev;
         while (reader->Read(&ev)) {
             ++events_seen;
             sub_ctx.TryCancel();  // one is enough for the assertion
         }
         (void)reader->Finish();
+        done = true;
     });
 
-    // Drive a write so the EventStream publishes an Add.
-    const auto tokens  = RangeTokens(11000, 2 * kChunkTokens);
-    const std::size_t bytes_total = tokens.size() * 64;
+    const auto write = [&](uint32_t first_token) -> ::grpc::Status {
+        const auto        tokens      = RangeTokens(first_token, 2 * kChunkTokens);
+        const std::size_t bytes_total = tokens.size() * 64;
 
-    ::grpc::ClientContext rctx;
-    kvcache::proto::ReserveRequest rreq;
-    *rreq.mutable_locator() = BuildLocator(tenant_id_, model_id_, tokens,
-                                             bytes_total);
-    rreq.set_bytes(bytes_total);
-    kvcache::proto::ReserveResponse rresp;
-    auto s = stub_->Reserve(&rctx, rreq, &rresp);
-    ASSERT_TRUE(s.ok()) << s.error_message();
+        ::grpc::ClientContext          rctx;
+        kvcache::proto::ReserveRequest rreq;
+        *rreq.mutable_locator() = BuildLocator(tenant_id_, model_id_, tokens, bytes_total);
+        rreq.set_bytes(bytes_total);
+        kvcache::proto::ReserveResponse rresp;
+        if (auto s = stub_->Reserve(&rctx, rreq, &rresp); !s.ok()) return s;
+        std::memset(reinterpret_cast<uint8_t*>(rresp.slot_iova()), 0xAB, bytes_total);
 
-    auto* slot = reinterpret_cast<uint8_t*>(rresp.slot_iova());
-    std::memset(slot, 0xAB, bytes_total);
+        ::grpc::ClientContext          pctx;
+        kvcache::proto::PublishRequest preq;
+        preq.set_server_handle(rresp.server_handle());
+        preq.set_watermark(bytes_total);
+        kvcache::proto::PublishResponse presp;
+        if (auto s = stub_->Publish(&pctx, preq, &presp); !s.ok()) return s;
 
-    ::grpc::ClientContext pctx;
-    kvcache::proto::PublishRequest preq;
-    preq.set_server_handle(rresp.server_handle());
-    preq.set_watermark(bytes_total);
-    kvcache::proto::PublishResponse presp;
-    ASSERT_TRUE(stub_->Publish(&pctx, preq, &presp).ok());
-
-    ::grpc::ClientContext sctx;
-    kvcache::proto::SealRequest sreq;
-    sreq.set_server_handle(rresp.server_handle());
-    for (uint32_t t : tokens) sreq.add_tokens(t);
-    kvcache::proto::SealResponse sresp;
-    ASSERT_TRUE(stub_->Seal(&sctx, sreq, &sresp).ok());
-
-    // Wait for the worker to drain (it cancels itself on first event).
+        ::grpc::ClientContext       sctx;
+        kvcache::proto::SealRequest sreq;
+        sreq.set_server_handle(rresp.server_handle());
+        for (uint32_t t : tokens) sreq.add_tokens(t);
+        kvcache::proto::SealResponse sresp;
+        return stub_->Seal(&sctx, sreq, &sresp);
+    };
+    for (uint32_t first = 11000; !done; first += 2 * kChunkTokens) {
+        if (const auto s = write(first); !s.ok()) {
+            ADD_FAILURE() << s.error_message();
+            sub_ctx.TryCancel();
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
     sub_thread.join();
     EXPECT_GE(events_seen.load(), 1);
 }
