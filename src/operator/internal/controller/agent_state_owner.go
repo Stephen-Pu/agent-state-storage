@@ -30,6 +30,9 @@ import (
 const (
 	// On claims and on the claim template: metadata.uid of the KVCacheCluster.
 	clusterUIDAnnotation = "kvcache.io/cluster-uid"
+	// On a claim that was taken over, until a node has it: <record>/<version> of the list of
+	// tenants that counted then.
+	comparedAnnotation = "kvcache.io/compared-with"
 
 	conditionVolumesOwned = "AgentStateVolumesOwned"
 	conditionControlPlane = "ControlPlaneReady"
@@ -80,9 +83,21 @@ func (r *KVCacheClusterReconciler) ownAgentStateVolumes(
 		}
 		owner := types.UID(claim.Annotations[clusterUIDAnnotation])
 		if owner != "" && owner == cluster.UID {
+			with, waits := claim.Annotations[comparedAnnotation]
+			if waits && live != nil && live.Spec.Replicas != nil && i < *live.Spec.Replicas {
+				delete(claim.Annotations, comparedAnnotation)
+				if err := r.Update(ctx, claim); err != nil {
+					return c, fmt.Errorf("record that a node has %s: %w", claim.Name, err)
+				}
+			} else if waits { // the operator was interrupted, or there are fewer nodes again
+				compared[claim.Name] = parseListVersion(with)
+				if entry := takeoverOf(cluster, claim.UID, nil); entry != nil {
+					compared[claim.Name] = entry.ComparedWith
+				}
+			}
 			continue
 		}
-		entry := takeoverOf(cluster, claim.UID, owner)
+		entry := takeoverOf(cluster, claim.UID, &owner)
 		if entry == nil {
 			open = append(open, describeClaim(claim, owner))
 			continue
@@ -115,8 +130,11 @@ func (r *KVCacheClusterReconciler) ownAgentStateVolumes(
 		return c, nil
 	}
 
-	if len(confirmed) > 0 {
-		why, err := r.notCompared(ctx, cluster, live, tenants, compared)
+	var now kvcachev1alpha1.TenantListVersion
+	if len(compared) > 0 {
+		var why string
+		var err error
+		now, why, err = r.notCompared(ctx, cluster, live, tenants, compared)
 		if err != nil {
 			return c, err
 		}
@@ -145,6 +163,7 @@ func (r *KVCacheClusterReconciler) ownAgentStateVolumes(
 			claim.Annotations = map[string]string{}
 		}
 		claim.Annotations[clusterUIDAnnotation] = string(cluster.UID)
+		claim.Annotations[comparedAnnotation] = fmt.Sprintf("%s/%d", now.RecordID, now.ListVersion)
 		if err := r.Update(ctx, claim); err != nil {
 			return c, fmt.Errorf("record the owner of %s: %w", claim.Name, err)
 		}
@@ -169,14 +188,15 @@ func createdFor(live *appsv1.StatefulSet, cluster *kvcachev1alpha1.KVCacheCluste
 	return false
 }
 
-// takeoverOf returns the entry for this claim, or nil.
-func takeoverOf(cluster *kvcachev1alpha1.KVCacheCluster, claim, owner types.UID) *kvcachev1alpha1.AgentStateVolume {
+// takeoverOf returns the entry for this claim, or nil. Once the claim is ours, it does not
+// say any more whose it was, and `from` is nil.
+func takeoverOf(cluster *kvcachev1alpha1.KVCacheCluster, claim types.UID, from *types.UID) *kvcachev1alpha1.AgentStateVolume {
 	s := cluster.Spec.AgentState
 	if s == nil || s.Takeover == nil || s.Takeover.ClusterUID != cluster.UID {
 		return nil
 	}
 	for i, v := range s.Takeover.Volumes {
-		if v.ClaimUID == claim && v.FromClusterUID == owner {
+		if v.ClaimUID == claim && (from == nil || v.FromClusterUID == *from) {
 			return &s.Takeover.Volumes[i]
 		}
 	}

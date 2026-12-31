@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -11,6 +12,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
@@ -247,6 +249,12 @@ func TestAVolumeOfAnotherClusterIsComparedWithTheTenants(t *testing.T) {
 				ours++
 			}
 		}
+		reconcileOnce(t, r, c) // a node has the volume now, so nothing is left to compare
+		for i := range [4]int{} {
+			if v, ok := claim(i).Annotations["kvcache.io/compared-with"]; ok {
+				t.Errorf("%s: %s still says %q", x.when, claim(i).Name, v)
+			}
+		}
 		if got := *nodesOf(t, cli).Spec.Replicas; got != x.want || ours != x.want || (owned.Reason == "TenantsNotCompared") != (x.message != "") ||
 			!strings.Contains(owned.Message, x.message) {
 			t.Errorf("%s: %d nodes, %d volumes, %s: %s", x.when, got, ours, owned.Reason, owned.Message)
@@ -268,10 +276,116 @@ func TestAVolumeOfAnotherClusterIsComparedWithTheTenants(t *testing.T) {
 		{"a broken list where anybody gets in", "{", anybody, "cannot be read"},
 	} {
 		setList(x.list)
-		why, err := r.notCompared(context.Background(), x.cluster, nil, recordOf(t, cli), map[string]*kvcachev1alpha1.TenantListVersion{"x": nil})
+		_, why, err := r.notCompared(context.Background(), x.cluster, nil, recordOf(t, cli), map[string]*kvcachev1alpha1.TenantListVersion{"x": nil})
 		if err != nil || (why == "") != (x.want == "") || !strings.Contains(why, x.want) {
 			t.Errorf("%s: %q, %v; want %q", x.when, why, err, x.want)
 		}
+	}
+}
+
+// The claim has the UID of this cluster, but no node uses it yet, and the operator stops
+// there. What was compared does not count any more if the list changes meanwhile.
+func TestAnInterruptedTakeoverIsComparedAgain(t *testing.T) {
+	const none = `{"schema_version":2,"namespace":"kvcache","version":7,"tenants":[],"retired":[]}`
+	list := func(version int) string {
+		return fmt.Sprintf(`{"schema_version":2,"namespace":"kvcache","version":%d,"tenants":[{"tenant":"1","data":"1","uid":"uid-a","name":"a","identities":[]}],"retired":[]}`, version)
+	}
+	type entry struct {
+		none    bool // there is no entry
+		version int64
+	}
+	for name, x := range map[string]struct {
+		before string
+		at     entry
+		after  string
+		then   entry
+		asks   bool
+	}{
+		"nothing has changed":                       {list(7), entry{version: 7}, list(7), entry{version: 7}, false},
+		"nothing has changed, the entry is gone":    {list(7), entry{version: 7}, list(7), entry{none: true}, false},
+		"the list has changed":                      {list(7), entry{version: 7}, list(8), entry{version: 7}, true},
+		"the list has changed, the entry is gone":   {list(7), entry{version: 7}, list(8), entry{none: true}, true},
+		"it is the first tenant":                    {none, entry{}, list(8), entry{}, true},
+		"there are still no tenants":                {none, entry{}, none, entry{}, false},
+		"somebody has compared it again in between": {list(7), entry{version: 7}, list(8), entry{version: 8}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := onlyListedCluster()
+			r, cli := newReconciler(t, c)
+			stop := false
+			cli = interceptor.NewClient(withUIDs(cli).(client.WithWatch), interceptor.Funcs{
+				Update: func(ctx context.Context, w client.WithWatch, o client.Object, opts ...client.UpdateOption) error {
+					if _, ok := o.(*appsv1.StatefulSet); ok && stop {
+						return errors.New("operator interrupted")
+					}
+					return w.Update(ctx, o, opts...)
+				}})
+			r.Client = cli
+			reconcileOnce(t, r, c)
+			if err := cli.Create(context.Background(), claim(2, "uid-other")); err != nil {
+				t.Fatal(err)
+			}
+			id := string(recordOf(t, cli).UID)
+			set := func(body string, replicas int32, e entry) {
+				t.Helper()
+				record := recordOf(t, cli)
+				record.Data[tenantListKey] = body
+				if err := cli.Update(context.Background(), record); err != nil {
+					t.Fatal(err)
+				}
+				volume := kvcachev1alpha1.AgentStateVolume{ClaimUID: "claim-2", FromClusterUID: "uid-other"}
+				if e.version > 0 {
+					volume.ComparedWith = &kvcachev1alpha1.TenantListVersion{RecordID: id, ListVersion: e.version}
+				}
+				change(t, cli, c, func(s *kvcachev1alpha1.KVCacheClusterSpec) {
+					s.NodeReplicas, s.AgentState = replicas, nil
+					if !e.none {
+						s.AgentState = &kvcachev1alpha1.AgentStateSpec{Takeover: &kvcachev1alpha1.AgentStateTakeover{
+							ClusterUID: "uid-demo", Volumes: []kvcachev1alpha1.AgentStateVolume{volume}}}
+					}
+				})
+			}
+			expect := func(when string, replicas int32, message string) {
+				t.Helper()
+				var now kvcachev1alpha1.KVCacheCluster
+				if err := cli.Get(context.Background(), client.ObjectKeyFromObject(c), &now); err != nil {
+					t.Fatal(err)
+				}
+				owned := meta.FindStatusCondition(now.Status.Conditions, conditionVolumesOwned)
+				if got := *nodesOf(t, cli).Spec.Replicas; got != replicas || !strings.Contains(owned.Message, message) {
+					t.Fatalf("%s: %d nodes, %s: %s", when, got, owned.Reason, owned.Message)
+				}
+			}
+
+			set(x.before, 3, x.at)
+			stop = true
+			if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(c)}); err == nil {
+				t.Fatal("the failure was swallowed")
+			}
+			stop = false
+			if got := *nodesOf(t, cli).Spec.Replicas; got != 2 || ownerOf(t, cli, 2) != "uid-demo" {
+				t.Fatalf("%d nodes, the volume is of %s", got, ownerOf(t, cli, 2))
+			}
+
+			set(x.after, 3, x.then)
+			reconcileOnce(t, r, c)
+			if x.asks {
+				expect("again", 2, "comparedWith: {recordID: "+id+", listVersion: 8}")
+				reconcileOnce(t, r, c)
+				expect("and again", 2, "what is on agent-state-demo-nodes-2 under")
+				set(x.after, 3, entry{version: 8})
+				reconcileOnce(t, r, c)
+			}
+			expect("it goes on", 3, "all volumes belong to this cluster")
+
+			// A node has it now. What changes later is for whoever approves that.
+			reconcileOnce(t, r, c)
+			set(list(9), 2, entry{none: true})
+			reconcileOnce(t, r, c)
+			set(list(9), 3, entry{none: true})
+			reconcileOnce(t, r, c)
+			expect("less and more nodes", 3, "all volumes belong to this cluster")
+		})
 	}
 }
 

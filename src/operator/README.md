@@ -104,6 +104,8 @@ spec:
   its record, not who has stored something on the nodes. Unless they
   [let in only whom the list names](#let-in-only-whom-the-list-names), they take data under
   any name, so this is also needed for data that is called like a `tenantID`.
+  Look at [volumes that were taken over](#volumes-of-an-earlier-cluster) as well: a name that
+  nobody had here can be on them.
 - **All values must match, and an entry has one name:** a `spiffeID` or a `cn`. An entry
   of `allowedIdentities` with both is left out until you write two, and each needs its own
   approval.
@@ -538,8 +540,9 @@ spec:
 that is from somebody else. With `comparedWith` you say for this volume that you have compared
 the names on it with that version of the list, and that they are of the same tenants. Without
 it the condition has the reason `TenantsNotCompared` and says what to add. Each volume needs its
-own, also one that you add later, and a new one if the list has changed before the volume is
-taken over. If a name there is of somebody else, do not take the volume over: neither an approval
+own, also one that you add later, and a new one if the list has changed before a node has the
+volume. Until then the claim has the annotation `kvcache.io/compared-with`, also if it already
+records this cluster. If a name there is of somebody else, do not take the volume over: neither an approval
 nor `comparedWith` keeps the two apart.
 
 The confirmation covers only these claims. It does not cover others of the same

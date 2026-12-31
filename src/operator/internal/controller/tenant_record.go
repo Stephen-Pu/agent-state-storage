@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -116,31 +117,43 @@ func (l tenantList) unapproved() (names []string) {
 	return names
 }
 
-// notCompared returns why the volumes of another cluster must wait, or "". A tenant reads
-// what is stored on them under the name of its data, and that can be from somebody else. So
-// whoever takes them over says for each one with which version of the list they have
-// compared the names. `compared` has that by the name of the claim.
-func (r *KVCacheClusterReconciler) notCompared(ctx context.Context, cluster *kvcachev1alpha1.KVCacheCluster,
-	live *appsv1.StatefulSet, record *corev1.ConfigMap, compared map[string]*kvcachev1alpha1.TenantListVersion) (string, error) {
-	record, err := notFromStart(ctx, r.Client, record) // from here on nobody gets a name without an approval
+// parseListVersion returns what comparedAnnotation says. What it cannot read fits no list.
+func parseListVersion(s string) *kvcachev1alpha1.TenantListVersion {
+	record, version, _ := strings.Cut(s, "/")
+	n, err := strconv.ParseInt(version, 10, 64)
 	if err != nil {
-		return "", err
+		return nil
 	}
+	return &kvcachev1alpha1.TenantListVersion{RecordID: record, ListVersion: n}
+}
+
+// notCompared returns the version of the list that counts now, and why the volumes of
+// another cluster must wait, or "". A tenant reads what is stored on them under the name of
+// its data, and that can be from somebody else. So whoever takes them over says for each one
+// with which version of the list they have compared the names. `compared` has that by the
+// name of the claim.
+func (r *KVCacheClusterReconciler) notCompared(ctx context.Context, cluster *kvcachev1alpha1.KVCacheCluster, live *appsv1.StatefulSet,
+	record *corev1.ConfigMap, compared map[string]*kvcachev1alpha1.TenantListVersion) (now kvcachev1alpha1.TenantListVersion, why string, err error) {
+	record, err = notFromStart(ctx, r.Client, record) // from here on nobody gets a name without an approval
+	if err != nil {
+		return now, "", err
+	}
+	now.RecordID = string(record.UID)
 	body := record.Data[tenantListKey]
 	if body == "" {
 		if wantsOnlyListed(cluster) || isOnlyListed(live) {
-			return fmt.Sprintf("the ConfigMap %s does not have the list of tenants yet", record.Name), nil
+			return now, fmt.Sprintf("the ConfigMap %s does not have the list of tenants yet", record.Name), nil
 		}
-		return "", nil
+		return now, "", nil
 	}
 	list, err := parseTenantList(body)
 	if err != nil {
-		return fmt.Sprintf("the list of tenants in the ConfigMap %s cannot be read: %v", record.Name, err), nil
+		return now, fmt.Sprintf("the list of tenants in the ConfigMap %s cannot be read: %v", record.Name, err), nil
 	}
+	now.ListVersion = list.Version
 	if len(list.Tenants) == 0 {
-		return "", nil
+		return now, "", nil
 	}
-	now := kvcachev1alpha1.TenantListVersion{RecordID: string(record.UID), ListVersion: list.Version}
 	var not []string
 	for claim, with := range compared {
 		if with == nil || *with != now {
@@ -148,10 +161,10 @@ func (r *KVCacheClusterReconciler) notCompared(ctx context.Context, cluster *kvc
 		}
 	}
 	if len(not) == 0 {
-		return "", nil
+		return now, "", nil
 	}
 	slices.Sort(not)
-	return fmt.Sprintf("a tenant of this cluster gets what is on %s under the name of its data. Compare the names there with "+
+	return now, fmt.Sprintf("a tenant of this cluster gets what is on %s under the name of its data. Compare the names there with "+
 		"the list in the ConfigMap %s. If they are of the same tenants, add this to each of these volumes in "+
 		"spec.agentState.takeover: comparedWith: {recordID: %s, listVersion: %d}",
 		strings.Join(shorten(not), ", "), record.Name, now.RecordID, now.ListVersion), nil
