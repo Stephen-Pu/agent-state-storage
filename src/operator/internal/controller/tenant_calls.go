@@ -1,6 +1,9 @@
 package controller
 
 import (
+	"crypto/sha1"
+	"fmt"
+	"hash/fnv"
 	"slices"
 	"strings"
 )
@@ -8,6 +11,9 @@ import (
 // What happens to a call of a client today, and what would happen if only the list of
 // tenants counted. The nodes compare the calls that they get in the same way
 // (kvcache_identity_check_requests); testdata/calls.json keeps the two together.
+
+// callRule is IdentityCheck::kRule of the nodes that have the same rules as this.
+const callRule = 1
 
 // tenantCall is what a node looks at. There is no difference between two clients that
 // have this in common.
@@ -18,7 +24,8 @@ type tenantCall struct {
 	CN        string   `json:"cn,omitempty"`
 	SpiffeIDs []string `json:"spiffe_ids,omitempty"`
 
-	// What the request names: the ID of a tenant, the name of data, or nothing.
+	// What the request names: the ID of a tenant, the name of data, or nothing. For
+	// cached KV also one of insteadOf.
 	Tenant string `json:"tenant,omitempty"`
 }
 
@@ -50,7 +57,7 @@ func (l tenantList) judge(c tenantCall) callVerdict {
 		v.Result = callCNOnly
 	case v.ByList == nil:
 		v.Result = callRefused
-	case *v.Today != *v.ByList:
+	case *v.Today != *v.ByList && !(c.API == "kv" && c.names(*v.ByList)):
 		v.Result = callOtherData
 	default:
 		v.Result = callSame
@@ -100,10 +107,23 @@ func (l tenantList) dataOf(c tenantCall) (data *string, cnListed bool) {
 			return nil, len(byCN) > 0
 		}
 	}
-	if len(who) != 1 || (c.Tenant != "" && c.Tenant != who[0].TenantID && c.Tenant != who[0].Data) {
+	if len(who) != 1 || (c.Tenant != "" && !c.names(who[0].TenantID) && !c.names(who[0].Data)) {
 		return nil, false
 	}
 	return &who[0].Data, false
+}
+
+func (c tenantCall) names(tenant string) bool {
+	return c.Tenant == tenant || (c.API == "kv" && slices.Contains(insteadOf(tenant), c.Tenant))
+}
+
+// insteadOf returns what a node reports if a request for cached KV has a hash and not
+// the name of the tenant: tenant_id_hash of Lookup, and tenant_id of a Locator.
+func insteadOf(tenant string) []string {
+	sum := sha1.Sum([]byte(tenant))
+	h := fnv.New64a()
+	h.Write(sum[:16])
+	return []string{fmt.Sprintf("hash %016x", h.Sum64()), fmt.Sprintf("locator %x", sum[:16])}
 }
 
 // tenantInSpiffeID returns acme for spiffe://domain/any/tenant/acme/any.

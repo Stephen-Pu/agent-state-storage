@@ -13,6 +13,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	kvcachev1alpha1 "github.com/Stephen-Pu/kvcache/operator/api/v1alpha1"
 )
@@ -68,6 +69,12 @@ func (l *listTest) kept() (*kvcachev1alpha1.KVCacheCluster, *metav1.Condition) {
 	return &c, meta.FindStatusCondition(c.Status.Conditions, "ExpectedCallsKept")
 }
 
+func (l *listTest) condition(typ string) *metav1.Condition {
+	l.Helper()
+	c, _ := l.kept()
+	return meta.FindStatusCondition(c.Status.Conditions, typ)
+}
+
 func (l *listTest) report() (callReport, error) {
 	l.Helper()
 	var cm corev1.ConfigMap
@@ -117,7 +124,7 @@ func TestExpectedCalls(t *testing.T) {
 	session := kvcachev1alpha1.ExpectedCall{API: "session", CN: "x"}
 	other := kvcachev1alpha1.ExpectedCall{API: "kv", CN: "x", Tenant: "elsewhere"}
 	l.calls(session)
-	l.says("the same", "True", "Kept", 1, "same", "1 call", "version 1", "no node has confirmed")
+	l.says("the same", "True", "Kept", 1, "same", "1 call", "version 1", "worked out")
 	version := func(l *listTest) string {
 		var cm corev1.ConfigMap
 		if err := l.cli.Get(context.Background(), types.NamespacedName{Namespace: "kvcache", Name: "demo-expected-calls"}, &cm); err != nil {
@@ -181,6 +188,38 @@ func TestManyExpectedCalls(t *testing.T) {
 	l.says("many", "False", "CallsChange", 1, strings.TrimSpace(strings.Repeat("refused ", 500)), "500 of 500 calls", "and 497 more")
 	if _, c := l.kept(); len(c.Message) > 4096 || strings.Contains(c.Message, "\n") {
 		t.Errorf("%d bytes: %.300q", len(c.Message), c.Message)
+	}
+}
+
+func TestReportThatTheAPIServerRefuses(t *testing.T) {
+	l := newListTest(t, listedAs("a", "1", "x", "x"))
+	refuse, no := true, errors.New("no room")
+	l.r.Client = interceptor.NewClient(l.cli.(client.WithWatch), interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, o client.Object, opts ...client.CreateOption) error {
+			if refuse && o.GetName() == "demo-expected-calls" {
+				return no
+			}
+			return c.Create(ctx, o, opts...)
+		},
+		Update: func(ctx context.Context, c client.WithWatch, o client.Object, opts ...client.UpdateOption) error {
+			if refuse && o.GetName() == "demo-expected-calls" {
+				return no
+			}
+			return c.Update(ctx, o, opts...)
+		}})
+	for _, tenant := range []string{"", "x"} { // a new report, and a change of one
+		l.calls(kvcachev1alpha1.ExpectedCall{API: "session", CN: "x", Tenant: tenant})
+		refuse = true
+		if _, err := l.reconcile(); !errors.Is(err, no) {
+			t.Errorf("%v", err)
+		}
+		for _, typ := range []string{"ExpectedCallsKept", "ExpectedCallsCompared"} {
+			if c := l.condition(typ); c == nil || c.Status != "False" || c.Reason != "NotJudged" {
+				t.Errorf("%s: %+v", typ, c)
+			}
+		}
+		refuse = false
+		l.says("now it is there", "True", "Kept", 1, "same")
 	}
 }
 

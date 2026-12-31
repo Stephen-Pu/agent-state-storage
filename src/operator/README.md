@@ -211,6 +211,37 @@ spec:
   version of the list, and a call that nobody wrote down is not in here. Nodes do not refuse
   anything yet in any case.
 
+**The condition `ExpectedCallsCompared`** says what the nodes found. Each process of a node
+keeps every kind of call that it gets, compares it again with each new list, and reports that
+to etcd: new ones within 10 seconds, and everything once a minute. The operator reads the
+reports every 30 seconds. The condition is `False` for the first of these reasons that applies:
+
+| Reason | What to do |
+|---|---|
+| `ResultsDiffer` | A node comes to another result than the operator. See `differ`. This is a bug: report it |
+| `UnexpectedCalls` | Somebody makes calls that are not in `expectedCalls`. See `unexpected`, and add them. That does not accept what would happen to them. Until then they stay in the report, also in a new round. A `tenant` like `hash …` or `locator …` is what a request for cached KV had in place of a name |
+| `CallsMissing` | A process has ended without a complete last report, or was cut off from etcd before another one took its name. See `missing` |
+| `NotConfirmed` | A node has not reported with this version of the list. `nodes` says why |
+
+Whoever can say that the processes under `missing` have ended starts a new round:
+
+```yaml
+spec:
+  expectedCallsRound:
+    number: 2                 # any other number than before
+    reason: node 1 ran out of memory
+    endedUpTo: 3              # the processes under `missing` up to this `no` have ended
+```
+
+Then every node has to report again, and the round before stays in the report under
+`earlierRounds`. A process that reports on although you said that it has ended is missing
+again. For each expected call, `seen` is `live` if a node has got it since it has this list,
+and `earlier` if the result was worked out again from a call before that.
+
+**This covers only the processes that reported.** One that never reached etcd has left no
+trace, whatever calls it has served. So `True` in both conditions is still no proof that no
+other call exists.
+
 Membership status (`.status.nodesActive` etc.) is sourced from the
 in-cluster etcd's `/nodes/` prefix when reachable; the operator falls
 back to the kvstore-node StatefulSet's `ReadyReplicas` when etcd is
@@ -266,7 +297,7 @@ keys only:
 
 | User | Reads | Writes |
 |---|---|---|
-| `node` | `/kvcache/` | `/kvcache/nodes/`, `/kvcache/sketches/` |
+| `node` | `/kvcache/` | `/kvcache/nodes/`, `/kvcache/sketches/`, `/kvcache/identity-checks/` |
 | `control-plane` | `/kvcache/`, `/cp/leader/` | `/kvcache/nodes/`, `/kvcache/cluster/`, `/cp/leader/` |
 | `kvctl` | `/kvcache/` | `/kvcache/drain/` |
 | `agent` (for `kvagent`) | `/kvcache/cluster/` | nothing |

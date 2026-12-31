@@ -56,6 +56,9 @@ type KVCacheClusterSpec struct {
 	// list of tenants counted.
 	// +kubebuilder:validation:MaxItems=500
 	ExpectedCalls []ExpectedCall `json:"expectedCalls,omitempty"`
+	// A change of the number starts to collect the reports of the nodes anew. The
+	// condition ExpectedCallsCompared is about them.
+	ExpectedCallsRound *ExpectedCallsRound `json:"expectedCallsRound,omitempty"`
 
 	// Extra resource requests / limits applied to node pods.
 	NodeResources corev1.ResourceRequirements `json:"nodeResources,omitempty"`
@@ -143,6 +146,16 @@ type ExpectedCall struct {
 	// Says that the result is what you want, if this call would not get what it gets
 	// today.
 	Accepted *AcceptedResult `json:"accepted,omitempty"`
+}
+
+// ExpectedCallsRound is a time in which every node reports the calls that it sees.
+type ExpectedCallsRound struct {
+	Number int64 `json:"number"`
+	// Why the round before is not enough.
+	Reason string `json:"reason"`
+	// Says that the processes under `missing` in the report, up to this `no`, have
+	// ended. Otherwise they stay there: nobody knows whether they still take calls.
+	EndedUpTo int64 `json:"endedUpTo,omitempty"`
 }
 
 // AcceptedResult counts for one version of the list. That a call would get other data

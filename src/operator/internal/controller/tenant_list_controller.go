@@ -70,6 +70,9 @@ type TenantListKey interface {
 	// Put writes the list if the key still has this revision, and returns the new
 	// one. Otherwise it returns errTenantListChanged.
 	Put(ctx context.Context, body string, revision int64) (int64, error)
+	// Reports returns what the nodes have written about the calls that they have seen.
+	Reports(ctx context.Context) (nodeReports, error)
+	DeleteReports(ctx context.Context, keys []string) error
 	Close() error
 }
 
@@ -115,10 +118,16 @@ func (r *TenantListReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		claims = append(claims, tenantClaim{tenant: t, valid: reason == ""})
 	}
 
+	var etcd TenantListKey
+	if listErr == nil {
+		if etcd, listErr = r.Etcd.Open(ctx, &cluster); listErr == nil {
+			defer etcd.Close()
+		}
+	}
 	var list tenantList
 	var outcomes map[types.UID]tenantOutcome
 	if listErr == nil {
-		list, outcomes, listErr = r.write(ctx, &cluster, record, claims)
+		list, outcomes, listErr = r.write(ctx, etcd, &cluster, record, claims)
 	}
 	if apierrors.IsConflict(listErr) || apierrors.IsAlreadyExists(listErr) || errors.Is(listErr, errTenantListChanged) {
 		return ctrl.Result{}, listErr // somebody else was faster: again from the start
@@ -137,10 +146,13 @@ func (r *TenantListReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			statusErr = errors.Join(statusErr, client.IgnoreNotFound(r.Status().Update(ctx, c.tenant)))
 		}
 	}
-	statusErr = errors.Join(statusErr, r.reportCalls(ctx, &cluster, record, list, listErr))
+	statusErr = errors.Join(statusErr, r.reportCalls(ctx, etcd, &cluster, record, list, listErr))
 	if listErr != nil {
 		ctrl.LoggerFrom(ctx).Error(listErr, "the list of tenants is not written")
 		return ctrl.Result{RequeueAfter: tenantListRetryTime}, statusErr
+	}
+	if len(cluster.Spec.ExpectedCalls) > 0 { // nobody says when a node has reported
+		return ctrl.Result{RequeueAfter: nodeReportsReadTime}, statusErr
 	}
 	return ctrl.Result{}, statusErr
 }
@@ -180,13 +192,8 @@ func tenantListConditions(t *kvcachev1alpha1.KVCacheTenant, o tenantOutcome, err
 
 // write brings the record and etcd to the list that the claims ask for. Every
 // version gets to etcd, also one that an earlier attempt left in the record.
-func (r *TenantListReconciler) write(ctx context.Context, cluster *kvcachev1alpha1.KVCacheCluster,
+func (r *TenantListReconciler) write(ctx context.Context, etcd TenantListKey, cluster *kvcachev1alpha1.KVCacheCluster,
 	record *corev1.ConfigMap, claims []tenantClaim) (tenantList, map[types.UID]tenantOutcome, error) {
-	etcd, err := r.Etcd.Open(ctx, cluster)
-	if err != nil {
-		return tenantList{}, nil, err
-	}
-	defer etcd.Close()
 	live, revision, err := etcd.Get(ctx)
 	if err != nil {
 		return tenantList{}, nil, err

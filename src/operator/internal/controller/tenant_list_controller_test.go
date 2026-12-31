@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -35,6 +36,19 @@ type memListEtcd struct {
 	puts []string // what was written, as show writes it, with its version
 	err  error
 	got  func()
+
+	reports    nodeReports
+	reportsErr error
+}
+
+func (m *memListEtcd) Reports(context.Context) (nodeReports, error) {
+	r := m.reports
+	r.Processes = slices.Clone(r.Processes)
+	return r, m.reportsErr
+}
+func (m *memListEtcd) DeleteReports(_ context.Context, keys []string) error {
+	m.reports.Processes = slices.DeleteFunc(m.reports.Processes, func(p nodeReport) bool { return slices.Contains(keys, p.key) })
+	return nil
 }
 
 func (m *memListEtcd) Open(context.Context, *kvcachev1alpha1.KVCacheCluster) (TenantListKey, error) {
@@ -148,7 +162,10 @@ func (l *listTest) reconcile() (ctrl.Result, error) {
 
 func (l *listTest) must() {
 	l.Helper()
-	if res, err := l.reconcile(); err != nil || !res.IsZero() {
+	res, err := l.reconcile()
+	var c kvcachev1alpha1.KVCacheCluster // none if it is gone
+	_ = l.cli.Get(context.Background(), client.ObjectKeyFromObject(l.cluster), &c)
+	if want := map[bool]time.Duration{true: nodeReportsReadTime}[len(c.Spec.ExpectedCalls) > 0]; err != nil || res != (ctrl.Result{RequeueAfter: want}) {
 		l.Fatalf("%+v, %v", res, err)
 	}
 }

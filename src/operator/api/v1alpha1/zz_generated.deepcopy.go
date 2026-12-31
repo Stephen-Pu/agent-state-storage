@@ -103,6 +103,10 @@ func (in *KVCacheClusterSpec) DeepCopyInto(out *KVCacheClusterSpec) {
 			in.ExpectedCalls[i].DeepCopyInto(&out.ExpectedCalls[i])
 		}
 	}
+	if in.ExpectedCallsRound != nil {
+		out.ExpectedCallsRound = new(ExpectedCallsRound)
+		*out.ExpectedCallsRound = *in.ExpectedCallsRound
+	}
 	in.NodeResources.DeepCopyInto(&out.NodeResources)
 }
 

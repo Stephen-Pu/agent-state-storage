@@ -268,6 +268,7 @@ func TestTenantApprovalsAreDeepCopied(t *testing.T) {
 		TenantIdentities: []kvcachev1alpha1.TenantIdentityApproval{{TenantUID: "a"}},
 		ExpectedCalls: []kvcachev1alpha1.ExpectedCall{{API: "kv", SpiffeIDs: []string{"a"},
 			Accepted: &kvcachev1alpha1.AcceptedResult{Result: "a"}}},
+		ExpectedCallsRound: &kvcachev1alpha1.ExpectedCallsRound{Reason: "a"},
 	}
 	out := in.DeepCopy()
 	if !reflect.DeepEqual(&in, out) {
@@ -276,8 +277,10 @@ func TestTenantApprovalsAreDeepCopied(t *testing.T) {
 	out.TenantData.Approvals[0].DataName, out.TenantIdentities[0].TenantUID = "b", "b"
 	call := &out.ExpectedCalls[0]
 	call.API, call.SpiffeIDs[0], call.Accepted.Result = "b", "b", "b"
+	out.ExpectedCallsRound.Reason = "b"
 	if in.TenantData.Approvals[0].DataName != "a" || in.TenantIdentities[0].TenantUID != "a" ||
-		in.ExpectedCalls[0].API != "kv" || in.ExpectedCalls[0].SpiffeIDs[0] != "a" || in.ExpectedCalls[0].Accepted.Result != "a" {
+		in.ExpectedCalls[0].API != "kv" || in.ExpectedCalls[0].SpiffeIDs[0] != "a" || in.ExpectedCalls[0].Accepted.Result != "a" ||
+		in.ExpectedCallsRound.Reason != "a" {
 		t.Error("the copy shares memory with the original")
 	}
 }

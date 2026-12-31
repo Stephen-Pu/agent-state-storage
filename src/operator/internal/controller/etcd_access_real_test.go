@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -23,6 +24,7 @@ import (
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"google.golang.org/grpc"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kvcachev1alpha1 "github.com/Stephen-Pu/kvcache/operator/api/v1alpha1"
@@ -148,14 +150,14 @@ func TestRealEtcdEachUserWritesItsOwnKeys(t *testing.T) {
 	e.setUp(t)
 
 	keys := []string{"/kvcache/nodes/n1", "/kvcache/sketches/n1", "/kvcache/cluster/view", "/kvcache/drain/n1",
-		"/kvcache/tenants/demo/t", "/kvcache/identities/demo/t/i", "/cp/leader/1", etcdSetUpKey, "/other"}
+		"/kvcache/tenants/demo/t", "/kvcache/identities/demo/t/i", "/kvcache/identity-checks/demo/n/i", "/cp/leader/1", etcdSetUpKey, "/other"}
 	for user, want := range map[string][2]string{ // which of the keys it can read and write
-		"node":          {"rrrrrr---", "ww-------"},
-		"control-plane": {"rrrrrrr--", "w-w---w--"},
-		"kvctl":         {"rrrrrr---", "---w-----"},
-		"agent":         {"--r------", "---------"},
-		"":              {"---------", "---------"},
-		"root":          {"rrrrrrrrr", "wwwwwwwww"},
+		"node":          {"rrrrrrr---", "ww----w---"},
+		"control-plane": {"rrrrrrrr--", "w-w----w--"},
+		"kvctl":         {"rrrrrrr---", "---w------"},
+		"agent":         {"--r-------", "----------"},
+		"":              {"----------", "----------"},
+		"root":          {"rrrrrrrrrr", "wwwwwwwwww"},
 	} {
 		cli, read, write := as(t, e.cluster, e.secret, user), "", ""
 		try := func(err error, yes string) string {
@@ -424,6 +426,7 @@ func TestRealEtcdNodeAndControlPlaneRegister(t *testing.T) {
 		t.Fatal(err)
 	}
 	endpoint := "https://localhost:" + port
+	stop := map[string]func() error{}
 	run := func(user, bin string, args ...string) func() string {
 		dir := t.TempDir()
 		for name, data := range map[string][]byte{"ca.crt": e.secret.Data["ca.crt"], "password": e.secret.Data[user+".password"],
@@ -450,6 +453,7 @@ func TestRealEtcdNodeAndControlPlaneRegister(t *testing.T) {
 			text, _ := os.ReadFile(out.Name())
 			return string(text)
 		}
+		stop[user] = func() error { return errors.Join(cmd.Process.Signal(syscall.SIGTERM), cmd.Wait()) }
 		t.Cleanup(func() {
 			_ = cmd.Process.Kill()
 			_ = cmd.Wait()
@@ -459,7 +463,7 @@ func TestRealEtcdNodeAndControlPlaneRegister(t *testing.T) {
 		})
 		return log
 	}
-	nodeLog := run("node", node, "--node-id", "n1", "--etcd-endpoints", endpoint, "--advertise-host", "127.0.0.1",
+	nodeLog := run("node", node, "--node-id", "demo-nodes-0", "--etcd-endpoints", endpoint, "--advertise-host", "127.0.0.1",
 		"--listen-address", "127.0.0.1", "--grpc-port", "0", "--metrics-port", "0",
 		"--tls-ca", "DIR/ca.crt", "--tls-cert", "DIR/tls.crt", "--tls-key", "DIR/tls.key")
 	run("control-plane", cp, "--etcd-endpoints", endpoint, "--listen", "127.0.0.1:0", "--grpc-listen", "127.0.0.1:0")
@@ -474,8 +478,8 @@ func TestRealEtcdNodeAndControlPlaneRegister(t *testing.T) {
 	wait := func(cli *clientv3.Client, after int64) int64 {
 		t.Helper()
 		for end := time.Now().Add(20 * time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
-			resp, err := cli.Get(ctx, "/kvcache/nodes/n1")
-			if err == nil && len(resp.Kvs) == 1 && resp.Kvs[0].CreateRevision > after && strings.Contains(view(cli), `"n1"`) {
+			resp, err := cli.Get(ctx, "/kvcache/nodes/demo-nodes-0")
+			if err == nil && len(resp.Kvs) == 1 && resp.Kvs[0].CreateRevision > after && strings.Contains(view(cli), `"demo-nodes-0"`) {
 				return resp.Header.Revision
 			}
 		}
@@ -515,7 +519,33 @@ func TestRealEtcdNodeAndControlPlaneRegister(t *testing.T) {
 	l.r.Etcd = &EtcdTenantLists{K8s: e.k8s}
 	l.must()
 	nodeHas("the first list", "1")
+	l.editCluster(func(s *kvcachev1alpha1.KVCacheClusterSpec) { s.NodeReplicas = 1 })
+	l.calls(kvcachev1alpha1.ExpectedCall{API: "session", CN: "x"})
+	l.must()
 	l.edit("a", func(s *kvcachev1alpha1.KVCacheTenantSpec) { s.AllowedIdentities = nil })
 	l.must()
 	nodeHas("the second list", "2")
+
+	// The node says so as well, and that it has ended.
+	reported := func(state string) *metav1.Condition {
+		t.Helper()
+		var r callReport
+		for end := time.Now().Add(20 * time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+			l.must()
+			if r, err = l.report(); err == nil && len(r.Nodes) == 1 && r.Nodes[0].State == state {
+				return l.condition("ExpectedCallsCompared")
+			}
+		}
+		t.Fatalf("%+v, %v; want %q", r, err, state)
+		return nil
+	}
+	if c := reported(nodeCompared); c.Status != "True" {
+		t.Errorf("%+v", c)
+	}
+	if err := stop["node"](); err != nil {
+		t.Error(err)
+	}
+	if c := reported(nodeStopped); c.Status != "False" || c.Reason != "NotConfirmed" {
+		t.Errorf("%+v", c)
+	}
 }
