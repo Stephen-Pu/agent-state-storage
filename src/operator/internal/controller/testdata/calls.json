@@ -1,0 +1,63 @@
+{
+  "about": "What happens to a call today, with mTLS, and what would happen if only the list counted. `today` and `by_list` are the name of the data that it gets, or null if it is refused. The operator and the node both read this file in their tests.",
+  "list": {
+    "schema_version": 2,
+    "namespace": "kvcache",
+    "version": 1,
+    "tenants": [
+      {"tenant": "0af", "data": "acme", "uid": "a", "name": "a", "identities": [
+        {"spiffe_id": "spiffe://td/tenant/acme", "kind": "tenant"},
+        {"spiffe_id": "spiffe://td/agent/1", "kind": "tenant"},
+        {"cn": "acme", "kind": "tenant"}]},
+      {"tenant": "0b1", "data": "0b1", "uid": "b", "name": "b", "identities": [{"cn": "beta", "kind": "tenant"}]},
+      {"tenant": "0d3", "data": "0af", "uid": "d", "name": "d", "identities": [{"cn": "twin", "kind": "tenant"}]}
+    ],
+    "retired": []
+  },
+  "rule": 1,
+  "instead_of_acme": ["hash acf912f55434d42a", "locator 293abb6b76d7791c0732cc517d38c4b5"],
+  "tenant_in_spiffe_id": {
+    "spiffe://td/tenant/acme": "acme",
+    "spiffe://td/ns/x/tenant/acme/w/1": "acme",
+    "spiffe://td/tenant/a/tenant/b": "a",
+    "spiffe://td/tenant/": "",
+    "spiffe://td/tenant": "",
+    "spiffe://td/tenant//tenant/a": "",
+    "spiffe://td/xtenant/acme": "",
+    "spiffe://td": "",
+    "spiffe://td/": "",
+    "spiffe:///tenant/acme": "",
+    "spiffe://": "",
+    "https://td/tenant/acme": ""
+  },
+  "calls": [
+    {"api": "session", "cn": "acme", "tenant": "", "today": "acme", "by_list": "acme", "result": "same"},
+    {"api": "session", "cn": "acme", "tenant": "acme", "today": "acme", "by_list": "acme", "result": "same"},
+    {"api": "session", "cn": "acme", "tenant": "0af", "today": null, "by_list": "acme", "result": "new_access"},
+    {"api": "session", "cn": "acme", "tenant": "beta", "today": null, "by_list": null, "result": "still_refused"},
+    {"api": "session", "cn": "nobody", "tenant": "", "today": "nobody", "by_list": null, "result": "refused"},
+    {"api": "session", "cn": "nobody", "tenant": "acme", "today": null, "by_list": null, "result": "still_refused"},
+    {"api": "session", "cn": "beta", "tenant": "", "today": "beta", "by_list": "0b1", "result": "other_data"},
+    {"api": "session", "cn": "beta", "tenant": "beta", "today": "beta", "by_list": null, "result": "refused"},
+    {"api": "session", "cn": "beta", "tenant": "0b1", "today": null, "by_list": "0b1", "result": "new_access"},
+    {"api": "session", "cn": "twin", "tenant": "", "today": "twin", "by_list": "0af", "result": "other_data"},
+    {"api": "session", "cn": "twin", "tenant": "0af", "today": null, "by_list": "0af", "result": "new_access"},
+    {"api": "session", "cn": "other", "spiffe_ids": ["spiffe://td/tenant/acme"], "tenant": "", "today": "acme", "by_list": "acme", "result": "same"},
+    {"api": "session", "cn": "acme", "spiffe_ids": ["spiffe://td/agent/1"], "tenant": "", "today": "acme", "by_list": "acme", "result": "same"},
+    {"api": "session", "cn": "acme", "spiffe_ids": ["spiffe://td/agent/2"], "tenant": "", "today": "acme", "by_list": null, "result": "cn_only"},
+    {"api": "session", "cn": "acme", "spiffe_ids": ["spiffe://td/agent/2"], "tenant": "beta", "today": null, "by_list": null, "result": "still_refused"},
+    {"api": "session", "cn": "beta", "spiffe_ids": ["spiffe://td/ns/x/tenant/acme/w/1"], "tenant": "", "today": "acme", "by_list": null, "result": "cn_only"},
+    {"api": "session", "cn": "other", "spiffe_ids": ["spiffe://td/tenant/"], "tenant": "", "today": "other", "by_list": null, "result": "refused"},
+    {"api": "session", "cn": "", "spiffe_ids": ["spiffe://td/agent/1"], "tenant": "", "today": null, "by_list": "acme", "result": "new_access"},
+    {"api": "session", "cn": "", "tenant": "", "today": null, "by_list": null, "result": "still_refused"},
+    {"api": "session", "cn": "other", "spiffe_ids": ["spiffe://td/tenant/acme", "spiffe://td/agent/1"], "tenant": "", "today": "acme", "by_list": null, "result": "refused"},
+    {"api": "kv", "cn": "acme", "tenant": "acme", "today": "acme", "by_list": "acme", "result": "same"},
+    {"api": "kv", "cn": "acme", "tenant": "0af", "today": "0af", "by_list": "acme", "result": "other_data"},
+    {"api": "kv", "cn": "acme", "tenant": "", "today": "", "by_list": "acme", "result": "other_data"},
+    {"api": "kv", "cn": "acme", "tenant": "beta", "today": "beta", "by_list": null, "result": "refused"},
+    {"api": "kv", "cn": "nobody", "tenant": "acme", "today": "acme", "by_list": null, "result": "refused"},
+    {"api": "kv", "cn": "acme", "spiffe_ids": ["spiffe://td/agent/2"], "tenant": "acme", "today": "acme", "by_list": null, "result": "cn_only"},
+    {"api": "kv", "cn": "twin", "tenant": "0af", "today": "0af", "by_list": "0af", "result": "same"},
+    {"api": "kv", "cn": "twin", "tenant": "0d3", "today": "0d3", "by_list": "0af", "result": "other_data"}
+  ]
+}

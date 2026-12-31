@@ -45,6 +45,7 @@
 
 #if defined(KVCACHE_HAVE_GRPC)
 #include "cluster/bloom_publisher.h"
+#include "cluster/identity_reporter.h"
 #include "cluster/identity_watcher.h"
 #include "cluster/node_directory.h"
 #include "cluster/node_registrar.h"
@@ -381,6 +382,7 @@ int Run(int argc, char** argv) {
     // What would happen if only the list of tenants counted. Nothing is refused.
     kvcache::node::security::MtlsRegistry                     identities;
     std::unique_ptr<kvcache::node::security::IdentityCheck>   identity_check;
+    std::unique_ptr<kvcache::node::cluster::IdentityReporter> identity_reporter;
     std::unique_ptr<kvcache::node::cluster::IdentityWatcher>  identity_watcher;
     const char* cluster_name = std::getenv("KVCACHE_CLUSTER_NAME");
     if (etcd && cluster_name && *cluster_name &&
@@ -389,11 +391,18 @@ int Run(int argc, char** argv) {
             std::fprintf(stderr, "kvstore-node: %s\n", line.c_str());
         };
         identity_check = std::make_unique<kvcache::node::security::IdentityCheck>(&identities, log);
+        kvcache::node::cluster::IdentityReporter::Options so;
+        so.cluster        = cluster_name;
+        so.node_id        = node_id;
+        so.log            = log;
+        identity_reporter = std::make_unique<kvcache::node::cluster::IdentityReporter>(
+            *etcd, *identity_check, so);
         kvcache::node::cluster::IdentityWatcher::Options io;
         io.key     = kvcache::node::cluster::IdentityListKey(cluster_name);
         io.log     = log;
-        io.changed = [&check = *identity_check, &identities] {
+        io.changed = [&check = *identity_check, &reporter = *identity_reporter, &identities] {
             check.ListChanged();
+            reporter.Wake();
             std::fprintf(stderr, "kvstore-node: identity check: list of tenants, version %llu\n",
                          static_cast<unsigned long long>(identities.List().version));
         };
@@ -476,7 +485,10 @@ int Run(int argc, char** argv) {
             std::fprintf(stderr, "kvstore-node: registered as '%s' at %s:%u\n",
                          node_id.c_str(), advertise_host.c_str(), grpc.BoundPort());
         }
-        if (identity_watcher) identity_watcher->Start();
+        if (identity_watcher) {
+            identity_reporter->Start();  // first: then nothing is compared by a process that nobody knows of
+            identity_watcher->Start();
+        }
         if (registrar && publisher && !publisher->Start(&cerr)) {
             std::fprintf(stderr, "kvstore-node: bloom publisher start failed: %s\n",
                          cerr.c_str());
@@ -502,6 +514,9 @@ int Run(int argc, char** argv) {
     if (directory)  directory->Stop();
     if (identity_watcher) identity_watcher->Stop();
     grpc.Stop();
+    if (identity_reporter && !identity_reporter->Finish(std::chrono::seconds(3))) {
+        std::fprintf(stderr, "kvstore-node: identity check: the last report is not written\n");
+    }
     kv_ctx_close(ctx);
 #endif
     return 0;

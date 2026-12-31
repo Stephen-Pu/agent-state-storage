@@ -75,6 +75,10 @@ std::optional<IdentityWatcher::List> IdentityWatcher::ParseList(const std::strin
     List list;
     list.version = version->get<std::uint64_t>();
     if (list.version == 0) return std::nullopt;
+    if (const auto round = j.find("round"); round != j.end()) {
+        if (!round->is_number_unsigned()) return std::nullopt;
+        list.round = round->get<std::uint64_t>();
+    }
     for (const auto& t : *tenants) {
         if (!AddTenant(t, &list)) return std::nullopt;
     }
@@ -92,7 +96,8 @@ bool IdentityWatcher::Read() {
         if (opts_.log) opts_.log("cannot read the list of tenants in " + opts_.key + "; the last one stays in force");
         return true;
     }
-    registry_.Replace(std::move(list->by_cn), std::move(list->by_spiffe), list->version);
+    registry_.Replace(std::move(list->by_cn), std::move(list->by_spiffe), list->version,
+                      list->round);
     if (opts_.changed) opts_.changed();
     return true;
 }

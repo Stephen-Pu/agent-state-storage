@@ -72,6 +72,31 @@ uint64_t HashTenantBytes16(const std::string& s) {
     return s.empty() ? 0 : kvcache::Fnv1a64(s.data(), s.size());
 }
 
+std::string Hex(std::string_view bytes) {
+    std::string out;
+    for (const unsigned char c : bytes) {
+        out += "0123456789abcdef"[c >> 4];
+        out += "0123456789abcdef"[c & 15];
+    }
+    return out;
+}
+
+// What the comparison with the list of tenants and the operator (tenant_calls.go) call
+// a tenant, if a request has a hash and no name.
+std::string AsHash(uint64_t hash) {
+    std::string bytes(8, '\0');
+    for (int i = 0; i < 8; ++i) bytes[i] = static_cast<char>(hash >> (56 - 8 * i));
+    return "hash " + Hex(bytes);
+}
+std::string NameAsHash(const std::string& tenant) { return AsHash(HashTenantString(tenant)); }
+
+std::string AsLocator(std::string_view bytes) { return "locator " + Hex(bytes); }
+std::string NameAsLocator(const std::string& tenant) {
+    uint8_t hash[SHA_DIGEST_LENGTH];
+    SHA1(reinterpret_cast<const uint8_t*>(tenant.data()), tenant.size(), hash);
+    return AsLocator({reinterpret_cast<const char*>(hash), 16});
+}
+
 ::grpc::Status ToGrpcStatus(int rc, const char* op) {
     switch (rc) {
         case KV_OK:           return ::grpc::Status::OK;
@@ -243,15 +268,6 @@ static security::CertInfo ClientCertInfo(::grpc::ServerContext* ctx) {
         }
     }
     return info;
-}
-
-static std::string Hex(std::string_view bytes) {
-    std::string out;
-    for (const unsigned char c : bytes) {
-        out += "0123456789abcdef"[c >> 4];
-        out += "0123456789abcdef"[c & 15];
-    }
-    return out;
 }
 
 void NodeDataServiceImpl::EnableMtlsClient(std::shared_ptr<::grpc::ChannelCredentials> creds,
@@ -542,6 +558,10 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
     // ride the cluster's peer cert (N-2) so the binding was already
     // enforced at the original hop; we skip the check here to avoid
     // a chicken-and-egg loop.
+    // Phase Q-6 — the hash on the wire decides which data is read. Zero means that the
+    // client does not send one; then it is derived from the name the way Reserve does.
+    const uint64_t th = request->tenant_id_hash() != 0 ? request->tenant_id_hash()
+                                                       : HashTenantString(request->tenant_id());
     if (tenant_cert_binding_enabled_.load(std::memory_order_relaxed) &&
         !already_forwarded) {
         // Phase B8.2 — resolve the cert's authoritative tenant via the
@@ -559,10 +579,20 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
                          "' does not match request tenant_id '" +
                          request->tenant_id() + "'"};
         }
+        if (th != HashTenantString(*tenant)) {
+            return {::grpc::StatusCode::UNAUTHENTICATED,
+                     "Lookup: tenant_id_hash does not match the cert tenant '" + *tenant + "'"};
+        }
     }
     if (identity_check_ && !already_forwarded) {
-        identity_check_->Record(security::IdentityCheck::Api::kKv, ClientCertInfo(context),
-                                request->tenant_id(), request->tenant_id());
+        const auto cert = ClientCertInfo(context);
+        if (th == HashTenantString(request->tenant_id())) {
+            identity_check_->Record(security::IdentityCheck::Api::kKv, cert, request->tenant_id(),
+                                    request->tenant_id());
+        } else {
+            identity_check_->Record(security::IdentityCheck::Api::kKv, cert, AsHash(th), AsHash(th),
+                                    NameAsHash);
+        }
     }
     if (ring_ && !already_forwarded && !self_node_id_.empty()) {
         // Token vector is read repeatedly; pack as bytes once.
@@ -596,15 +626,6 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
     // Local path. Route into the (tenant_hash, model_hash) ctx for this
     // request so per-tenant scheduler buckets are honoured even when
     // many tenants multiplex over one connection.
-    // Phase Q-6 — prefer the explicit hash on the wire over re-deriving
-    // it from the string. Zero means the client is pre-Q-6 (or in a
-    // test fixture that doesn't bother) — fall back to the SHA-1 +
-    // FNV-1a path that matches the Python connector's Locator-bytes
-    // hash, so Lookup still lands on the same ART namespace as
-    // Reserve did.
-    const uint64_t th = request->tenant_id_hash() != 0
-        ? request->tenant_id_hash()
-        : HashTenantString(request->tenant_id());
     const uint64_t mh = request->model_id_hash();
     kv_ctx_t* ctx = GetOrOpenCtx(th, mh);
     if (!ctx) return {::grpc::StatusCode::INTERNAL, "kv_ctx_open_from_hashes failed"};
@@ -744,13 +765,9 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
     }
     if (identity_check_ && !already_forwarded) {
         // A longer one than 16 bytes is wrong, whatever follows.
-        const std::string named = Hex(request->locator().tenant_id().substr(0, 17));
+        const std::string named = AsLocator(request->locator().tenant_id().substr(0, 17));
         identity_check_->Record(security::IdentityCheck::Api::kKv, ClientCertInfo(context), named,
-                                named, [](const std::string& tenant) {
-            uint8_t hash[SHA_DIGEST_LENGTH];
-            SHA1(reinterpret_cast<const uint8_t*>(tenant.data()), tenant.size(), hash);
-            return Hex({reinterpret_cast<const char*>(hash), 16});
-        });
+                                named, NameAsLocator);
     }
     if (ring_ && !already_forwarded && !self_node_id_.empty()) {
         // The "key bytes" mirror Lookup's encoding but use the

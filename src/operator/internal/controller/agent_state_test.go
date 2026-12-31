@@ -266,13 +266,21 @@ func TestTenantApprovalsAreDeepCopied(t *testing.T) {
 	in := kvcachev1alpha1.KVCacheClusterSpec{
 		TenantData:       &kvcachev1alpha1.TenantDataSpec{Approvals: []kvcachev1alpha1.TenantDataApproval{{DataName: "a"}}},
 		TenantIdentities: []kvcachev1alpha1.TenantIdentityApproval{{TenantUID: "a"}},
+		ExpectedCalls: []kvcachev1alpha1.ExpectedCall{{API: "kv", SpiffeIDs: []string{"a"},
+			Accepted: &kvcachev1alpha1.AcceptedResult{Result: "a"}}},
+		ExpectedCallsRound: &kvcachev1alpha1.ExpectedCallsRound{Reason: "a"},
 	}
 	out := in.DeepCopy()
 	if !reflect.DeepEqual(&in, out) {
 		t.Errorf("%+v", out)
 	}
 	out.TenantData.Approvals[0].DataName, out.TenantIdentities[0].TenantUID = "b", "b"
-	if in.TenantData.Approvals[0].DataName != "a" || in.TenantIdentities[0].TenantUID != "a" {
+	call := &out.ExpectedCalls[0]
+	call.API, call.SpiffeIDs[0], call.Accepted.Result = "b", "b", "b"
+	out.ExpectedCallsRound.Reason = "b"
+	if in.TenantData.Approvals[0].DataName != "a" || in.TenantIdentities[0].TenantUID != "a" ||
+		in.ExpectedCalls[0].API != "kv" || in.ExpectedCalls[0].SpiffeIDs[0] != "a" || in.ExpectedCalls[0].Accepted.Result != "a" ||
+		in.ExpectedCallsRound.Reason != "a" {
 		t.Error("the copy shares memory with the original")
 	}
 }

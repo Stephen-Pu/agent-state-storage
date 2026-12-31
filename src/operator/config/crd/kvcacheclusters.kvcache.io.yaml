@@ -104,6 +104,34 @@ spec:
                       spiffeID:  {type: string, pattern: "^spiffe://.+"}
                       cn:        {type: string, minLength: 1}
                       kind:      {type: string, enum: [tenant, internal, admin]}
+                expectedCallsRound:
+                  type: object
+                  required: [number, reason]
+                  properties:
+                    number:    {type: integer, format: int64, minimum: 1}
+                    reason:    {type: string, minLength: 1}
+                    endedUpTo: {type: integer, format: int64, minimum: 0}
+                expectedCalls:
+                  type: array
+                  maxItems: 500
+                  items:
+                    type: object
+                    required: [api]
+                    properties:
+                      api:    {type: string, enum: [session, kv]}
+                      cn:     {type: string}
+                      tenant: {type: string}
+                      spiffeIDs:
+                        type: array
+                        items: {type: string, pattern: "^spiffe://"}
+                      accepted:
+                        type: object
+                        required: [result, recordID, listVersion, callID]
+                        properties:
+                          result:      {type: string, enum: [refused, cn_only, new_access]}
+                          recordID:    {type: string, minLength: 1}
+                          listVersion: {type: integer, format: int64, minimum: 1}
+                          callID:      {type: string, pattern: "^[0-9a-f]{16}$"}
                 coldStorageBinding:
                   type: object
                   required: [mountPath]

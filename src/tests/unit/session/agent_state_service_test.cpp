@@ -564,8 +564,8 @@ TEST(AgentStateServiceTls, TlsTenantComesFromCertificate) {
     EXPECT_TRUE(append("").ok());  // empty = the certificate's tenant
     EXPECT_EQ(append("other").error_code(), ::grpc::StatusCode::PERMISSION_DENIED);
 
-    // Nobody is listed, but both requests were served. The one that was refused
-    // anyway is no difference.
+    // Nobody is listed, but both requests were served. The one that is refused today
+    // as well is no difference.
     ASSERT_EQ(differences.size(), 2u);
     for (const auto& d : differences) EXPECT_NE(d.find("(session): CN 'acme' would be refused"), std::string::npos) << d;
     kvcache::node::security::Identity id;
@@ -575,6 +575,10 @@ TEST(AgentStateServiceTls, TlsTenantComesFromCertificate) {
     ASSERT_EQ(differences.size(), 3u);
     EXPECT_NE(differences[2].find("would get the data '0123' of tenant '0123'"), std::string::npos)
         << differences[2];
+    EXPECT_EQ(append("0123").error_code(), ::grpc::StatusCode::PERMISSION_DENIED);
+    ASSERT_EQ(differences.size(), 4u);  // the list would let it in
+    EXPECT_NE(differences[3].find("is refused today, and would get the data '0123'"), std::string::npos)
+        << differences[3];
 
     // All three successful appends landed under the cert's tenant.
     ::grpc::ClientContext ctx;

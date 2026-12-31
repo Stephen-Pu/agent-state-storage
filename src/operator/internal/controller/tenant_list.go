@@ -55,6 +55,15 @@ type tenantList struct {
 	Retired   []retiredData  `json:"retired"`
 }
 
+// publishedList is what the nodes get. The round is not in the record: it says nothing
+// about who owns what.
+type publishedList struct {
+	tenantList
+	// Of the comparison with the expected calls (reportedRound.ID). A node that gets
+	// another one starts its numbers again.
+	Round int64 `json:"round,omitempty"`
+}
+
 type listedTenant struct {
 	TenantID   string           `json:"tenant"`
 	Data       string           `json:"data"`

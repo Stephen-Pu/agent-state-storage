@@ -280,9 +280,20 @@ kvcache_add_test(test_identity_watcher  cluster/identity_watcher_test.cpp
                  ${NODE_CLUSTER_SRCS} ${NODE_ROUTING_SRCS} ${NODE_SECURITY_SRCS} ${NODE_QOS_SRCS})
 target_link_libraries(test_identity_watcher PRIVATE CURL::libcurl nlohmann_json::nlohmann_json)
 target_compile_definitions(test_identity_watcher PRIVATE
-    KVCACHE_TENANT_LIST_SAMPLE="${CMAKE_SOURCE_DIR}/operator/internal/controller/testdata/tenant_list.json")
+    KVCACHE_TENANT_LIST_SAMPLE="${CMAKE_SOURCE_DIR}/operator/internal/controller/testdata/tenant_list.json"
+    KVCACHE_CALLS_SAMPLE="${CMAKE_SOURCE_DIR}/operator/internal/controller/testdata/calls.json")
 if(OpenSSL_FOUND)
     target_link_libraries(test_identity_watcher PRIVATE OpenSSL::Crypto)
+endif()
+
+kvcache_add_test(test_identity_reporter cluster/identity_reporter_test.cpp
+                 ${KVCACHE_NODE_SRC}/cluster/identity_reporter.cpp
+                 ${NODE_CLUSTER_SRCS} ${NODE_ROUTING_SRCS} ${NODE_SECURITY_SRCS} ${NODE_QOS_SRCS})
+target_link_libraries(test_identity_reporter PRIVATE CURL::libcurl nlohmann_json::nlohmann_json)
+target_compile_definitions(test_identity_reporter PRIVATE
+    KVCACHE_CALLS_SAMPLE="${CMAKE_SOURCE_DIR}/operator/internal/controller/testdata/calls.json")
+if(OpenSSL_FOUND)
+    target_link_libraries(test_identity_reporter PRIVATE OpenSSL::Crypto)
 endif()
 
 kvcache_add_test(test_quota             qos/quota_test.cpp                   ${NODE_QOS_SRCS})
@@ -561,6 +572,8 @@ if(KVCACHE_HAVE_GRPC)
     kvcache_add_test(test_grpc_server_tls
                       grpc/grpc_server_tls_test.cpp
                       tls_test_main.cpp)
+    target_compile_definitions(test_grpc_server_tls PRIVATE
+        KVCACHE_CALLS_SAMPLE="${CMAKE_SOURCE_DIR}/operator/internal/controller/testdata/calls.json")
     target_link_libraries(test_grpc_server_tls PRIVATE
         kvstore_node_grpc
         kvcache

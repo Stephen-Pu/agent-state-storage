@@ -8,13 +8,18 @@
 
 #include <chrono>
 #include <fstream>
+#include <nlohmann/json.hpp>
+#include <optional>
+#include <set>
 #include <sstream>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
 
 #include "cluster/etcd_client.h"
 #include "flaky_etcd.h"
+#include "security/identity_check.h"
 #include "security/mtls.h"
 
 using kvcache::node::cluster::FlakyEtcd;
@@ -23,6 +28,7 @@ using kvcache::node::cluster::IdentityWatcher;
 using kvcache::node::cluster::InMemoryEtcdClient;
 using kvcache::node::cluster::kNoLease;
 using kvcache::node::security::IdentityKind;
+namespace security = kvcache::node::security;
 using kvcache::node::security::MtlsRegistry;
 
 namespace {
@@ -85,6 +91,60 @@ TEST(IdentityListTest, ReadsWhatTheOperatorWrites) {
     EXPECT_EQ(acme.kind, IdentityKind::kAdmin);
     EXPECT_EQ(l->by_cn.at("x").kind, IdentityKind::kTenant);
     EXPECT_EQ(l->by_cn.at("y").data, "22222222222222222222222222222222");
+}
+
+TEST(IdentityListTest, HasARoundOrNone) {
+    const auto with = [](const std::string& more) {
+        return R"({"schema_version":2,"version":1,"tenants":[])" + more + "}";
+    };
+    EXPECT_EQ(IdentityWatcher::ParseList(with(""))->round, 0u);
+    EXPECT_EQ(IdentityWatcher::ParseList(with(R"(,"round":4503599627370495)"))->round, 4503599627370495u);
+    for (const char* bad : {R"(,"round":"1")", R"(,"round":-1)", R"(,"round":1.5)", R"(,"round":null)"}) {
+        EXPECT_FALSE(IdentityWatcher::ParseList(with(bad))) << bad;
+    }
+}
+
+// The operator works out the same calls from the same file. The two have to agree, or
+// it would promise something else than what the nodes do.
+TEST(IdentityListTest, CallsGetWhatTheOperatorSays) {
+    const auto sample = nlohmann::json::parse(std::ifstream(KVCACHE_CALLS_SAMPLE));
+    auto       list   = IdentityWatcher::ParseList(sample["list"].dump());
+    ASSERT_TRUE(list);
+    MtlsRegistry registry;
+    registry.Replace(std::move(list->by_cn), std::move(list->by_spiffe), 1);
+    std::vector<std::string> log;
+    security::IdentityCheck  check(&registry, [&](const std::string& line) { log.push_back(line); });
+
+    for (const auto& [id, tenant] : sample["tenant_in_spiffe_id"].items()) {
+        EXPECT_EQ(MtlsRegistry::TenantFromSpiffePath(id).value_or(""), tenant.get<std::string>()) << id;
+    }
+
+    std::set<std::string> seen;
+    for (const auto& c : sample["calls"]) {
+        SCOPED_TRACE(c.dump());
+        const bool         kv = c["api"] == "kv";
+        security::CertInfo cert;
+        cert.cn = c["cn"];
+        for (const std::string& id : c.value("spiffe_ids", std::vector<std::string>{})) {
+            if (!cert.spiffe_id) cert.spiffe_id = id;
+            cert.uri_sans.push_back(id);
+        }
+        const std::string          tenant = c["tenant"], result = c["result"];
+        std::optional<std::string> today;
+        if (!c["today"].is_null()) today = c["today"].get<std::string>();
+        if (!kv && today) EXPECT_EQ(MtlsRegistry::ResolveTenant(cert, nullptr), today);
+
+        log.clear();
+        const auto got = check.Record(kv ? security::IdentityCheck::Api::kKv : security::IdentityCheck::Api::kSession,
+                                      cert, tenant, today);
+        EXPECT_EQ(security::IdentityCheck::Name(got), result);
+        seen.insert(result);
+        EXPECT_EQ(log.size(), result == "same" || result == "still_refused" ? 0u : 1u);
+        if (!c["by_list"].is_null() && !log.empty()) {
+            EXPECT_NE(log[0].find("the data '" + c["by_list"].get<std::string>() + "' of"), std::string::npos) << log[0];
+        }
+    }
+    EXPECT_EQ(seen, (std::set<std::string>{"same", "other_data", "refused", "cn_only", "new_access", "still_refused"}));
 }
 
 // A list that is only half understood would refuse, or admit, somebody by mistake.
@@ -175,6 +235,21 @@ TEST_F(IdentityWatcherTest, TheSameListAgainIsNoNews) {
     w.Stop();
     EXPECT_GT(reads, 0);
     EXPECT_EQ(news, 1);
+}
+
+// Otherwise a node would say again that it has got a call, which came in the round before.
+TEST_F(IdentityWatcherTest, TheSameListInAnotherRoundIsNews) {
+    const std::string body = R"({"schema_version":2,"version":1,"tenants":[])";
+    Put(body + R"(,"round":7})");
+    EXPECT_TRUE(w.Start());
+    const auto first = list.List();
+    EXPECT_EQ(first.round, 7u);
+    Put(body + R"(,"round":8})");
+    EXPECT_TRUE(WaitFor([&] { return list.List().round == 8; }));
+    EXPECT_EQ(Version(), 1u);
+    EXPECT_GT(list.List().replaced, first.replaced);
+    w.Stop();
+    EXPECT_EQ(news, 2);
 }
 
 TEST_F(IdentityWatcherTest, KeepsTheLastListItUnderstood) {
