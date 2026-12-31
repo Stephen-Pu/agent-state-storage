@@ -44,8 +44,6 @@ spec:
                   type: string
                   minLength: 1
                   maxLength: 1024
-                takeoverDataFrom:
-                  type: string
                 allowedIdentities:
                   type: array
                   items:

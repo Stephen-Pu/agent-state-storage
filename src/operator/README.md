@@ -70,9 +70,41 @@ spec:
     - cn: acme
 ```
 
-Without `dataName`, a new tenant is bound to data with its `tenantID` as the name.
-Taking the field out again changes nothing. The operator does not know which data the
-nodes have: a name that no tenant has yet goes to the first one that asks for it.
+Without `dataName`, a new tenant asks for data with its `tenantID` as the name.
+Taking the field out again changes nothing.
+
+**A tenant asks for data. Whoever manages the `KVCacheCluster` approves it there.**
+Until then `DataBound` is `False` with the reason `NeedsApproval`, and its message has
+the entry to add:
+
+```yaml
+kind: KVCacheCluster
+spec:
+  tenantData:
+    approvals:
+      - dataName: acme
+        tenantUID: 0f6b…        # metadata.uid of the KVCacheTenant
+        fromTenantUID: 93c1…    # the earlier owner, if the operator knows one,
+        freeSince: 12           # and the version of the list since which it does not have the data
+        recordID: 7ad2…         # metadata.uid of the ConfigMap <cluster>-tenants
+```
+
+- **Find out whose data it is before you approve.** The operator knows the tenants of
+  its record, not who has stored something on the nodes. They take data under any name,
+  so this is also needed in a new cluster and for data that is called like a `tenantID`.
+- **All values must match, and an approval counts once,** when the ConfigMap gets the
+  new owner. The operator reads the approvals again right before it writes. Taking one
+  out does not stop a write that is already under way, so look at `DataBound` afterwards.
+  Later it takes nothing away; to do that, change the `dataName` of the tenant or delete it.
+- **An approval takes no data from a tenant that has it.** A tenant that waits for one
+  does not stand in the way of others.
+- **Keep the two roles apart.** Someone who can change the `KVCacheCluster` or the
+  ConfigMap `<cluster>-tenants` can give data to anybody. A right to create
+  `KVCacheTenant`s is not enough for that.
+
+An identity needs no approval. A tenant with data can list one of somebody else. It
+gets no other data with it, but the tenant that the identity belongs to cannot list it
+any more.
 
 - **A tenant ID, a name of data and an identity each belong to one tenant.** A later
   `KVCacheTenant` that asks for one of them does not get it, and the first one keeps
@@ -83,16 +115,24 @@ nodes have: a name that no tenant has yet goes to the first one that asks for it
   list passes through a version in which nobody has it.
 - **A deleted tenant leaves the list at once; its data stays reserved.** A new
   `KVCacheTenant` with the same name, or the same one from a backup, has another
-  `metadata.uid` and does not get the data by itself. `DataBound` shows the UID to
-  confirm it with: `spec.takeoverDataFrom`.
+  `metadata.uid` and needs an approval that names the deleted one.
 - **A spec that is not valid changes nothing.** The list keeps what the last valid one
   asked for.
 
 The list has a version that goes up with each change. The operator keeps it in the
 ConfigMap `<cluster>-tenants` and copies it to etcd. The ConfigMap stays when the
 `KVCacheCluster` is deleted, like the volumes with the sessions: it says whose they
-are. Keep the two together, and delete them together. If it cannot be read, the operator changes nothing and
-`IdentitiesPublished` says why.
+are. Keep the two together, and delete them together. If it cannot be read, the
+operator changes nothing and `IdentitiesPublished` says why.
+
+**If the ConfigMap gets lost,** approvals for the old one do not count any more.
+
+- etcd still has the list: the tenants keep their data.
+- Both are lost: every tenant waits for a new approval.
+- You have a backup: put it back with `kubectl replace --force`, which makes a new
+  ConfigMap. It knows the owners of its time, but not the later ones. Look for those
+  before you approve anything. **Do not edit old content into the existing ConfigMap.**
+  It would keep its `uid`, and unless etcd has a newer version, the operator cannot notice.
 
 Update the operator and the nodes together. An older node does not understand this
 list and counts every request as `refused`. A newer node without a newer operator

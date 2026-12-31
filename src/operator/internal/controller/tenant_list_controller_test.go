@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"reflect"
@@ -21,6 +22,7 @@ import (
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	kvcachev1alpha1 "github.com/Stephen-Pu/kvcache/operator/api/v1alpha1"
@@ -69,11 +71,53 @@ type listTest struct {
 	cluster *kvcachev1alpha1.KVCacheCluster
 }
 
-func newListTest(t *testing.T, tenants ...client.Object) *listTest {
+// newListTest approves what the tenants ask for.
+func newListTest(t *testing.T, objects ...client.Object) *listTest {
 	c := sampleCluster()
-	_, cli := newTenantReconciler(t, append(tenants, c)...)
+	c.Spec.TenantData = &kvcachev1alpha1.TenantDataSpec{}
+	for _, o := range objects {
+		if x, ok := o.(*kvcachev1alpha1.KVCacheTenant); ok {
+			data := x.Spec.DataName
+			if data == "" {
+				data = x.Spec.TenantID
+			}
+			c.Spec.TenantData.Approvals = append(c.Spec.TenantData.Approvals, approval(data, x.UID, "", "record-1"))
+		}
+	}
+	_, cli := newTenantReconciler(t, append(objects, c)...)
+	cli = withUIDs(cli)
 	etcd := &memListEtcd{}
 	return &listTest{t, &TenantListReconciler{Client: cli, Etcd: etcd}, cli, etcd, c}
+}
+
+// withUIDs gives every new ConfigMap a UID, as the API server does: record-1, record-2 ...
+func withUIDs(cli client.Client) client.Client {
+	made := 0
+	return interceptor.NewClient(cli.(client.WithWatch), interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, o client.Object, opts ...client.CreateOption) error {
+			if cm, ok := o.(*corev1.ConfigMap); ok {
+				made++
+				cm.UID = types.UID(fmt.Sprint("record-", made))
+			}
+			return c.Create(ctx, o, opts...)
+		}})
+}
+
+func approval(data string, who, from types.UID, record string) kvcachev1alpha1.TenantDataApproval {
+	return kvcachev1alpha1.TenantDataApproval{DataName: data, TenantUID: who, FromTenantUID: from, RecordID: record}
+}
+
+// approve replaces the approvals.
+func (l *listTest) approve(a ...kvcachev1alpha1.TenantDataApproval) {
+	l.Helper()
+	var c kvcachev1alpha1.KVCacheCluster
+	if err := l.cli.Get(context.Background(), client.ObjectKeyFromObject(l.cluster), &c); err != nil {
+		l.Fatal(err)
+	}
+	c.Spec.TenantData = &kvcachev1alpha1.TenantDataSpec{Approvals: a}
+	if err := l.cli.Update(context.Background(), &c); err != nil {
+		l.Fatal(err)
+	}
 }
 
 func (l *listTest) reconcile() (ctrl.Result, error) {
@@ -210,19 +254,26 @@ func TestTenantListFollowsTheTenants(t *testing.T) {
 		t.Fatal(err)
 	}
 	l.must()
-	l.holds("deleted", id2+"="+id2+"[y] | acme<-uid-a", 3)
+	l.holds("deleted", id2+"="+id2+"[y] | acme<uid-a/3", 3)
 	again := listedAs("a", "1", "acme", "x")
 	again.UID = "uid-a2"
 	if err := l.cli.Create(context.Background(), again); err != nil {
 		t.Fatal(err)
 	}
 	l.must()
-	l.holds("made again", id2+"="+id2+"[y] | acme<-uid-a", 3)
-	l.expect("made again", "a", "DataBound", "False", 1, "spec.takeoverDataFrom: uid-a")
+	l.holds("made again", id2+"="+id2+"[y] | acme<uid-a/3", 3)
+	l.expect("made again", "a", "DataBound", "False", 1,
+		`{dataName: "acme", tenantUID: uid-a2, fromTenantUID: uid-a, freeSince: 3, recordID: record-1}`)
 	l.expect("made again", "a", "IdentitiesPublished", "False", 1, "DataBound")
-	l.edit("a", func(s *kvcachev1alpha1.KVCacheTenantSpec) { s.TakeoverDataFrom = "uid-a" })
+	takeover := approval("acme", "uid-a2", "uid-a", "record-1")
+	takeover.FreeSince = 3
+	l.approve(takeover)
 	l.must()
-	l.holds("taken over", id1+"=acme[x] "+id2+"="+id2+"[y]", 4)
+	l.holds("approved", id1+"=acme[x] "+id2+"="+id2+"[y]", 4)
+	l.expect("approved", "a", "DataBound", "True", 1, "acme")
+	l.approve()
+	l.must()
+	l.holds("the approval is removed", id1+"=acme[x] "+id2+"="+id2+"[y]", 4)
 }
 
 // The deletion of a tenant takes a while if somebody holds it back.
@@ -235,7 +286,7 @@ func TestATenantThatIsBeingDeletedIsNotListed(t *testing.T) {
 		t.Fatal(err)
 	}
 	l.must()
-	l.holds("being deleted", "| acme<-uid-a", 2)
+	l.holds("being deleted", "| acme<uid-a/2", 2)
 }
 
 func TestTenantListWhileEtcdIsAway(t *testing.T) {
@@ -264,30 +315,120 @@ func TestTenantListWhileEtcdIsAway(t *testing.T) {
 	l.holds("a new etcd", id1+"=acme[x]", 1)
 }
 
+func (l *listTest) remove(o client.Object) {
+	l.Helper()
+	if err := l.cli.Delete(context.Background(), o); err != nil {
+		l.Fatal(err)
+	}
+}
+
+func (l *listTest) create(o client.Object) {
+	l.Helper()
+	if err := l.cli.Create(context.Background(), o); err != nil {
+		l.Fatal(err)
+	}
+}
+
 func TestTheRecordOfTheListCanBeLost(t *testing.T) {
 	l := newListTest(t, listedAs("a", "1", "acme", "x"))
 	l.must()
 	first := l.record()
-	if err := l.cli.Delete(context.Background(), l.get("a")); err != nil {
-		t.Fatal(err)
-	}
+	l.remove(l.get("a"))
 	l.must()
-	l.holds("deleted", "| acme<-uid-a", 2)
+	l.holds("deleted", "| acme<uid-a/2", 2)
 
-	if err := l.cli.Delete(context.Background(), l.record()); err != nil {
-		t.Fatal(err)
-	}
-	l.must()
-	l.holds("the record is gone", "| acme<-uid-a", 2)
-
-	// Somebody restores an old one.
+	// Somebody writes an old one back into the same ConfigMap.
 	old := l.record()
 	old.Data = first.Data
 	if err := l.cli.Update(context.Background(), old); err != nil {
 		t.Fatal(err)
 	}
 	l.must()
-	l.holds("the record is old", "| acme<-uid-a", 2)
+	l.holds("the record is old", "| acme<uid-a/2", 2)
+
+	// etcd still knows the owners.
+	l.remove(l.record())
+	l.must()
+	l.holds("the record is gone", "| acme<uid-a/2", 2)
+}
+
+// After that nobody knows whose data the volumes hold. The approvals that are still
+// there are from before.
+func TestApprovalsEndWithTheirRecord(t *testing.T) {
+	a := listedAs("a", "1", "acme", "x")
+	l := newListTest(t, a, listedAs("b", "2", "", "y"))
+	l.must()
+	l.holds("at first", id1+"=acme[x] "+id2+"="+id2+"[y]", 1)
+	backup := l.record()
+
+	l.remove(l.record())
+	*l.etcd = memListEtcd{}
+	l.must()
+	l.holds("both are gone", "", 1)
+	l.expect("both are gone", "a", "DataBound", "False", 1, "recordID: record-2")
+	l.expect("both are gone", "b", "DataBound", "False", 1, `dataName: "`+id2+`", tenantUID: uid-b, recordID: record-2`)
+	l.approve(approval("acme", "uid-a", "", "record-2"), approval(id2, "uid-b", "", "record-2"))
+	l.must()
+	l.holds("approved again", id1+"=acme[x] "+id2+"="+id2+"[y]", 2)
+
+	// A backup knows the owners of its time, and may not know the later ones.
+	l.remove(l.record())
+	*l.etcd = memListEtcd{}
+	backup.ResourceVersion = ""
+	l.create(backup)
+	l.create(listedAs("c", "3", ""))
+	l.must()
+	l.holds("restored", id1+"=acme[x] "+id2+"="+id2+"[y]", 1)
+	l.expect("restored", "c", "DataBound", "False", 1, "recordID: record-3")
+}
+
+// What was read at the beginning may not be true any more when the record is written.
+func TestAnApprovalThatIsWithdrawnMeanwhile(t *testing.T) {
+	for name, change := range map[string]func(*listTest){
+		"withdrawn": func(l *listTest) { l.approve() },
+		"for another one now": func(l *listTest) {
+			l.approve(approval("acme", "uid-b", "", "record-1"))
+		},
+		"the cluster is deleted": func(l *listTest) { l.remove(l.cluster) },
+		"the cluster is being deleted": func(l *listTest) {
+			c := l.cluster.DeepCopy()
+			if err := l.cli.Get(context.Background(), client.ObjectKeyFromObject(c), c); err != nil {
+				l.Fatal(err)
+			}
+			c.Finalizers = []string{"example.org/wait"}
+			if err := l.cli.Update(context.Background(), c); err != nil {
+				l.Fatal(err)
+			}
+			l.remove(c)
+		},
+		"and made again": func(l *listTest) {
+			c := l.cluster.DeepCopy()
+			l.remove(l.cluster)
+			c.UID, c.ResourceVersion = "another", ""
+			l.create(c)
+		},
+	} {
+		l := newListTest(t, listedAs("a", "1", "acme", "x"))
+		l.etcd.got = func() { l.etcd.got = nil; change(l) }
+		if _, err := l.reconcile(); !errors.Is(err, errTenantListChanged) {
+			t.Errorf("%s: %v", name, err)
+		}
+		if _, ok := l.record().Data[tenantListKey]; ok || l.etcd.body != "" {
+			t.Errorf("%s: %v, %s", name, l.record().Data, l.etcd.body)
+		}
+	}
+}
+
+// Once the record has it, it counts, also when the rest is done later.
+func TestAnApprovalThatIsWithdrawnTooLate(t *testing.T) {
+	l := newListTest(t, listedAs("a", "1", "acme", "x"))
+	l.etcd.got = func() { l.etcd.got = nil; l.etcd.rev++ } // the write to etcd fails
+	if _, err := l.reconcile(); err == nil {
+		t.Fatal("no error")
+	}
+	l.approve()
+	l.must()
+	l.holds("later", id1+"=acme[x]", 1)
 }
 
 // It is better to change nothing than to give data to somebody.
@@ -316,7 +457,7 @@ func TestTenantListThatCannotBeUsed(t *testing.T) {
 		t.Errorf("%+v, %v", res, err)
 	}
 	l.expect("shared", "a", "IdentitiesPublished", "False", 1, `namespace "elsewhere"`)
-	if l.etcd.body != string(theirs) || l.record() != nil {
+	if _, written := l.record().Data[tenantListKey]; l.etcd.body != string(theirs) || written {
 		t.Errorf("etcd %q, record %v", l.etcd.body, l.record())
 	}
 }
@@ -324,6 +465,8 @@ func TestTenantListThatCannotBeUsed(t *testing.T) {
 // Two operators can run at the same time.
 func TestTheSlowerOperatorWritesNothing(t *testing.T) {
 	l := newListTest(t, listedAs("a", "1", "acme", "x"))
+	l.approve(approval("acme", "uid-a", "", "record-1"), approval("beta", "uid-a", "", "record-1"),
+		approval("gamma", "uid-a", "", "record-1"), approval("old", "uid-a", "", "record-1"))
 	l.must()
 	named := func(data string) func(*kvcachev1alpha1.KVCacheTenantSpec) {
 		return func(s *kvcachev1alpha1.KVCacheTenantSpec) { s.DataName = data }
@@ -332,12 +475,12 @@ func TestTheSlowerOperatorWritesNothing(t *testing.T) {
 	// The other one is through, with a newer spec, while this one looks at etcd.
 	l.edit("a", named("old"))
 	l.etcd.got = func() { l.etcd.got = nil; l.edit("a", named("beta")); l.must() }
-	if _, err := l.reconcile(); !apierrors.IsConflict(err) {
+	if _, err := l.reconcile(); !apierrors.IsConflict(err) || !strings.Contains(err.Error(), "demo-tenants") {
 		t.Errorf("%v", err)
 	}
-	l.holds("the faster one", id1+"=beta[x] | acme<-uid-a", 2)
+	l.holds("the faster one", id1+"=beta[x] | acme<uid-a/2", 2)
 	l.must()
-	l.holds("again", id1+"=beta[x] | acme<-uid-a", 2)
+	l.holds("again", id1+"=beta[x] | acme<uid-a/2", 2)
 
 	// Only etcd is newer.
 	l.edit("a", named("gamma"))
@@ -384,18 +527,26 @@ func TestAVersionIsNotUsedTwice(t *testing.T) {
 	l.holds("back to the first one", id1+"="+id1+"[x]", 3)
 }
 
-// staleTenants is a cache that has not heard of anything yet.
-type staleTenants struct{ client.Client }
+// staleCache has not heard of the tenants yet, nor that the approvals were withdrawn.
+type staleCache struct {
+	client.Client
+	cluster *kvcachev1alpha1.KVCacheCluster
+}
 
-func (s staleTenants) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+func (s staleCache) List(context.Context, client.ObjectList, ...client.ListOption) error { return nil }
+func (s staleCache) Get(_ context.Context, _ client.ObjectKey, o client.Object, _ ...client.GetOption) error {
+	if c, ok := o.(*kvcachev1alpha1.KVCacheCluster); ok {
+		s.cluster.DeepCopyInto(c)
+	}
 	return nil
 }
 
 func TestTenantListDoesNotTrustTheCache(t *testing.T) {
-	l := newListTest(t, listedAs("a", "1", "acme", "x"))
-	l.r.Client, l.r.APIReader = staleTenants{l.cli}, l.cli
+	l := newListTest(t, listedAs("a", "1", "acme", "x"), listedAs("b", "2", ""))
+	l.r.Client, l.r.APIReader = staleCache{l.cli, l.cluster}, l.cli
+	l.approve(approval(id2, "uid-b", "", "record-1"))
 	l.must()
-	l.holds("fresh", id1+"=acme[x]", 1)
+	l.holds("fresh", id2+"="+id2+"[]", 1)
 }
 
 func TestTenantListOfAClusterThatIsGone(t *testing.T) {

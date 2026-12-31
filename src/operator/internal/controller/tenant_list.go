@@ -12,9 +12,12 @@
 //     the same free one, nobody gets it: nothing says who is right.
 //   - One that is given up is free in the next version, not in the same one. So no
 //     version of the list moves an identity from one tenant to another.
+//   - A tenant can only ask for data. Whoever manages the KVCacheCluster approves
+//     it there, also for data that is called like the tenant ID: the nodes take data
+//     under any name, so there may be some already. What waits for an approval has
+//     no effect on other tenants.
 //   - The data of a deleted tenant stays reserved. A KVCacheTenant is known by its
-//     UID: a new one with the same name is somebody else until spec.takeoverDataFrom
-//     says otherwise.
+//     UID: a new one with the same name is somebody else and needs an approval.
 package controller
 
 import (
@@ -65,9 +68,10 @@ type listedIdentity struct {
 
 // retiredData is a name under which a tenant stored data that it does not use now.
 type retiredData struct {
-	Data string    `json:"data"`
-	UID  types.UID `json:"uid"`
-	Name string    `json:"name"`
+	Data  string    `json:"data"`
+	UID   types.UID `json:"uid"`
+	Name  string    `json:"name"`
+	Since int64     `json:"since"` // the version of the list
 }
 
 // keys are the names that a node looks the identity up by.
@@ -92,6 +96,24 @@ func describeKey(key string) string {
 type tenantClaim struct {
 	tenant *kvcachev1alpha1.KVCacheTenant
 	valid  bool
+}
+
+// tenantDataRules says who may have data that has no owner.
+type tenantDataRules struct {
+	record    string // its ID; approvals for another record of owners do not count
+	approvals []kvcachev1alpha1.TenantDataApproval
+}
+
+// approved takes the zero value for `old` if nobody had the data yet. That, and a
+// version of the list, come only once. So no approval counts twice.
+func (r tenantDataRules) approved(data string, who types.UID, old retiredData) bool {
+	for _, a := range r.approvals {
+		if a.DataName == data && a.TenantUID == who && a.FromTenantUID == old.UID && a.FreeSince == old.Since &&
+			a.RecordID == r.record && r.record != "" {
+			return true
+		}
+	}
+	return false
 }
 
 type tenantOutcome struct {
@@ -149,9 +171,9 @@ func (a asked) refusal(name string, who tenantRef, owner map[string]tenantRef) s
 // nextTenantList works out the list that follows `prev`, and what each tenant is
 // to be told. Its version is that of `prev` if there is nothing new. The order of
 // the claims does not matter.
-func nextTenantList(prev tenantList, claims []tenantClaim) (tenantList, map[types.UID]tenantOutcome) {
+func nextTenantList(prev tenantList, claims []tenantClaim, rules tenantDataRules) (tenantList, map[types.UID]tenantOutcome) {
 	ownsID, ownsData, ownsKey := map[string]tenantRef{}, map[string]tenantRef{}, map[string]tenantRef{}
-	retired, had := map[string]tenantRef{}, map[types.UID]*listedTenant{}
+	retired, had := map[string]retiredData{}, map[types.UID]*listedTenant{}
 	for i := range prev.Tenants {
 		t := &prev.Tenants[i]
 		ref := tenantRef{t.UID, t.Name}
@@ -163,20 +185,20 @@ func nextTenantList(prev tenantList, claims []tenantClaim) (tenantList, map[type
 		}
 	}
 	for _, r := range prev.Retired {
-		retired[r.Data] = tenantRef{r.UID, r.Name}
+		retired[r.Data] = r
 	}
 
 	type wish struct {
 		who        tenantRef
-		takeover   types.UID
 		id, data   string
+		mayHave    bool // the data, if nobody has it
 		identities []listedIdentity
 	}
 	var wishes []wish
-	wantID, wantData, wantKey, takesOver := asked{}, asked{}, asked{}, asked{}
+	wantID, wantData, wantKey := asked{}, asked{}, asked{}
 	for _, c := range sortedByName(claims) {
 		spec, was := c.tenant.Spec, had[c.tenant.UID]
-		w := wish{who: tenantRef{c.tenant.UID, c.tenant.Name}, takeover: spec.TakeoverDataFrom}
+		w := wish{who: tenantRef{c.tenant.UID, c.tenant.Name}}
 		switch {
 		case c.valid:
 			w.id, w.data = strings.ToLower(spec.TenantID), spec.DataName
@@ -193,11 +215,18 @@ func nextTenantList(prev tenantList, claims []tenantClaim) (tenantList, map[type
 		default:
 			continue
 		}
+		old := retired[w.data]
+		w.mayHave = old.UID == w.who.UID || rules.approved(w.data, w.who.UID, old) // the first: back to a name that it had
 		wishes = append(wishes, w)
+
+		_, idTaken := ownsID[w.id]
+		_, dataTaken := ownsData[w.data]
+		if was == nil && (idTaken || dataTaken || !w.mayHave) {
+			continue // it cannot get on the list, so it does not stand in anybody's way
+		}
 		wantID.add(w.id, w.who)
-		wantData.add(w.data, w.who)
-		if r, ok := retired[w.data]; ok && (r.UID == w.who.UID || r.UID == w.takeover) {
-			takesOver.add(w.data, w.who)
+		if w.mayHave {
+			wantData.add(w.data, w.who)
 		}
 		for _, i := range w.identities {
 			for _, k := range i.keys() {
@@ -215,17 +244,9 @@ func nextTenantList(prev tenantList, claims []tenantClaim) (tenantList, map[type
 			out.reason, out.why = "TenantIDTaken", fmt.Sprintf("tenantID %s %s", w.id, why)
 			w.id = ""
 		}
-		reason, why := "DataTaken", ""
-		if old, ok := retired[w.data]; !ok {
-			why = wantData.refusal(w.data, w.who, ownsData)
-		} else if old.UID == w.who.UID {
-			// back to a name that it had before
-		} else if old.UID != w.takeover {
-			reason = "NeedsTakeover"
-			why = fmt.Sprintf("was stored by %s, which is gone or uses another name now. If this tenant may read it, "+
-				"set spec.takeoverDataFrom: %s", old, old.UID)
-		} else {
-			why = takesOver.others(w.data, w.who)
+		reason, why := "DataTaken", wantData.refusal(w.data, w.who, ownsData)
+		if _, owned := ownsData[w.data]; !owned && !w.mayHave {
+			reason, why = "NeedsApproval", needsApproval(w.data, w.who, retired[w.data], rules.record)
 		}
 		if why != "" {
 			if out.why != "" {
@@ -266,21 +287,32 @@ func nextTenantList(prev tenantList, claims []tenantClaim) (tenantList, map[type
 		next.Tenants = append(next.Tenants, t)
 	}
 
-	for _, t := range prev.Tenants {
-		retired[t.Data] = tenantRef{t.UID, t.Name}
-	}
-	for _, t := range next.Tenants {
-		delete(retired, t.Data)
-	}
-	for data, who := range retired {
-		next.Retired = append(next.Retired, retiredData{data, who.UID, who.Name})
-	}
-	sort.Slice(next.Retired, func(i, j int) bool { return next.Retired[i].Data < next.Retired[j].Data })
 	// What is retired changes only together with the tenants.
 	if prev.Version == 0 || !reflect.DeepEqual(prev.Tenants, next.Tenants) {
 		next.Version++
 	}
+	for _, t := range prev.Tenants {
+		retired[t.Data] = retiredData{t.Data, t.UID, t.Name, next.Version}
+	}
+	for _, t := range next.Tenants {
+		delete(retired, t.Data)
+	}
+	for _, r := range retired {
+		next.Retired = append(next.Retired, r)
+	}
+	sort.Slice(next.Retired, func(i, j int) bool { return next.Retired[i].Data < next.Retired[j].Data })
 	return next, outcomes
+}
+
+// needsApproval tells what to write into the KVCacheCluster.
+func needsApproval(data string, who tenantRef, old retiredData, record string) string {
+	from, note := "", ""
+	if old.UID != "" {
+		from = fmt.Sprintf("fromTenantUID: %s, freeSince: %d, ", old.UID, old.Since)
+		note = fmt.Sprintf(". It was stored by %s, which is gone or uses another name now", tenantRef{old.UID, old.Name})
+	}
+	return fmt.Sprintf("needs an approval in spec.tenantData.approvals of the KVCacheCluster: "+
+		"{dataName: %q, tenantUID: %s, %srecordID: %s}%s", data, who.UID, from, record, note)
 }
 
 // sortedByName makes the list and the messages the same each time.

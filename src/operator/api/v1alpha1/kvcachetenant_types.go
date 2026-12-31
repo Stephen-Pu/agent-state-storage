@@ -3,7 +3,6 @@ package v1alpha1
 
 import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 )
 
 // KVCacheTenantSpec declares one tenant against a KVCacheCluster.
@@ -40,15 +39,11 @@ type KVCacheTenantSpec struct {
 	// tenant are stored. For data that is there already, it is the name in the
 	// client certificate, for example "acme". Left empty, a new tenant uses its
 	// tenantID, and any other one goes on with the data it has.
-	// Data belongs to one tenant; the condition DataBound says whose it is.
+	// This only asks for the data. Whoever manages the KVCacheCluster approves it
+	// there, in spec.tenantData. The condition DataBound says what is missing.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=1024
 	DataName string `json:"dataName,omitempty"`
-
-	// TakeoverDataFrom confirms that this tenant may read what a deleted
-	// KVCacheTenant stored under DataName. It is the metadata.uid of that one. A new
-	// tenant with an old name does not get the old data without it.
-	TakeoverDataFrom types.UID `json:"takeoverDataFrom,omitempty"`
 }
 
 // TenantIdentity is one mTLS principal allowed to act as this tenant.

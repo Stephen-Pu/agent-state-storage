@@ -609,8 +609,8 @@ func (f forwardedLists) Open(ctx context.Context, c *kvcachev1alpha1.KVCacheClus
 // The list of tenants with a real apiserver and a real etcd.
 //
 // What this proves that the tests with a fake client cannot: the apiserver accepts
-// and keeps a KVCacheTenant with allowedIdentities and dataName, and the list in
-// etcd follows a change of it.
+// and keeps a KVCacheTenant with allowedIdentities and dataName and a
+// KVCacheCluster with an approval, and the list in etcd follows them.
 //
 // The operator runs outside of the cluster here, so it cannot dial the etcd
 // Service. A `kubectl port-forward` to the etcd pod takes its place.
@@ -697,18 +697,30 @@ func TestTenantListRoundTrip(t *testing.T) {
 		}
 		return body
 	}
+	list(func(b string) bool { return strings.Contains(b, `"tenants":[]`) }) // not approved yet
+	var record corev1.ConfigMap
+	if err := pollUntil(t, 10*time.Second, func() error {
+		return c.Get(ctx, types.NamespacedName{Namespace: ns, Name: controller.TenantListRecordName("e2e")}, &record)
+	}); err != nil {
+		t.Fatalf("the record: %v", err)
+	}
+	if err := pollUntil(t, 10*time.Second, func() error {
+		var got kvcachev1alpha1.KVCacheCluster
+		if err := c.Get(ctx, client.ObjectKeyFromObject(cluster), &got); err != nil {
+			return err
+		}
+		got.Spec.TenantData = &kvcachev1alpha1.TenantDataSpec{Approvals: []kvcachev1alpha1.TenantDataApproval{
+			{DataName: "acme", TenantUID: tenant.UID, RecordID: string(record.UID)}}}
+		return c.Update(ctx, &got)
+	}); err != nil {
+		t.Fatal(err)
+	}
 	const spiffe = `"spiffe_id":"spiffe://e2e.example/tenant/acme"`
 	body := list(func(b string) bool { return strings.Contains(b, spiffe) })
 	for _, want := range []string{`"cn":"legacy.client"`, `"data":"acme"`, `"tenant":"` + tenant.Spec.TenantID + `"`} {
 		if !strings.Contains(body, want) {
 			t.Errorf("no %s in %s", want, body)
 		}
-	}
-	var record corev1.ConfigMap
-	if err := pollUntil(t, 10*time.Second, func() error {
-		return c.Get(ctx, types.NamespacedName{Namespace: ns, Name: controller.TenantListRecordName("e2e")}, &record)
-	}); err != nil {
-		t.Fatalf("the record: %v", err)
 	}
 
 	if err := pollUntil(t, 10*time.Second, func() error {

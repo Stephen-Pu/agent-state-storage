@@ -6,6 +6,12 @@
 // with the sessions, the record stays when the cluster is deleted, because it says
 // whose they are.
 //
+// If the record gets lost, nobody can tell any more whose data the volumes hold.
+// So the approvals name the record that they are for: the metadata.uid of the
+// ConfigMap, which is another one after it was made again or restored. Old content
+// that is written back into the same ConfigMap is only noticed while etcd has a
+// newer version.
+//
 // Two operators may run at the same time. Each write names the version that it
 // replaces, so the slower one fails and starts again.
 package controller
@@ -20,6 +26,7 @@ import (
 
 	clientv3 "go.etcd.io/etcd/client/v3"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -42,7 +49,7 @@ const (
 	tenantListRetryTime = 30 * time.Second
 )
 
-var errTenantListChanged = errors.New("the list of tenants in etcd was changed at the same time")
+var errTenantListChanged = errors.New("the list of tenants or the approvals were changed at the same time")
 
 // TenantListRecordName is the ConfigMap with the list of a cluster.
 func TenantListRecordName(cluster string) string { return childName(cluster, "tenants") }
@@ -70,8 +77,8 @@ type TenantListKey interface {
 // sees all of them can tell whether two ask for the same thing.
 type TenantListReconciler struct {
 	client.Client
-	// APIReader reads the tenants and the record past the cache. A tenant that the
-	// cache does not know yet would look like a deleted one.
+	// APIReader reads the tenants, the record and the approvals past the cache. A
+	// tenant that the cache does not know yet would look like a deleted one.
 	APIReader client.Reader
 	Etcd      TenantListEtcd
 }
@@ -84,8 +91,8 @@ func (r *TenantListReconciler) reader() client.Reader {
 }
 
 func (r *TenantListReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	var cluster kvcachev1alpha1.KVCacheCluster
-	if err := r.Get(ctx, req.NamespacedName, &cluster); err != nil {
+	var cluster kvcachev1alpha1.KVCacheCluster // past the cache: an approval can be withdrawn
+	if err := r.reader().Get(ctx, req.NamespacedName, &cluster); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	if !cluster.DeletionTimestamp.IsZero() {
@@ -93,7 +100,7 @@ func (r *TenantListReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	}
 
 	// The record first: then the tenants are never older than what it says.
-	record, listErr := r.readRecord(ctx, &cluster)
+	record, listErr := r.ensureRecord(ctx, &cluster)
 	var all kvcachev1alpha1.KVCacheTenantList
 	if err := r.reader().List(ctx, &all, client.InNamespace(cluster.Namespace)); err != nil {
 		return ctrl.Result{}, err
@@ -179,8 +186,8 @@ func (r *TenantListReconciler) write(ctx context.Context, cluster *kvcachev1alph
 	}
 
 	list := tenantList{Namespace: cluster.Namespace}
-	if record != nil {
-		if list, err = parseTenantList(record.Data[tenantListKey]); err != nil {
+	if body, ok := record.Data[tenantListKey]; ok {
+		if list, err = parseTenantList(body); err != nil {
 			return nil, fmt.Errorf("ConfigMap %s: %w", record.Name, err)
 		}
 	}
@@ -194,14 +201,25 @@ func (r *TenantListReconciler) write(ctx context.Context, cluster *kvcachev1alph
 		}
 	}
 
+	rules := tenantDataRules{record: string(record.UID)}
+	if cluster.Spec.TenantData != nil {
+		rules.approvals = cluster.Spec.TenantData.Approvals
+	}
 	for range [maxListSteps]int{} {
 		if list.Version > 0 {
 			body, err := json.Marshal(list)
 			if err != nil {
 				return nil, err
 			}
-			if record == nil || record.Data[tenantListKey] != string(body) {
-				if record, err = r.writeRecord(ctx, cluster, record, string(body)); err != nil {
+			if record.Data[tenantListKey] != string(body) {
+				// An approval that is withdrawn after this check may still count: these are
+				// two requests. Once the record has it, it does.
+				if err := r.checkApprovals(ctx, cluster); err != nil {
+					return nil, err
+				}
+				record = record.DeepCopy()
+				record.Data = map[string]string{tenantListKey: string(body)}
+				if err := r.Update(ctx, record); err != nil { // fails if it was changed since it was read
 					return nil, err
 				}
 			}
@@ -212,7 +230,7 @@ func (r *TenantListReconciler) write(ctx context.Context, cluster *kvcachev1alph
 				live = string(body)
 			}
 		}
-		next, outcomes := nextTenantList(list, claims)
+		next, outcomes := nextTenantList(list, claims, rules)
 		if next.Version == list.Version {
 			return outcomes, nil
 		}
@@ -233,28 +251,32 @@ func parseTenantList(body string) (tenantList, error) {
 	return l, nil
 }
 
-// readRecord returns nil if there is none.
-func (r *TenantListReconciler) readRecord(ctx context.Context, cluster *kvcachev1alpha1.KVCacheCluster) (*corev1.ConfigMap, error) {
-	var cm corev1.ConfigMap
-	err := r.reader().Get(ctx, types.NamespacedName{Namespace: cluster.Namespace, Name: TenantListRecordName(cluster.Name)}, &cm)
+// ensureRecord returns the record, and makes an empty one if there is none: the
+// approvals have to name its uid.
+func (r *TenantListReconciler) ensureRecord(ctx context.Context, cluster *kvcachev1alpha1.KVCacheCluster) (*corev1.ConfigMap, error) {
+	record := &corev1.ConfigMap{}
+	err := r.reader().Get(ctx, types.NamespacedName{Namespace: cluster.Namespace, Name: TenantListRecordName(cluster.Name)}, record)
 	if apierrors.IsNotFound(err) {
-		return nil, nil
-	}
-	return &cm, err
-}
-
-func (r *TenantListReconciler) writeRecord(ctx context.Context, cluster *kvcachev1alpha1.KVCacheCluster,
-	record *corev1.ConfigMap, body string) (*corev1.ConfigMap, error) {
-	if record == nil {
 		record = &corev1.ConfigMap{ObjectMeta: childObjectMeta(cluster, "tenants")}
 		record.Annotations = map[string]string{aboutAnnotation: "Says which tenant owns which data of this cluster. " +
 			"Keep it for as long as the volumes with the sessions."}
-		record.Data = map[string]string{tenantListKey: body}
-		return record, r.Create(ctx, record)
+		err = r.Create(ctx, record)
 	}
-	record = record.DeepCopy()
-	record.Data = map[string]string{tenantListKey: body}
-	return record, r.Update(ctx, record) // fails if it was changed since it was read
+	return record, err
+}
+
+// checkApprovals tells whether the cluster and its approvals are still what they
+// were when the list was worked out.
+func (r *TenantListReconciler) checkApprovals(ctx context.Context, cluster *kvcachev1alpha1.KVCacheCluster) error {
+	var now kvcachev1alpha1.KVCacheCluster
+	if err := r.reader().Get(ctx, client.ObjectKeyFromObject(cluster), &now); client.IgnoreNotFound(err) != nil {
+		return err
+	}
+	if now.UID != cluster.UID || !now.DeletionTimestamp.IsZero() ||
+		!equality.Semantic.DeepEqual(now.Spec.TenantData, cluster.Spec.TenantData) {
+		return errTenantListChanged
+	}
+	return nil
 }
 
 // clusterOfTenant is also called with what a tenant was before a change.

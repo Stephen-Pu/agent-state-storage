@@ -77,6 +77,20 @@ spec:
                             properties:
                               claimUID:       {type: string, minLength: 1}
                               fromClusterUID: {type: string}
+                tenantData:
+                  type: object
+                  properties:
+                    approvals:
+                      type: array
+                      items:
+                        type: object
+                        required: [dataName, tenantUID, recordID]
+                        properties:
+                          dataName:      {type: string, minLength: 1, maxLength: 1024}
+                          tenantUID:     {type: string, minLength: 1}
+                          fromTenantUID: {type: string}
+                          freeSince:     {type: integer, format: int64, minimum: 0}
+                          recordID:      {type: string, minLength: 1}
                 coldStorageBinding:
                   type: object
                   required: [mountPath]

@@ -37,7 +37,8 @@
     {
       "data": "old",
       "uid": "uid-c",
-      "name": "c"
+      "name": "c",
+      "since": 2
     }
   ]
 }
