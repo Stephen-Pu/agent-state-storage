@@ -21,8 +21,10 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -90,7 +92,7 @@ func (r *KVCacheClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	// NotAfter to surface on .status.
 	leafNotAfter, err := r.ensureMtlsSecret(ctx, &cluster)
 	if err != nil {
-		return ctrl.Result{}, err
+		return r.waitIfNotOwned(ctx, &cluster, err)
 	}
 
 	// 1c. The kind of etcd, which the nodes and the control plane have to
@@ -103,7 +105,7 @@ func (r *KVCacheClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	var etcdSecret *corev1.Secret
 	if etcd.secured {
 		if etcdSecret, err = r.ensureEtcdAccessSecret(ctx, &cluster); err != nil {
-			return ctrl.Result{}, err
+			return r.waitIfNotOwned(ctx, &cluster, err)
 		}
 	}
 
@@ -267,7 +269,7 @@ func controlPlaneCondition(cluster *kvcachev1alpha1.KVCacheCluster, live *appsv1
 	c := metav1.Condition{Type: conditionControlPlane, Status: metav1.ConditionFalse}
 	if live.Name != "" && !metav1.IsControlledBy(live, cluster) {
 		c.Reason = "NotOwned"
-		c.Message = notOwnedMessage(live)
+		c.Message = notOwned{"StatefulSet", live}.Error()
 		return c
 	}
 	image := controlPlaneImage(cluster, live)
@@ -287,10 +289,34 @@ func controlPlaneCondition(cluster *kvcachev1alpha1.KVCacheCluster, live *appsv1
 	return c
 }
 
-func notOwnedMessage(live *appsv1.StatefulSet) string {
-	return fmt.Sprintf("StatefulSet %s does not belong to this cluster, so it is left as it is. "+
+// notOwned is an object with the name of one of this cluster. A deleted cluster leaves some
+// for a while.
+type notOwned struct {
+	kind string
+	client.Object
+}
+
+func (o notOwned) Error() string {
+	return fmt.Sprintf("%s %s does not belong to this cluster, so it is left as it is. "+
 		"Kubernetes removes it if its cluster was deleted. If it stays and nothing else needs it, run: "+
-		"kubectl -n %s delete statefulset %s", live.Name, live.Namespace, live.Name)
+		"kubectl -n %s delete %s %s", o.kind, o.GetName(), o.GetNamespace(), strings.ToLower(o.kind), o.GetName())
+}
+
+// waitIfNotOwned is for a Secret that every pod would start with. Whoever has a certificate or
+// a password of the other cluster could use this one with it, so nothing is started or changed.
+func (r *KVCacheClusterReconciler) waitIfNotOwned(ctx context.Context,
+	cluster *kvcachev1alpha1.KVCacheCluster, err error) (ctrl.Result, error) {
+	var other notOwned
+	if !errors.As(err, &other) {
+		return ctrl.Result{}, err
+	}
+	if meta.SetStatusCondition(&cluster.Status.Conditions, metav1.Condition{Type: "Ready", Status: metav1.ConditionFalse,
+		Reason: "NotOwned", Message: other.Error()}) {
+		if err := r.Status().Update(ctx, cluster); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+	return ctrl.Result{RequeueAfter: heldRequeueInterval}, nil
 }
 
 // planAgentState decides whether the nodes keep agent session state on a
@@ -334,6 +360,9 @@ func (r *KVCacheClusterReconciler) ensureMtlsSecret(
 	var live *corev1.Secret
 	if err == nil {
 		live = &existing
+		if !metav1.IsControlledBy(live, cluster) {
+			return time.Time{}, notOwned{"Secret", live}
+		}
 	} else if !apierrors.IsNotFound(err) {
 		return time.Time{}, err
 	}
@@ -495,7 +524,7 @@ func (r *KVCacheClusterReconciler) updateStatus(
 	message := "kvstore-node StatefulSet has fewer Ready replicas than desired"
 	reason := "BelowReplicaTarget"
 	if others {
-		reason, message = "NotOwned", notOwnedMessage(&live)
+		reason, message = "NotOwned", notOwned{"StatefulSet", &live}.Error()
 		live.Status = appsv1.StatefulSetStatus{}
 	}
 

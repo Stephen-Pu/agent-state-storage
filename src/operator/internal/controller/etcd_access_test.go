@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"bytes"
 	"context"
 	"crypto/x509"
 	"encoding/pem"
@@ -19,6 +20,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
@@ -413,48 +415,109 @@ func TestCRDHasTheEtcdAccessSetting(t *testing.T) {
 	}
 }
 
-// Right after a cluster is deleted, one of the same name still finds its Secret,
-// which then goes away together with the passwords.
-func TestSecretOfAnotherOwnerIsNotUsed(t *testing.T) {
-	deleted := sampleCluster()
-	deleted.UID = "uid-a"
-	c := sampleCluster()
-	c.UID = "uid-b"
-	r, cli := newReconciler(t, c)
-	access := &fakeEtcdAccess{}
-	r.EtcdAccess = access
-	old, err := planEtcdAccessSecret(deleted, nil)
+// Right after a cluster is deleted, one of the same name still finds its Secrets. With the
+// passwords or the CA in them, whoever could use the deleted cluster could use the new one.
+func TestSecretsOfAnotherOwnerAreNotUsed(t *testing.T) {
+	ctx := context.Background()
+	deleted, c := sampleCluster(), sampleCluster()
+	deleted.UID, c.UID = "uid-a", "uid-b"
+	mtls, err := PlanMtlsSecret(deleted, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	delete(old.Data, "kvctl.password")
-	if err := controllerutil.SetControllerReference(deleted, old, r.Scheme); err != nil {
+	ca, key := mtls.Desired.Data[mtlsKeyCACert], mtls.Desired.Data[mtlsKeyCAKey]
+	short := mtls.Desired.DeepCopy() // this one would be renewed
+	short.Data[mtlsKeyTLSCert], short.Data[mtlsKeyTLSKey] = mintShortLivedLeaf(t, deleted, ca, key, 30*time.Minute)
+	access, err := planEtcdAccessSecret(deleted, nil)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := cli.Create(context.Background(), old); err != nil {
-		t.Fatal(err)
-	}
-	reconcileOnce(t, r, c)
-	etcd := child(t, cli, c, "etcd")
-	etcd.Status.ReadyReplicas = 3
-	if err := cli.Status().Update(context.Background(), etcd); err != nil {
-		t.Fatal(err)
-	}
-	reconcileOnce(t, r, c)
-	if access.calls != 0 {
-		t.Error("gave etcd the passwords of the deleted cluster")
-	}
-	if s := accessSecret(t, cli, c); !reflect.DeepEqual(s.Data, old.Data) {
-		t.Error("changed the Secret of the deleted cluster")
-	}
-	expectEtcdAccess(t, cli, c, metav1.ConditionFalse, "NotOwned", old.Name)
+	delete(access.Data, "kvctl.password")
+	for name, x := range map[string]struct {
+		secret *corev1.Secret
+		owner  bool
+	}{
+		"certificates": {mtls.Desired, true}, "old certificates": {short, true}, "passwords": {access, true},
+		"certificates of nobody": {mtls.Desired, false}, "passwords of nobody": {access, false},
+	} {
+		old := x.secret.DeepCopy()
+		if x.owner {
+			old.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(deleted, kvcachev1alpha1.GroupVersion.WithKind("KVCacheCluster"))}
+		}
+		r, cli := newReconciler(t, c.DeepCopy(), old.DeepCopy())
+		users := &fakeEtcdAccess{}
+		r.EtcdAccess = users
+		live := func() *corev1.Secret {
+			var s corev1.Secret
+			if err := cli.Get(ctx, client.ObjectKeyFromObject(old), &s); err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			return &s
+		}
+		for range 2 {
+			res, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(c)})
+			if err != nil || res.RequeueAfter == 0 || res.RequeueAfter > heldRequeueInterval {
+				t.Errorf("%s: nobody says when it is gone, but it looks again after %v: %v", name, res.RequeueAfter, err)
+			}
+		}
+		var pods appsv1.StatefulSetList
+		if err := cli.List(ctx, &pods); err != nil || len(pods.Items) != 0 {
+			t.Errorf("%s: %d StatefulSets start with it: %v", name, len(pods.Items), err)
+		}
+		if s := live(); !reflect.DeepEqual(s.Data, old.Data) || !reflect.DeepEqual(s.OwnerReferences, old.OwnerReferences) {
+			t.Errorf("%s: it was changed", name)
+		}
+		ready := meta.FindStatusCondition(liveCluster(t, cli, c).Status.Conditions, "Ready")
+		if ready == nil || ready.Status != "False" || ready.Reason != "NotOwned" || !strings.Contains(ready.Message, "Secret "+old.Name+" ") {
+			t.Errorf("%s: %+v", name, ready)
+		}
 
-	if err := cli.Delete(context.Background(), old); err != nil {
-		t.Fatal(err)
+		if x.secret == access { // the etcd of the deleted cluster can still be there, too
+			left := DesiredEtcdStatefulSet(deleted, true)
+			if err := cli.Create(ctx, left); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := (&EtcdTenantLists{K8s: cli}).Open(ctx, c); !errors.As(err, &notOwned{}) {
+				t.Errorf("%s: the operator logs in with it: %v", name, err)
+			}
+			if err := cli.Delete(ctx, left); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		if err := cli.Delete(ctx, live()); err != nil {
+			t.Fatal(err)
+		}
+		reconcileOnce(t, r, c)
+		etcd := child(t, cli, c, "etcd")
+		etcd.Status.ReadyReplicas = 3
+		if err := cli.Status().Update(ctx, etcd); err != nil {
+			t.Fatal(err)
+		}
+		reconcileOnce(t, r, c)
+		if child(t, cli, c, "nodes") == nil {
+			t.Errorf("%s: it was gone, but there are no nodes", name)
+		}
+		if s := live(); !metav1.IsControlledBy(s, c) || bytes.Equal(s.Data[mtlsKeyCACert], old.Data[mtlsKeyCACert]) || users.calls != 1 {
+			t.Errorf("%s: after it was gone: owned by %+v, etcd got passwords %d times", name, s.OwnerReferences, users.calls)
+		}
 	}
-	reconcileOnce(t, r, c)
-	if access.calls != 1 || !metav1.IsControlledBy(accessSecret(t, cli, c), c) {
-		t.Errorf("%d calls after the old Secret was gone", access.calls)
+}
+
+func TestASecretThatCannotBeReadIsAnError(t *testing.T) {
+	for _, secret := range []string{"demo-mtls", "demo-etcd-access"} {
+		c := sampleCluster()
+		r, cli := newReconciler(t, c)
+		r.Client = interceptor.NewClient(cli.(client.WithWatch), interceptor.Funcs{
+			Get: func(ctx context.Context, w client.WithWatch, key client.ObjectKey, o client.Object, opts ...client.GetOption) error {
+				if key.Name == secret {
+					return errors.New("no answer")
+				}
+				return w.Get(ctx, key, o, opts...)
+			}})
+		if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(c)}); err == nil {
+			t.Errorf("%s: no error", secret)
+		}
 	}
 }
 

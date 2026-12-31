@@ -329,7 +329,7 @@ nor the nodes tell it, only who is listed gets in. That is the case for
 
 - a new cluster, also one with the name and the volumes of a deleted one. Nodes of the deleted
   one that are still there do not count. They are left as they are, and the new cluster gets its
-  own when they are gone; until then `Ready` is `False` with the reason `NotOwned`;
+  own [when they are gone](#a-cluster-with-the-name-of-a-deleted-one);
 - a cluster that you restore from a backup: it has another UID. Write `mode: AnyCertificate`
   into the backup if everybody is to get in;
 - an older cluster whose nodes were deleted before it got an operator with this record.
@@ -484,7 +484,7 @@ The condition `EtcdAccessControl` says how far it is:
 | `Unknown`, `NotVerified` | etcd is not ready, or the message says why the operator could not check it |
 | `False`, `NotEnabled` | an etcd of an earlier operator, see below |
 | `False`, `Replacing` | the etcd is being exchanged for an empty one |
-| `False`, `NotOwned` | the etcd or the Secret belongs to another owner |
+| `False`, `NotOwned` | the etcd belongs to another owner |
 | `False`, `Disabled` or `ExternalEtcd` | off in the spec, or `byoEtcd: true` |
 
 An etcd starts without users, so for some seconds anyone who can reach it can write.
@@ -607,6 +607,26 @@ claim before retrying an interrupted takeover.
 This prevents mistakes, not attacks: whoever can create pods in the namespace
 can mount the volumes anyway. Kubernetes can also still restart a pod that
 already belongs to the StatefulSet. Do not set the annotation by hand.
+
+### A cluster with the name of a deleted one
+
+Kubernetes removes what belongs to a deleted cluster a while after it. The operator does not use
+or change these objects when they belong to another cluster, or to nobody. Meanwhile `Ready` is
+`False` with the reason `NotOwned`, and the message names the object:
+
+- `<cluster>-mtls` and `<cluster>-etcd-access`: no pod is started or changed. With the CA of the
+  deleted cluster, whoever has a certificate from it would get into the new one under the same name.
+- the StatefulSet `<cluster>-nodes`: no node is started or changed.
+
+So a new cluster has a new CA, and its clients need new certificates. **To go on with a CA on
+purpose,** for example after a restore, make this cluster the controller of the Secret. Then every
+certificate from that CA counts here until it expires:
+
+```bash
+kubectl -n <namespace> patch secret <cluster>-mtls --type merge -p '{"metadata":{"ownerReferences":[
+  {"apiVersion":"kvcache.io/v1alpha1","kind":"KVCacheCluster","name":"<cluster>",
+   "uid":"<metadata.uid of the KVCacheCluster>","controller":true,"blockOwnerDeletion":true}]}}'
+```
 
 ### Clusters created by an older operator
 

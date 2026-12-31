@@ -191,8 +191,7 @@ func sortedUsers() []string {
 	return users
 }
 
-// ensureEtcdAccessSecret returns the Secret, which can belong to another owner:
-// a cluster of the same name that is being deleted. That one is left alone.
+// ensureEtcdAccessSecret returns the Secret. One of another owner is a notOwned error.
 func (r *KVCacheClusterReconciler) ensureEtcdAccessSecret(ctx context.Context,
 	cluster *kvcachev1alpha1.KVCacheCluster) (*corev1.Secret, error) {
 	live := &corev1.Secret{}
@@ -203,7 +202,7 @@ func (r *KVCacheClusterReconciler) ensureEtcdAccessSecret(ctx context.Context,
 		return nil, err
 	}
 	if live != nil && !metav1.IsControlledBy(live, cluster) {
-		return live, nil
+		return nil, notOwned{"Secret", live}
 	}
 	desired, err := planEtcdAccessSecret(cluster, live)
 	if err != nil {
@@ -300,10 +299,6 @@ func (r *KVCacheClusterReconciler) ensureEtcd(ctx context.Context, cluster *kvca
 		return say(metav1.ConditionFalse, "NotEnabled",
 			"This etcd was created without access control: %s. To replace it, set spec.etcd.accessControl to "+
 				"Enabled; the operator's README says what that does.", open), nil
-	case !metav1.IsControlledBy(secret, cluster):
-		return say(metav1.ConditionFalse, "NotOwned",
-			"Secret %s belongs to another owner, so etcd does not get the passwords in it. If no other cluster "+
-				"needs it, delete it.", secret.Name), nil
 	case live == nil || live.Status.ReadyReplicas == 0 || r.EtcdAccess == nil:
 		return say(metav1.ConditionUnknown, "NotVerified", "etcd is not ready."), nil
 	}
@@ -384,6 +379,9 @@ func dialClusterEtcd(ctx context.Context, k8s client.Reader, cluster *kvcachev1a
 	if err := k8s.Get(ctx, client.ObjectKey{Namespace: cluster.Namespace,
 		Name: EtcdAccessSecretName(cluster.Name)}, &secret); err != nil {
 		return nil, fmt.Errorf("etcd of cluster %q: %w", cluster.Name, err)
+	}
+	if !metav1.IsControlledBy(&secret, cluster) {
+		return nil, notOwned{"Secret", &secret}
 	}
 	cli, err := dialEtcdAsRoot(ctx, EtcdEndpointsFor(cluster, true), &secret, timeout)
 	if err != nil {
