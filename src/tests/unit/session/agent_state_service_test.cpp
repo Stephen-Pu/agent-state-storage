@@ -529,8 +529,8 @@ TEST(AgentStateServiceTls, TlsTenantComesFromCertificate) {
     kvcache::node::security::MtlsRegistry  list;
     std::vector<std::string>               differences;
     kvcache::node::security::IdentityCheck check(
-        &list, [] { return true; },
-        [&](const std::string& line) { differences.push_back(line); });
+        &list, [&](const std::string& line) { differences.push_back(line); });
+    list.Replace({}, {}, 1);
     svc.SetIdentityCheck(&check);
     GrpcServer::Options o;
     o.bind_host         = "127.0.0.1";
@@ -569,11 +569,11 @@ TEST(AgentStateServiceTls, TlsTenantComesFromCertificate) {
     ASSERT_EQ(differences.size(), 2u);
     for (const auto& d : differences) EXPECT_NE(d.find("(session): CN 'acme' would be refused"), std::string::npos) << d;
     kvcache::node::security::Identity id;
-    id.tenant = "0123";
-    list.UpsertMapping("acme", id);
+    id.tenant = id.data = "0123";
+    list.Replace({{"acme", id}}, {}, 2);
     EXPECT_TRUE(append("").ok());
     ASSERT_EQ(differences.size(), 3u);
-    EXPECT_NE(differences[2].find("would get the data of tenant '0123'"), std::string::npos)
+    EXPECT_NE(differences[2].find("would get the data '0123' of tenant '0123'"), std::string::npos)
         << differences[2];
 
     // All three successful appends landed under the cert's tenant.

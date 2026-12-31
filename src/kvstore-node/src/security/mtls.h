@@ -55,6 +55,8 @@ struct Identity {
     // CN→Identity tables. Empty for non-tenant identities (internal /
     // admin certs).
     std::string             tenant;
+    // The name under which the data of that tenant is stored.
+    std::string             data;
 };
 
 class MtlsRegistry {
@@ -94,11 +96,17 @@ class MtlsRegistry {
     //      trust-domain check, and (c) is in the SPIFFE map → that Identity.
     //   2. else fall back to the CN table.
     //   3. else nullopt (unauthenticated).
-    std::optional<Identity> ResolveCert(const CertInfo& cert) const;
+    // `from`, if given, is set to the list that the answer comes from.
+    struct ListVersion {
+        std::uint64_t replaced = 0;  // how often Replace was called; 0: there is no list
+        std::uint64_t version  = 0;  // the one that the operator gave it
+    };
+    std::optional<Identity> ResolveCert(const CertInfo& cert, ListVersion* from = nullptr) const;
 
     // Puts other tables in the place of both, in one step.
     void Replace(std::unordered_map<std::string, Identity> by_cn,
-                 std::unordered_map<std::string, Identity> by_spiffe);
+                 std::unordered_map<std::string, Identity> by_spiffe, std::uint64_t version = 0);
+    ListVersion List() const;
 
     // Parse + validate a SPIFFE ID. Returns {trust_domain, path} on a
     // well-formed `spiffe://<trust-domain>/<path>` (non-empty trust
@@ -195,6 +203,7 @@ class MtlsRegistry {
     std::unordered_map<std::string, Identity>   by_cn_;
     std::unordered_map<std::string, Identity>   by_spiffe_;   // Phase B8.1
     std::string                                 required_trust_domain_;
+    ListVersion                                 list_;
 };
 
 }  // namespace kvcache::node::security

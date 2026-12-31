@@ -44,6 +44,9 @@ type KVCacheClusterSpec struct {
 	// Default: on one persistent volume per node.
 	AgentState *AgentStateSpec `json:"agentState,omitempty"`
 
+	// Which tenants may have which data. None has any without an approval.
+	TenantData *TenantDataSpec `json:"tenantData,omitempty"`
+
 	// Extra resource requests / limits applied to node pods.
 	NodeResources corev1.ResourceRequirements `json:"nodeResources,omitempty"`
 }
@@ -82,6 +85,31 @@ type AgentStateVolume struct {
 	// The KVCacheCluster that the claim is recorded for. Empty when the claim
 	// has no such record.
 	FromClusterUID types.UID `json:"fromClusterUID,omitempty"`
+}
+
+// TenantDataSpec is about who owns stored data. It is here and not in the
+// KVCacheTenant, so that a tenant can ask for data but not grant it to itself.
+type TenantDataSpec struct {
+	// An approval counts once, when the tenant gets the data. Removing it later
+	// takes nothing away.
+	Approvals []TenantDataApproval `json:"approvals,omitempty"`
+}
+
+// TenantDataApproval lets one KVCacheTenant have the data with one name. The
+// condition DataBound of the tenant shows the values. All of them must match.
+type TenantDataApproval struct {
+	// spec.dataName of the tenant, or its tenantID in lower case if it names none.
+	DataName string `json:"dataName"`
+	// metadata.uid of the KVCacheTenant.
+	TenantUID types.UID `json:"tenantUID"`
+	// The deleted tenant, or the one with another name for its data now, that had
+	// this data before. Empty if the operator knows of none.
+	FromTenantUID types.UID `json:"fromTenantUID,omitempty"`
+	// The version of the list of tenants since which that one does not have it.
+	FreeSince int64 `json:"freeSince,omitempty"`
+	// metadata.uid of the ConfigMap <cluster>-tenants, the record of who owns
+	// what. If it gets lost, the approvals do not count for the next one.
+	RecordID string `json:"recordID"`
 }
 
 // EtcdSpec configures the in-cluster etcd StatefulSet. Only honoured

@@ -40,6 +40,10 @@ spec:
                   enum: [P0, P1, P2]
                 deletionPending:
                   type: boolean
+                dataName:
+                  type: string
+                  minLength: 1
+                  maxLength: 1024
                 allowedIdentities:
                   type: array
                   items:

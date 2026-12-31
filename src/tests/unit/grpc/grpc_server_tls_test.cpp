@@ -470,8 +470,9 @@ TEST_F(GrpcTlsFixture, IdentityCheckOfLookupAndReserve) {
     namespace sec = kvcache::node::security;
     sec::MtlsRegistry        list;
     std::vector<std::string> differences;
-    sec::IdentityCheck       check(&list, [] { return true; },
+    sec::IdentityCheck       check(&list,
                              [&](const std::string& line) { differences.push_back(line); });
+    list.Replace({}, {}, 1);
     svc_->SetIdentityCheck(&check);
     auto stub = StubWithMtls();
 
@@ -510,8 +511,9 @@ TEST_F(GrpcTlsFixture, IdentityCheckOfLookupAndReserve) {
     }
 
     sec::Identity id;
-    id.tenant = "acme";
-    list.UpsertMapping("kvcache-test-client", id);
+    id.tenant = "0af";
+    id.data   = "acme";
+    list.Replace({{"kvcache-test-client", id}}, {}, 2);
     differences.clear();
     EXPECT_TRUE(lookup("acme"));
     EXPECT_TRUE(reserve("acme"));
@@ -521,7 +523,7 @@ TEST_F(GrpcTlsFixture, IdentityCheckOfLookupAndReserve) {
     EXPECT_TRUE(reserve("beta"));
     ASSERT_EQ(differences.size(), 2u);
     for (const auto& d : differences) {
-        EXPECT_NE(d.find("listed for tenant 'acme'"), std::string::npos) << d;
+        EXPECT_NE(d.find("listed for tenant '0af' with the data 'acme'"), std::string::npos) << d;
     }
 
     // The node that forwards a request has compared it, and this one would see

@@ -279,6 +279,8 @@ kvcache_add_test(test_identity_watcher  cluster/identity_watcher_test.cpp
                  ${KVCACHE_NODE_SRC}/cluster/identity_watcher.cpp
                  ${NODE_CLUSTER_SRCS} ${NODE_ROUTING_SRCS} ${NODE_SECURITY_SRCS} ${NODE_QOS_SRCS})
 target_link_libraries(test_identity_watcher PRIVATE CURL::libcurl nlohmann_json::nlohmann_json)
+target_compile_definitions(test_identity_watcher PRIVATE
+    KVCACHE_TENANT_LIST_SAMPLE="${CMAKE_SOURCE_DIR}/operator/internal/controller/testdata/tenant_list.json")
 if(OpenSSL_FOUND)
     target_link_libraries(test_identity_watcher PRIVATE OpenSSL::Crypto)
 endif()

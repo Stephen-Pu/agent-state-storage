@@ -90,7 +90,27 @@ func (in *KVCacheClusterSpec) DeepCopyInto(out *KVCacheClusterSpec) {
 	if in.AgentState != nil {
 		out.AgentState = in.AgentState.DeepCopy()
 	}
+	if in.TenantData != nil {
+		out.TenantData = in.TenantData.DeepCopy()
+	}
 	in.NodeResources.DeepCopyInto(&out.NodeResources)
+}
+
+func (in *TenantDataSpec) DeepCopyInto(out *TenantDataSpec) {
+	*out = *in
+	if in.Approvals != nil {
+		out.Approvals = make([]TenantDataApproval, len(in.Approvals))
+		copy(out.Approvals, in.Approvals)
+	}
+}
+
+func (in *TenantDataSpec) DeepCopy() *TenantDataSpec {
+	if in == nil {
+		return nil
+	}
+	out := new(TenantDataSpec)
+	in.DeepCopyInto(out)
+	return out
 }
 
 func (in *AgentStateSpec) DeepCopyInto(out *AgentStateSpec) {

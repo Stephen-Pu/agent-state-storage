@@ -54,12 +54,6 @@ type KVCacheTenantReconciler struct {
 	// inject a fake. nil = skip the publish step entirely (no-op),
 	// useful for environments where etcd is wired separately.
 	Publisher TenantPublisher
-
-	// IdentityPublisher pushes the tenant's mTLS identity allow-list into
-	// etcd (Phase B8.4) for the node-side IdentityWatcher to consume.
-	// Production binding is EtcdIdentityPublisher; tests inject a fake.
-	// nil = skip identity publishing.
-	IdentityPublisher IdentityPublisher
 }
 
 // +kubebuilder:rbac:groups=kvcache.io,resources=kvcachetenants,verbs=get;list;watch;create;update;patch;delete
@@ -67,11 +61,10 @@ type KVCacheTenantReconciler struct {
 
 // Each condition names the generation of the spec it is about. One of an older
 // generation is not about the current spec: after a refused change, for example,
-// etcd still has what was published before.
+// etcd still has what was published before. TenantListReconciler writes the others.
 const (
-	validatedConditionType           = "Validated"
-	publishedConditionType           = "Published"
-	identitiesPublishedConditionType = "IdentitiesPublished"
+	validatedConditionType = "Validated"
+	publishedConditionType = "Published"
 )
 
 func (r *KVCacheTenantReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -95,13 +88,12 @@ func (r *KVCacheTenantReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	}
 	changed := meta.SetStatusCondition(&tenant.Status.Conditions, validated)
 
-	// Publish step: only when validation succeeded and at least one
+	// Publish step: only when validation succeeded and a
 	// publisher is wired in. Failures surface as a False condition with
 	// the underlying error — we requeue so the next reconcile retries
 	// against a possibly-now-reachable etcd.
 	requeue := false
-	if validated.Status == metav1.ConditionTrue &&
-		(r.Publisher != nil || r.IdentityPublisher != nil) {
+	if validated.Status == metav1.ConditionTrue && r.Publisher != nil {
 		// Resolve the parent cluster — already verified to exist by
 		// validateTenant, but we need its spec for endpoint discovery.
 		var cluster kvcachev1alpha1.KVCacheCluster
@@ -109,43 +101,21 @@ func (r *KVCacheTenantReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			Name:      tenant.Spec.ClusterRef,
 			Namespace: tenant.Namespace,
 		}, &cluster); err == nil {
-			if r.Publisher != nil {
-				pubCond := metav1.Condition{
-					Type:               publishedConditionType,
-					ObservedGeneration: tenant.Generation,
-				}
-				if err := r.Publisher.Publish(ctx, &cluster, &tenant); err != nil {
-					pubCond.Status = metav1.ConditionFalse
-					pubCond.Reason = "EtcdPutFailed"
-					pubCond.Message = err.Error()
-					requeue = true
-				} else {
-					pubCond.Status = metav1.ConditionTrue
-					pubCond.Reason = "Published"
-				}
-				if meta.SetStatusCondition(&tenant.Status.Conditions, pubCond) {
-					changed = true
-				}
+			pubCond := metav1.Condition{
+				Type:               publishedConditionType,
+				ObservedGeneration: tenant.Generation,
 			}
-
-			if r.IdentityPublisher != nil {
-				idCond := metav1.Condition{
-					Type:               identitiesPublishedConditionType,
-					ObservedGeneration: tenant.Generation,
-				}
-				if err := r.IdentityPublisher.PublishIdentities(ctx, &cluster, &tenant); err != nil {
-					idCond.Status = metav1.ConditionFalse
-					idCond.Reason = "EtcdPutFailed"
-					idCond.Message = err.Error()
-					requeue = true
-				} else {
-					idCond.Status = metav1.ConditionTrue
-					idCond.Reason = "Published"
-					idCond.Message = fmt.Sprintf("%d identities", len(tenant.Spec.AllowedIdentities))
-				}
-				if meta.SetStatusCondition(&tenant.Status.Conditions, idCond) {
-					changed = true
-				}
+			if err := r.Publisher.Publish(ctx, &cluster, &tenant); err != nil {
+				pubCond.Status = metav1.ConditionFalse
+				pubCond.Reason = "EtcdPutFailed"
+				pubCond.Message = err.Error()
+				requeue = true
+			} else {
+				pubCond.Status = metav1.ConditionTrue
+				pubCond.Reason = "Published"
+			}
+			if meta.SetStatusCondition(&tenant.Status.Conditions, pubCond) {
+				changed = true
 			}
 		}
 	}
@@ -215,7 +185,33 @@ func (r *KVCacheTenantReconciler) SetupWithManager(mgr ctrl.Manager) error {
 func validateTenant(ctx context.Context, c client.Client,
 	tenant *kvcachev1alpha1.KVCacheTenant) (string, string) {
 	spec := tenant.Spec
+	if reason, message := validateTenantSpec(spec); reason != "" {
+		return reason, message
+	}
 
+	// clusterRef must point to an existing KVCacheCluster in the same
+	// namespace. Cross-namespace refs are deliberately rejected so a
+	// tenant can't bind to a cluster a different team owns.
+	if spec.ClusterRef == "" {
+		return "MissingClusterRef", "spec.clusterRef is required"
+	}
+	var cluster kvcachev1alpha1.KVCacheCluster
+	err := c.Get(ctx, types.NamespacedName{
+		Name: spec.ClusterRef, Namespace: tenant.Namespace,
+	}, &cluster)
+	if apierrors.IsNotFound(err) {
+		return "ClusterNotFound",
+			fmt.Sprintf("KVCacheCluster %q not found in namespace %q",
+				spec.ClusterRef, tenant.Namespace)
+	}
+	if err != nil {
+		return "ClusterLookupFailed", err.Error()
+	}
+	return "", ""
+}
+
+// validateTenantSpec checks everything that the spec says by itself.
+func validateTenantSpec(spec kvcachev1alpha1.KVCacheTenantSpec) (string, string) {
 	// 1. tenant_id: exactly 32 lower-or-upper hex chars (16 bytes).
 	if len(spec.TenantID) != 32 {
 		return "InvalidTenantID",
@@ -244,26 +240,7 @@ func validateTenant(ctx context.Context, c client.Client,
 			fmt.Sprintf("defaultPriority must be P0|P1|P2; got %q", spec.DefaultPriority)
 	}
 
-	// 4. clusterRef must point to an existing KVCacheCluster in the same
-	// namespace. Cross-namespace refs are deliberately rejected so a
-	// tenant can't bind to a cluster a different team owns.
-	if spec.ClusterRef == "" {
-		return "MissingClusterRef", "spec.clusterRef is required"
-	}
-	var cluster kvcachev1alpha1.KVCacheCluster
-	err := c.Get(ctx, types.NamespacedName{
-		Name: spec.ClusterRef, Namespace: tenant.Namespace,
-	}, &cluster)
-	if apierrors.IsNotFound(err) {
-		return "ClusterNotFound",
-			fmt.Sprintf("KVCacheCluster %q not found in namespace %q",
-				spec.ClusterRef, tenant.Namespace)
-	}
-	if err != nil {
-		return "ClusterLookupFailed", err.Error()
-	}
-
-	// 5. allowedIdentities (Phase B8.4): each entry must carry at least one
+	// 4. allowedIdentities (Phase B8.4): each entry must carry at least one
 	// of spiffeID / cn (an entry with neither is unkeyable and the node
 	// watcher would reject it); a SPIFFE id must be a spiffe:// URI; kind
 	// is one of the three classes (empty defaults to "tenant" at publish).
