@@ -51,6 +51,12 @@ type KVCacheClusterSpec struct {
 	// it is here and in allowedIdentities of the tenant.
 	TenantIdentities []TenantIdentityApproval `json:"tenantIdentities,omitempty"`
 
+	// The calls that clients of this cluster make. The condition ExpectedCallsKept and
+	// the ConfigMap <cluster>-expected-calls say what would happen to them if only the
+	// list of tenants counted.
+	// +kubebuilder:validation:MaxItems=500
+	ExpectedCalls []ExpectedCall `json:"expectedCalls,omitempty"`
+
 	// Extra resource requests / limits applied to node pods.
 	NodeResources corev1.ResourceRequirements `json:"nodeResources,omitempty"`
 }
@@ -122,6 +128,31 @@ type TenantIdentityApproval struct {
 	// metadata.uid of the KVCacheTenant.
 	TenantUID      types.UID `json:"tenantUID"`
 	TenantIdentity `json:",inline"`
+}
+
+// ExpectedCall is what a node looks at when it decides about a call.
+type ExpectedCall struct {
+	// "session": agentstate.v1. "kv": Lookup and Reserve of cached KV.
+	// +kubebuilder:validation:Enum=session;kv
+	API string `json:"api"`
+	// Of the client certificate. SPIFFE IDs in the order that they have there.
+	CN        string   `json:"cn,omitempty"`
+	SpiffeIDs []string `json:"spiffeIDs,omitempty"`
+	// The tenant that the request names. Empty if it names none.
+	Tenant string `json:"tenant,omitempty"`
+	// Says that the result is what you want, if this call would not get what it gets
+	// today.
+	Accepted *AcceptedResult `json:"accepted,omitempty"`
+}
+
+// AcceptedResult counts for one version of the list. That a call would get other data
+// cannot be accepted.
+type AcceptedResult struct {
+	// +kubebuilder:validation:Enum=refused;cn_only;new_access
+	Result string `json:"result"`
+	// metadata.uid of the ConfigMap <cluster>-tenants, and the version of its list.
+	RecordID    string `json:"recordID"`
+	ListVersion int64  `json:"listVersion"`
 }
 
 // EtcdSpec configures the in-cluster etcd StatefulSet. Only honoured

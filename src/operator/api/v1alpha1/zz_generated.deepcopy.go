@@ -97,6 +97,12 @@ func (in *KVCacheClusterSpec) DeepCopyInto(out *KVCacheClusterSpec) {
 		out.TenantIdentities = make([]TenantIdentityApproval, len(in.TenantIdentities))
 		copy(out.TenantIdentities, in.TenantIdentities)
 	}
+	if in.ExpectedCalls != nil {
+		out.ExpectedCalls = make([]ExpectedCall, len(in.ExpectedCalls))
+		for i := range in.ExpectedCalls {
+			in.ExpectedCalls[i].DeepCopyInto(&out.ExpectedCalls[i])
+		}
+	}
 	in.NodeResources.DeepCopyInto(&out.NodeResources)
 }
 
@@ -293,4 +299,15 @@ func (in *KVCacheTenantStatus) DeepCopy() *KVCacheTenantStatus {
 	out := new(KVCacheTenantStatus)
 	in.DeepCopyInto(out)
 	return out
+}
+
+func (in *ExpectedCall) DeepCopyInto(out *ExpectedCall) {
+	*out = *in
+	if in.SpiffeIDs != nil {
+		out.SpiffeIDs = append([]string{}, in.SpiffeIDs...)
+	}
+	if in.Accepted != nil {
+		out.Accepted = new(AcceptedResult)
+		*out.Accepted = *in.Accepted
+	}
 }

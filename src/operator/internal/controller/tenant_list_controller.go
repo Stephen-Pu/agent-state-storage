@@ -115,9 +115,10 @@ func (r *TenantListReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		claims = append(claims, tenantClaim{tenant: t, valid: reason == ""})
 	}
 
+	var list tenantList
 	var outcomes map[types.UID]tenantOutcome
 	if listErr == nil {
-		outcomes, listErr = r.write(ctx, &cluster, record, claims)
+		list, outcomes, listErr = r.write(ctx, &cluster, record, claims)
 	}
 	if apierrors.IsConflict(listErr) || apierrors.IsAlreadyExists(listErr) || errors.Is(listErr, errTenantListChanged) {
 		return ctrl.Result{}, listErr // somebody else was faster: again from the start
@@ -136,6 +137,7 @@ func (r *TenantListReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			statusErr = errors.Join(statusErr, client.IgnoreNotFound(r.Status().Update(ctx, c.tenant)))
 		}
 	}
+	statusErr = errors.Join(statusErr, r.reportCalls(ctx, &cluster, record, list, listErr))
 	if listErr != nil {
 		ctrl.LoggerFrom(ctx).Error(listErr, "the list of tenants is not written")
 		return ctrl.Result{RequeueAfter: tenantListRetryTime}, statusErr
@@ -179,26 +181,26 @@ func tenantListConditions(t *kvcachev1alpha1.KVCacheTenant, o tenantOutcome, err
 // write brings the record and etcd to the list that the claims ask for. Every
 // version gets to etcd, also one that an earlier attempt left in the record.
 func (r *TenantListReconciler) write(ctx context.Context, cluster *kvcachev1alpha1.KVCacheCluster,
-	record *corev1.ConfigMap, claims []tenantClaim) (map[types.UID]tenantOutcome, error) {
+	record *corev1.ConfigMap, claims []tenantClaim) (tenantList, map[types.UID]tenantOutcome, error) {
 	etcd, err := r.Etcd.Open(ctx, cluster)
 	if err != nil {
-		return nil, err
+		return tenantList{}, nil, err
 	}
 	defer etcd.Close()
 	live, revision, err := etcd.Get(ctx)
 	if err != nil {
-		return nil, err
+		return tenantList{}, nil, err
 	}
 
 	list := tenantList{Namespace: cluster.Namespace}
 	if body, ok := record.Data[tenantListKey]; ok {
 		if list, err = parseTenantList(body); err != nil {
-			return nil, fmt.Errorf("ConfigMap %s: %w", record.Name, err)
+			return tenantList{}, nil, fmt.Errorf("ConfigMap %s: %w", record.Name, err)
 		}
 	}
 	if there, err := parseTenantList(live); err == nil {
 		if there.Namespace != cluster.Namespace {
-			return nil, fmt.Errorf("a KVCacheCluster %q of namespace %q uses the same etcd; give one of the two another name",
+			return tenantList{}, nil, fmt.Errorf("a KVCacheCluster %q of namespace %q uses the same etcd; give one of the two another name",
 				cluster.Name, there.Namespace)
 		}
 		if there.Version > list.Version { // the record is lost, or an old one was restored
@@ -214,34 +216,34 @@ func (r *TenantListReconciler) write(ctx context.Context, cluster *kvcachev1alph
 		if list.Version > 0 {
 			body, err := json.Marshal(list)
 			if err != nil {
-				return nil, err
+				return tenantList{}, nil, err
 			}
 			if record.Data[tenantListKey] != string(body) {
 				// An approval that is withdrawn after this check may still count: these are
 				// two requests. Once the record has it, it does.
 				if err := r.checkApprovals(ctx, cluster); err != nil {
-					return nil, err
+					return tenantList{}, nil, err
 				}
 				record = record.DeepCopy()
 				record.Data = map[string]string{tenantListKey: string(body)}
 				if err := r.Update(ctx, record); err != nil { // fails if it was changed since it was read
-					return nil, err
+					return tenantList{}, nil, err
 				}
 			}
 			if live != string(body) {
 				if revision, err = etcd.Put(ctx, string(body), revision); err != nil {
-					return nil, err
+					return tenantList{}, nil, err
 				}
 				live = string(body)
 			}
 		}
 		next, outcomes := nextTenantList(list, claims, rules)
 		if next.Version == list.Version {
-			return outcomes, nil
+			return list, outcomes, nil
 		}
 		list = next
 	}
-	return nil, errors.New("the list of tenants does not settle") // a bug: see maxListSteps
+	return tenantList{}, nil, errors.New("the list of tenants does not settle") // a bug: see maxListSteps
 }
 
 func parseTenantList(body string) (tenantList, error) {

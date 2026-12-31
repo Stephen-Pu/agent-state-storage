@@ -164,7 +164,7 @@ the list counted. It has the label `api` (`session` or `kv`) and:
 | `refused` | It would be refused. The identity is not listed, or the request names neither the `tenantID` nor the `dataName` of its tenant |
 | `cn_only` | It would be refused. The certificate has a SPIFFE ID that is not listed. Its `cn` is, but that does not count. Find out first whether this client should have access: its `spiffeID` may never have been approved, or you have just withdrawn it |
 | `other_data` | The request would be served, but with other data. **The client would get no error.** The `dataName` is missing or wrong, or the request names the `tenantID` while the data has another name |
-| `new_access` | It is refused today, and would be served. For the session API, this is a request that names the `tenantID` while the certificate has the `dataName`, or a certificate whose SPIFFE ID says no tenant |
+| `new_access` | It is refused today, and would be served. For the session API, this is a request that names the `tenantID` while the certificate has the `dataName`, or a certificate without a CN whose SPIFFE ID says no tenant |
 | `still_refused` | It is refused today as well |
 | `not_read` | The node has not read a list from etcd yet |
 
@@ -178,6 +178,38 @@ Zero differences can also mean that nobody called, or that no request was compar
 The numbers do not tell tenants apart, so they cannot show that each of them called.
 For cached KV only `Lookup` and `Reserve` count, on the node that the client calls.
 `Lookup` is compared by its `tenant_id_hash`, if it has one: that decides which data it reads.
+
+### Calls that you expect
+
+The numbers only know who has called. A client that runs once a month is missing. So write
+down the calls that have to work, and the operator works out what would happen to them:
+
+```yaml
+kind: KVCacheCluster
+spec:
+  expectedCalls:
+    - api: session            # or kv, for Lookup and Reserve of cached KV
+      cn: acme                # the names in the client certificate; spiffeIDs: [...] as well
+    - api: session
+      cn: old-job
+      tenant: acme            # what the request names as the tenant, if it does
+      accepted:               # it would be refused, and that is what you want
+        result: refused
+        recordID: 7ad2…       # both from the report
+        listVersion: 12
+```
+
+- **The condition `ExpectedCallsKept`** of the `KVCacheCluster` is `True` if each of them
+  would get what it gets today, or if you have accepted the result. The ConfigMap
+  `<cluster>-expected-calls` has the result of each one, with the names in the table above
+  and the data that it gets today and by the list.
+- **You can accept `refused`, `cn_only` and `new_access`, not `other_data`.** Bind the data to
+  the tenant, or take the identity away, so that the call is refused.
+- **What you accept counts for one version of the list.** After any change of the tenants,
+  their identities or their data, look again.
+- **`True` is not a permission to switch.** Nothing was measured: a node can have another
+  version of the list, and a call that nobody wrote down is not in here. Nodes do not refuse
+  anything yet in any case.
 
 Membership status (`.status.nodesActive` etc.) is sourced from the
 in-cluster etcd's `/nodes/` prefix when reachable; the operator falls
