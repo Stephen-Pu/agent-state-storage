@@ -1,0 +1,43 @@
+{
+  "schema_version": 2,
+  "namespace": "kvcache",
+  "version": 2,
+  "tenants": [
+    {
+      "tenant": "11111111111111111111111111111111",
+      "data": "acme",
+      "uid": "uid-a",
+      "name": "a",
+      "identities": [
+        {
+          "spiffe_id": "spiffe://example.org/tenant/acme",
+          "cn": "both",
+          "kind": "admin"
+        },
+        {
+          "cn": "x",
+          "kind": "tenant"
+        }
+      ]
+    },
+    {
+      "tenant": "22222222222222222222222222222222",
+      "data": "22222222222222222222222222222222",
+      "uid": "uid-b",
+      "name": "b",
+      "identities": [
+        {
+          "cn": "y",
+          "kind": "tenant"
+        }
+      ]
+    }
+  ],
+  "retired": [
+    {
+      "data": "old",
+      "uid": "uid-c",
+      "name": "c"
+    }
+  ]
+}

@@ -88,7 +88,9 @@ Status AgentStateServiceImpl::ResolveTenant(Ctx* ctx, const std::string& request
                     "request tenant '" + requested + "' does not match the client certificate"};
         }
         *tenant = *from_cert;
-        if (identity_check_) identity_check_->Record("session", cert, requested, *tenant);
+        if (identity_check_) {
+            identity_check_->Record(security::IdentityCheck::Api::kSession, cert, requested, *tenant);
+        }
         return Status::OK;
     }
     if (requested.empty()) return Invalid("tenant is required");

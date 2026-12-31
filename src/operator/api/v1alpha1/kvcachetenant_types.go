@@ -3,6 +3,7 @@ package v1alpha1
 
 import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 // KVCacheTenantSpec declares one tenant against a KVCacheCluster.
@@ -28,11 +29,26 @@ type KVCacheTenantSpec struct {
 	DeletionPending bool `json:"deletionPending,omitempty"`
 
 	// AllowedIdentities is the mTLS identity allow-list for this tenant
-	// (Phase B8.4). The operator publishes one entry per identity to
-	// etcd under /kvcache/identities/<cluster>/<tenantID>/<id>. The nodes compare
-	// requests with the list and count the differences, but refuse nothing.
+	// (Phase B8.4). The operator puts it on the list of all tenants of the cluster
+	// in etcd. The nodes compare requests with that list and count the differences,
+	// but refuse nothing. An identity belongs to one tenant: one that another
+	// tenant has is left out, and the condition IdentitiesPublished says so.
 	// Each entry must carry at least one of spiffeID / cn.
 	AllowedIdentities []TenantIdentity `json:"allowedIdentities,omitempty"`
+
+	// DataName is the name under which the sessions and the cached KV of this
+	// tenant are stored. For data that is there already, it is the name in the
+	// client certificate, for example "acme". Left empty, a new tenant uses its
+	// tenantID, and any other one goes on with the data it has.
+	// Data belongs to one tenant; the condition DataBound says whose it is.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=1024
+	DataName string `json:"dataName,omitempty"`
+
+	// TakeoverDataFrom confirms that this tenant may read what a deleted
+	// KVCacheTenant stored under DataName. It is the metadata.uid of that one. A new
+	// tenant with an old name does not get the old data without it.
+	TakeoverDataFrom types.UID `json:"takeoverDataFrom,omitempty"`
 }
 
 // TenantIdentity is one mTLS principal allowed to act as this tenant.

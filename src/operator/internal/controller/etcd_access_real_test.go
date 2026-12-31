@@ -12,6 +12,9 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"reflect"
+	"regexp"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -124,14 +127,20 @@ func (e securedEtcd) setUp(t *testing.T) {
 func testTenant(c *kvcachev1alpha1.KVCacheCluster) *kvcachev1alpha1.KVCacheTenant {
 	return &kvcachev1alpha1.KVCacheTenant{Spec: kvcachev1alpha1.KVCacheTenantSpec{
 		TenantID: strings.Repeat("ab", 16), ClusterRef: c.Name,
-		AllowedIdentities: []kvcachev1alpha1.TenantIdentity{{CN: "app"}},
 	}}
 }
 
 func (e securedEtcd) publish() error {
-	ctx, tenant := context.Background(), testTenant(e.cluster)
-	return errors.Join((&EtcdTenantPublisher{K8s: e.k8s}).Publish(ctx, e.cluster, tenant),
-		(&EtcdIdentityPublisher{K8s: e.k8s}).PublishIdentities(ctx, e.cluster, tenant))
+	ctx := context.Background()
+	list, err := (&EtcdTenantLists{K8s: e.k8s}).Open(ctx, e.cluster)
+	if err == nil {
+		defer list.Close()
+		var revision int64
+		if _, revision, err = list.Get(ctx); err == nil {
+			_, err = list.Put(ctx, "{}", revision)
+		}
+	}
+	return errors.Join((&EtcdTenantPublisher{K8s: e.k8s}).Publish(ctx, e.cluster, testTenant(e.cluster)), err)
 }
 
 func TestRealEtcdEachUserWritesItsOwnKeys(t *testing.T) {
@@ -336,9 +345,74 @@ func TestRealEtcdWithoutAccessControlTakesTenants(t *testing.T) {
 	}
 }
 
+func TestRealEtcdTenantList(t *testing.T) {
+	e, ctx := startSecuredEtcd(t), context.Background()
+	e.setUp(t)
+	root := as(t, e.cluster, e.secret, "root")
+	// What older operators wrote, and what belongs to others.
+	mine := []string{"/kvcache/identities/demo/" + id1 + "/a", "/kvcache/identities/demo/list/a", "/kvcache/identities/demo/z"}
+	others := []string{"/kvcache/identities/demo", "/kvcache/identities/demo-2/list", "/kvcache/identities/dem/list",
+		"/kvcache/identities/demo0", "/kvcache/tenants/demo/" + id1}
+	for _, k := range append(append([]string{}, mine...), others...) {
+		if _, err := root.Put(ctx, k, "x"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	holds := func(when string, want ...string) {
+		t.Helper()
+		resp, err := root.Get(ctx, "/kvcache/", clientv3.WithPrefix())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, kv := range resp.Kvs {
+			s := string(kv.Key)
+			if s == TenantListEtcdKey("demo") {
+				s += "=" + string(kv.Value)
+			}
+			got = append(got, s)
+		}
+		sort.Strings(want)
+		sort.Strings(got)
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: %q\nwant %q", when, got, want)
+		}
+	}
+	list, err := (&EtcdTenantLists{K8s: e.k8s}).Open(ctx, e.cluster)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer list.Close()
+	if body, rev, err := list.Get(ctx); body != "" || rev != 0 || err != nil {
+		t.Errorf("no list: %q, %d, %v", body, rev, err)
+	}
+	if _, err := list.Put(ctx, "wrong", 5); !errors.Is(err, errTenantListChanged) {
+		t.Errorf("a revision that the key does not have: %v", err)
+	}
+	holds("refused", append(append([]string{}, mine...), others...)...)
+
+	first, err := list.Put(ctx, "one", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	holds("written", append([]string{TenantListEtcdKey("demo") + "=one"}, others...)...)
+	second, err := list.Put(ctx, "two", first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, old := range []int64{0, first} {
+		if _, err := list.Put(ctx, "wrong", old); !errors.Is(err, errTenantListChanged) {
+			t.Errorf("an old revision: %v", err)
+		}
+	}
+	if body, rev, err := list.Get(ctx); body != "two" || rev != second || err != nil {
+		t.Errorf("%q, %d, %v; want two, %d", body, rev, err, second)
+	}
+}
+
 // The node and the control plane are running already when access control is set
-// up, and register again after it. KVSTORE_NODE_BIN and KVCACHE_CP_BIN name
-// their binaries.
+// up, and register again after it. The node keeps the list of tenants meanwhile and
+// follows it afterwards. KVSTORE_NODE_BIN and KVCACHE_CP_BIN name their binaries.
 func TestRealEtcdNodeAndControlPlaneRegister(t *testing.T) {
 	node, cp := os.Getenv("KVSTORE_NODE_BIN"), os.Getenv("KVCACHE_CP_BIN")
 	if node == "" || cp == "" {
@@ -350,34 +424,44 @@ func TestRealEtcdNodeAndControlPlaneRegister(t *testing.T) {
 		t.Fatal(err)
 	}
 	endpoint := "https://localhost:" + port
-	run := func(user, bin string, args ...string) {
+	run := func(user, bin string, args ...string) func() string {
 		dir := t.TempDir()
-		for name, data := range map[string][]byte{"ca.crt": e.secret.Data["ca.crt"], "password": e.secret.Data[user+".password"]} {
+		for name, data := range map[string][]byte{"ca.crt": e.secret.Data["ca.crt"], "password": e.secret.Data[user+".password"],
+			"tls.crt": e.secret.Data["tls.crt"], "tls.key": e.secret.Data["tls.key"]} {
 			if err := os.WriteFile(dir+"/"+name, data, 0o600); err != nil {
 				t.Fatal(err)
 			}
 		}
-		log, err := os.Create(dir + "/log")
+		for i := range args {
+			args[i] = strings.ReplaceAll(args[i], "DIR", dir)
+		}
+		out, err := os.Create(dir + "/log")
 		if err != nil {
 			t.Fatal(err)
 		}
 		cmd := exec.Command(bin, args...)
 		cmd.Env = append(os.Environ(), "KVCACHE_ETCD_CA="+dir+"/ca.crt", "KVCACHE_ETCD_USER="+user,
-			"KVCACHE_ETCD_PASSWORD_FILE="+dir+"/password")
-		cmd.Stdout, cmd.Stderr = log, log
+			"KVCACHE_ETCD_PASSWORD_FILE="+dir+"/password", "KVCACHE_CLUSTER_NAME="+e.cluster.Name)
+		cmd.Stdout, cmd.Stderr = out, out
 		if err := cmd.Start(); err != nil {
 			t.Fatal(err)
+		}
+		log := func() string {
+			text, _ := os.ReadFile(out.Name())
+			return string(text)
 		}
 		t.Cleanup(func() {
 			_ = cmd.Process.Kill()
 			_ = cmd.Wait()
-			if out, err := os.ReadFile(log.Name()); err == nil && t.Failed() {
-				t.Logf("%s:\n%s", user, out)
+			if t.Failed() {
+				t.Logf("%s:\n%s", user, log())
 			}
 		})
+		return log
 	}
-	run("node", node, "--node-id", "n1", "--etcd-endpoints", endpoint, "--advertise-host", "127.0.0.1",
-		"--listen-address", "127.0.0.1", "--grpc-port", "0", "--metrics-port", "0")
+	nodeLog := run("node", node, "--node-id", "n1", "--etcd-endpoints", endpoint, "--advertise-host", "127.0.0.1",
+		"--listen-address", "127.0.0.1", "--grpc-port", "0", "--metrics-port", "0",
+		"--tls-ca", "DIR/ca.crt", "--tls-cert", "DIR/tls.crt", "--tls-key", "DIR/tls.key")
 	run("control-plane", cp, "--etcd-endpoints", endpoint, "--listen", "127.0.0.1:0", "--grpc-listen", "127.0.0.1:0")
 
 	view := func(cli *clientv3.Client) string {
@@ -398,7 +482,40 @@ func TestRealEtcdNodeAndControlPlaneRegister(t *testing.T) {
 		t.Fatal("the node is not in the view")
 		return 0
 	}
+	// The version of the list that the node counts with, from its metrics port.
+	version := regexp.MustCompile(`(?m)^kvcache_identity_list_version (\d+)$`)
+	nodeHas := func(when, want string) {
+		t.Helper()
+		got := ""
+		for end := time.Now().Add(20 * time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+			port := regexp.MustCompile(`listening \(grpc=\d+ metrics=(\d+)`).FindStringSubmatch(nodeLog())
+			if port == nil {
+				continue
+			}
+			resp, err := http.Get("http://127.0.0.1:" + port[1] + "/metrics")
+			if err != nil {
+				continue
+			}
+			text, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if m := version.FindSubmatch(text); m != nil {
+				if got = string(m[1]); got == want {
+					return
+				}
+			}
+		}
+		t.Fatalf("%s: the node has version %q of the list, want %s", when, got, want)
+	}
 	before := wait(as(t, e.cluster, e.secret, ""), 0)
+	nodeHas("before the first list", "0")
 	e.setUp(t)
 	wait(as(t, e.cluster, e.secret, "root"), before)
+
+	l := newListTest(t, listedAs("a", "1", "acme", "x"))
+	l.r.Etcd = &EtcdTenantLists{K8s: e.k8s}
+	l.must()
+	nodeHas("the first list", "1")
+	l.edit("a", func(s *kvcachev1alpha1.KVCacheTenantSpec) { s.AllowedIdentities = nil })
+	l.must()
+	nodeHas("the second list", "2")
 }

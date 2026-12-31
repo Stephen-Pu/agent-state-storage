@@ -4,7 +4,6 @@ package controller
 import (
 	"context"
 	"errors"
-	"reflect"
 	"testing"
 	"time"
 
@@ -14,15 +13,15 @@ import (
 	kvcachev1alpha1 "github.com/Stephen-Pu/kvcache/operator/api/v1alpha1"
 )
 
-// recordingIdentities keeps the last published names. `during` runs while a
+// recordingPublisher keeps the last published quota. `during` runs while a
 // publish is under way.
-type recordingIdentities struct {
-	names  []string
+type recordingPublisher struct {
+	qps    uint32
 	err    error
 	during func()
 }
 
-func (p *recordingIdentities) PublishIdentities(_ context.Context,
+func (p *recordingPublisher) Publish(_ context.Context,
 	_ *kvcachev1alpha1.KVCacheCluster, tenant *kvcachev1alpha1.KVCacheTenant) error {
 	if p.during != nil {
 		p.during()
@@ -30,20 +29,17 @@ func (p *recordingIdentities) PublishIdentities(_ context.Context,
 	if p.err != nil {
 		return p.err
 	}
-	p.names = nil
-	for _, id := range tenant.Spec.AllowedIdentities {
-		p.names = append(p.names, id.CN)
-	}
+	p.qps = tenant.Spec.Quota.QPS
 	return nil
 }
 
 func TestTenantConditionsNameTheirGeneration(t *testing.T) {
 	cluster, tenant := sampleCluster(), sampleTenant("acme", sampleCluster().Name)
 	tenant.Generation = 1
-	tenant.Spec.AllowedIdentities = []kvcachev1alpha1.TenantIdentity{{CN: "a"}}
+	tenant.Spec.Quota.QPS = 1
 	r, cli := newTenantReconciler(t, cluster, tenant)
-	ids := &recordingIdentities{}
-	r.Publisher, r.IdentityPublisher = &fakeTenantPublisher{}, ids
+	pub := &recordingPublisher{}
+	r.Publisher = pub
 
 	live := func() *kvcachev1alpha1.KVCacheTenant {
 		t.Helper()
@@ -70,11 +66,11 @@ func TestTenantConditionsNameTheirGeneration(t *testing.T) {
 			t.Errorf("%s: want %s=%s of generation %d, got %+v", when, typ, status, generation, c)
 		}
 	}
-	all := []string{validatedConditionType, publishedConditionType, identitiesPublishedConditionType}
+	all := []string{validatedConditionType, publishedConditionType}
 
 	reconcileTenant(t, r, tenant)
 	for _, typ := range all {
-		expect("first list", typ, metav1.ConditionTrue, 1)
+		expect("first spec", typ, metav1.ConditionTrue, 1)
 	}
 
 	// So that a new transition time would be seen.
@@ -86,23 +82,21 @@ func TestTenantConditionsNameTheirGeneration(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Another list of the same length: only the generation tells the two apart.
-	edit(func(s *kvcachev1alpha1.KVCacheTenantSpec) {
-		s.AllowedIdentities = []kvcachev1alpha1.TenantIdentity{{CN: "b"}}
-	})
-	before := getCondition(t, cli, tenant.Name, tenant.Namespace, identitiesPublishedConditionType)
-	ids.during = func() {
-		expect("while it is published", identitiesPublishedConditionType, metav1.ConditionTrue, 1)
+	// The conditions read the same: only the generation tells the two apart.
+	edit(func(s *kvcachev1alpha1.KVCacheTenantSpec) { s.Quota.QPS = 2 })
+	before := getCondition(t, cli, tenant.Name, tenant.Namespace, publishedConditionType)
+	pub.during = func() {
+		expect("while it is published", publishedConditionType, metav1.ConditionTrue, 1)
 	}
 	reconcileTenant(t, r, tenant)
-	ids.during = nil
+	pub.during = nil
 	for _, typ := range all {
-		expect("second list", typ, metav1.ConditionTrue, 2)
+		expect("second spec", typ, metav1.ConditionTrue, 2)
 	}
-	if want := []string{"b"}; !reflect.DeepEqual(ids.names, want) {
-		t.Errorf("published %v, want %v", ids.names, want)
+	if pub.qps != 2 {
+		t.Errorf("published %d", pub.qps)
 	}
-	after := getCondition(t, cli, tenant.Name, tenant.Namespace, identitiesPublishedConditionType)
+	after := getCondition(t, cli, tenant.Name, tenant.Namespace, publishedConditionType)
 	if !after.LastTransitionTime.Equal(&before.LastTransitionTime) {
 		t.Errorf("the status did not change, but its transition time did")
 	}
@@ -114,20 +108,20 @@ func TestTenantConditionsNameTheirGeneration(t *testing.T) {
 		t.Errorf("status written again: resourceVersion %s -> %s", version, got)
 	}
 
-	edit(func(s *kvcachev1alpha1.KVCacheTenantSpec) { s.AllowedIdentities = nil })
-	ids.err = errors.New("etcd is away")
+	edit(func(s *kvcachev1alpha1.KVCacheTenantSpec) { s.Quota.QPS = 3 })
+	pub.err = errors.New("etcd is away")
 	reconcileTenant(t, r, tenant)
-	expect("etcd is away", identitiesPublishedConditionType, metav1.ConditionFalse, 3)
-	ids.err = nil
+	expect("etcd is away", publishedConditionType, metav1.ConditionFalse, 3)
+	pub.err = nil
 	reconcileTenant(t, r, tenant)
-	expect("empty list", identitiesPublishedConditionType, metav1.ConditionTrue, 3)
-	if len(ids.names) != 0 {
-		t.Errorf("published %v, want nothing", ids.names)
+	expect("etcd is back", publishedConditionType, metav1.ConditionTrue, 3)
+	if pub.qps != 3 {
+		t.Errorf("published %d", pub.qps)
 	}
 
 	// A spec that is refused is not published: what is in etcd is still generation 3.
 	edit(func(s *kvcachev1alpha1.KVCacheTenantSpec) { s.TenantID = "no" })
 	reconcileTenant(t, r, tenant)
 	expect("refused", validatedConditionType, metav1.ConditionFalse, 4)
-	expect("refused", identitiesPublishedConditionType, metav1.ConditionTrue, 3)
+	expect("refused", publishedConditionType, metav1.ConditionTrue, 3)
 }

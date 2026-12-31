@@ -597,23 +597,24 @@ func queryEtcdNodes(t *testing.T, ns string) []string {
 	return ids
 }
 
-// Phase B8.5 — the producer half of the mTLS identity pipeline (B8.4's
-// EtcdIdentityPublisher) end-to-end against a real apiserver + real etcd.
+// forwardedLists reaches the etcd of every cluster at one address of this host.
+type forwardedLists struct{ endpoint string }
+
+func (f forwardedLists) Open(ctx context.Context, c *kvcachev1alpha1.KVCacheCluster) (controller.TenantListKey, error) {
+	c = c.DeepCopy()
+	c.Spec.ByoEtcd, c.Spec.EtcdEndpoints = true, []string{f.endpoint}
+	return (&controller.EtcdTenantLists{DialTimeout: 5 * time.Second}).Open(ctx, c)
+}
+
+// The list of tenants with a real apiserver and a real etcd.
 //
-// What this proves that the fake-publisher unit tests cannot:
-//   - a real apiserver accepts a KVCacheTenant carrying spec.allowedIdentities
-//     (the handwritten CRD openAPIV3Schema validates, pattern/enum included),
-//   - the REAL clientv3 Put / Get(WithPrefix) / Delete code path inside
-//     PublishIdentities round-trips through etcd's storage layer, and
-//   - the put-all-then-prune contract works: dropping an identity from the
-//     spec deletes its etcd entry (revocation actually revokes).
+// What this proves that the tests with a fake client cannot: the apiserver accepts
+// and keeps a KVCacheTenant with allowedIdentities and dataName, and the list in
+// etcd follows a change of it.
 //
-// The operator manager runs out-of-cluster (on the host), so it can't dial
-// the in-cluster etcd Service DNS that EtcdEndpointsFor returns. We bridge
-// the gap exactly the way an operator would never need to: a `kubectl
-// port-forward` to the etcd pod, then drive the real publisher against a
-// throwaway ByoEtcd cluster pointed at the forwarded local endpoint.
-func TestIdentityPublishRoundTrip(t *testing.T) {
+// The operator runs outside of the cluster here, so it cannot dial the etcd
+// Service. A `kubectl port-forward` to the etcd pod takes its place.
+func TestTenantListRoundTrip(t *testing.T) {
 	c, teardown := setup(t)
 	defer teardown()
 
@@ -626,7 +627,7 @@ func TestIdentityPublishRoundTrip(t *testing.T) {
 	// need the kvstore-node workload here, so this runs without E2E_IMAGE.
 	cluster := sampleCluster(ns)
 	cluster.Spec.NodeReplicas = 1
-	// The publisher reaches it as an etcd that the operator did not make. With
+	// The test reaches it as an etcd that the operator did not make. With
 	// access control: see etcd_access_real_test.go.
 	cluster.Spec.Etcd = &kvcachev1alpha1.EtcdSpec{Replicas: 1, AccessControl: "Disabled"}
 	if err := c.Create(ctx, cluster); err != nil {
@@ -661,6 +662,7 @@ func TestIdentityPublishRoundTrip(t *testing.T) {
 				BandwidthBytesPerSecond: "1Gi",
 			},
 			DefaultPriority: "P1",
+			DataName:        "acme",
 			AllowedIdentities: []kvcachev1alpha1.TenantIdentity{
 				{SpiffeID: "spiffe://e2e.example/tenant/acme", Kind: "tenant"},
 				{CN: "legacy.client"},
@@ -672,74 +674,54 @@ func TestIdentityPublishRoundTrip(t *testing.T) {
 			"(CRD schema bug?): %v", err)
 	}
 
-	// Forward the etcd pod's client port to a local one and point a
-	// throwaway ByoEtcd cluster at it so the real publisher dials a
-	// host-reachable endpoint.
 	localEP, stopPF := portForward(t, ns, "e2e-etcd-0", 2379)
 	defer stopPF()
 
-	pubCluster := cluster.DeepCopy()
-	pubCluster.Spec.ByoEtcd = true
-	pubCluster.Spec.EtcdEndpoints = []string{localEP}
-
-	pub := &controller.EtcdIdentityPublisher{DialTimeout: 5 * time.Second}
-	// Retry: the port-forward may need a moment to accept connections.
-	if err := pollUntil(t, 30*time.Second, func() error {
-		return pub.PublishIdentities(ctx, pubCluster, tenant)
+	r := &controller.TenantListReconciler{Client: c, Etcd: forwardedLists{localEP}}
+	// The list as etcd has it once `ready` says yes. The first tries may fail: the
+	// port-forward needs a moment, and the cache of the client is behind.
+	list := func(ready func(body string) bool) string {
+		t.Helper()
+		body := ""
+		if err := pollUntil(t, 30*time.Second, func() error {
+			if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cluster)}); err != nil {
+				return err
+			}
+			entries := queryEtcdJSON(t, ns, "e2e-etcd-0", "/kvcache/identities/e2e/")
+			if body = entries[controller.TenantListEtcdKey("e2e")]; len(entries) != 1 || !ready(body) {
+				return fmt.Errorf("etcd has %v", entries)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return body
+	}
+	const spiffe = `"spiffe_id":"spiffe://e2e.example/tenant/acme"`
+	body := list(func(b string) bool { return strings.Contains(b, spiffe) })
+	for _, want := range []string{`"cn":"legacy.client"`, `"data":"acme"`, `"tenant":"` + tenant.Spec.TenantID + `"`} {
+		if !strings.Contains(body, want) {
+			t.Errorf("no %s in %s", want, body)
+		}
+	}
+	var record corev1.ConfigMap
+	if err := pollUntil(t, 10*time.Second, func() error {
+		return c.Get(ctx, types.NamespacedName{Namespace: ns, Name: controller.TenantListRecordName("e2e")}, &record)
 	}); err != nil {
-		t.Fatalf("PublishIdentities: %v", err)
+		t.Fatalf("the record: %v", err)
 	}
 
-	prefix := "/kvcache/identities/e2e/" + tenant.Spec.TenantID + "/"
-	entries := queryEtcdJSON(t, ns, "e2e-etcd-0", prefix)
-	if len(entries) != 2 {
-		t.Fatalf("want 2 identity entries under %s, got %d: %v",
-			prefix, len(entries), entries)
-	}
-	sawSpiffe, sawCN := false, false
-	for _, body := range entries {
-		var p struct {
-			SpiffeID string `json:"spiffe_id"`
-			CN       string `json:"cn"`
-			Tenant   string `json:"tenant"`
-			Kind     string `json:"kind"`
+	if err := pollUntil(t, 10*time.Second, func() error {
+		var got kvcachev1alpha1.KVCacheTenant
+		if err := c.Get(ctx, client.ObjectKeyFromObject(tenant), &got); err != nil {
+			return err
 		}
-		if err := json.Unmarshal([]byte(body), &p); err != nil {
-			t.Fatalf("identity body not JSON: %v\n%s", err, body)
-		}
-		if p.Tenant != tenant.Spec.TenantID {
-			t.Errorf("entry tenant = %q, want %q", p.Tenant, tenant.Spec.TenantID)
-		}
-		if p.SpiffeID == "spiffe://e2e.example/tenant/acme" && p.Kind == "tenant" {
-			sawSpiffe = true
-		}
-		if p.CN == "legacy.client" && p.Kind == "tenant" { // empty kind defaults
-			sawCN = true
-		}
+		got.Spec.AllowedIdentities = []kvcachev1alpha1.TenantIdentity{{CN: "legacy.client"}}
+		return c.Update(ctx, &got)
+	}); err != nil {
+		t.Fatal(err)
 	}
-	if !sawSpiffe || !sawCN {
-		t.Errorf("expected both spiffe + cn entries; spiffe=%v cn=%v", sawSpiffe, sawCN)
-	}
-	t.Logf("Phase B8.5 verified: 2 identity entries published under %s", prefix)
-
-	// Prune: re-publish with the SPIFFE identity dropped — its etcd entry
-	// must disappear, proving revocation works.
-	tenant.Spec.AllowedIdentities = []kvcachev1alpha1.TenantIdentity{
-		{CN: "legacy.client"},
-	}
-	if err := pub.PublishIdentities(ctx, pubCluster, tenant); err != nil {
-		t.Fatalf("PublishIdentities (prune): %v", err)
-	}
-	after := queryEtcdJSON(t, ns, "e2e-etcd-0", prefix)
-	if len(after) != 1 {
-		t.Fatalf("after prune: want 1 entry, got %d: %v", len(after), after)
-	}
-	for _, body := range after {
-		if strings.Contains(body, "spiffe://") {
-			t.Errorf("pruned spiffe identity still present: %s", body)
-		}
-	}
-	t.Logf("Phase B8.5 prune verified: spiffe entry revoked, 1 entry remains")
+	list(func(b string) bool { return b != "" && !strings.Contains(b, spiffe) })
 }
 
 // portForward starts a `kubectl port-forward` to pod/<pod>:<remotePort>,

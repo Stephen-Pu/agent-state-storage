@@ -378,25 +378,32 @@ int Run(int argc, char** argv) {
         }
     }
 
-    // What would happen if only `allowedIdentities` counted. Nothing is refused.
+    // What would happen if only the list of tenants counted. Nothing is refused.
     kvcache::node::security::MtlsRegistry                     identities;
-    std::unique_ptr<kvcache::node::cluster::IdentityWatcher>  identity_watcher;
     std::unique_ptr<kvcache::node::security::IdentityCheck>   identity_check;
+    std::unique_ptr<kvcache::node::cluster::IdentityWatcher>  identity_watcher;
     const char* cluster_name = std::getenv("KVCACHE_CLUSTER_NAME");
     if (etcd && cluster_name && *cluster_name &&
         !tls_ca.empty() && !tls_cert.empty() && !tls_key.empty()) {
+        const auto log = [](const std::string& line) {
+            std::fprintf(stderr, "kvstore-node: %s\n", line.c_str());
+        };
+        identity_check = std::make_unique<kvcache::node::security::IdentityCheck>(&identities, log);
         kvcache::node::cluster::IdentityWatcher::Options io;
-        io.prefix        = std::string(kvcache::node::cluster::kIdentitiesPrefix) + cluster_name + "/";
+        io.key     = kvcache::node::cluster::IdentityListKey(cluster_name);
+        io.log     = log;
+        io.changed = [&check = *identity_check, &identities] {
+            check.ListChanged();
+            std::fprintf(stderr, "kvstore-node: identity check: list of tenants, version %llu\n",
+                         static_cast<unsigned long long>(identities.List().version));
+        };
         identity_watcher = std::make_unique<kvcache::node::cluster::IdentityWatcher>(
             *etcd, identities, io);
-        identity_check   = std::make_unique<kvcache::node::security::IdentityCheck>(
-            &identities, [&w = *identity_watcher] { return w.HasRead(); },
-            [](const std::string& line) { std::fprintf(stderr, "kvstore-node: %s\n", line.c_str()); });
         agent_state.SetIdentityCheck(identity_check.get());
         svc.SetIdentityCheck(identity_check.get());
         std::fprintf(stderr,
             "kvstore-node: identity check: comparing requests with %s; nothing is refused\n",
-            io.prefix.c_str());
+            io.key.c_str());
     }
     if (etcd && forward_kv) {
         ring      = std::make_unique<kvcache::node::routing::HrwRing>();

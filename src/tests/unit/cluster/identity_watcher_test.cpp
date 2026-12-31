@@ -1,27 +1,28 @@
 // Phase B8.3 — IdentityWatcher tests.
 //
-// Drives the watcher against a real in-process InMemoryEtcdClient and a
-// real MtlsRegistry: parse-contract checks + end-to-end (Put an identity
-// entry → registry resolves the tenant; Delete → mapping gone). Closes
-// the SPIFFE/table tenant-binding loop with B8.2's ResolveTenant.
+// Drives the watcher against an in-memory etcd and a real MtlsRegistry: what the
+// operator writes is parsed, a change of the list arrives, and nothing else does.
 #include "cluster/identity_watcher.h"
 
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <fstream>
+#include <sstream>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #include "cluster/etcd_client.h"
 #include "flaky_etcd.h"
 #include "security/mtls.h"
 
 using kvcache::node::cluster::FlakyEtcd;
+using kvcache::node::cluster::IdentityListKey;
 using kvcache::node::cluster::IdentityWatcher;
 using kvcache::node::cluster::InMemoryEtcdClient;
-using kvcache::node::cluster::kIdentitiesPrefix;
 using kvcache::node::cluster::kNoLease;
-using kvcache::node::security::CertInfo;
+using kvcache::node::security::IdentityKind;
 using kvcache::node::security::MtlsRegistry;
 
 namespace {
@@ -34,203 +35,199 @@ bool WaitFor(Pred p, std::chrono::milliseconds t = std::chrono::seconds(2)) {
     }
     return p();
 }
-std::string Key(const std::string& id) { return std::string(kIdentitiesPrefix) + "default/" + id; }
-std::string Cn(const std::string& cn, const std::string& tenant) {
-    return R"({"cn":")" + cn + R"(","tenant":")" + tenant + R"("})";
-}
-IdentityWatcher::Options Quick() {
-    IdentityWatcher::Options o;
-    o.retry_period = std::chrono::milliseconds(20);
-    return o;
-}
-// "" if `cn` is not listed, "-" if it is listed without a tenant that is sure.
-std::string TenantOf(const MtlsRegistry& reg, const std::string& cn) {
-    const auto id = reg.Resolve(cn);
-    return !id ? "" : id->tenant.empty() ? "-" : id->tenant;
-}
+
+struct IdentityWatcherTest : ::testing::Test {
+    // A list with one tenant for each pair of a CN and a tenant.
+    static std::string List(int version, std::vector<std::pair<std::string, std::string>> tenants,
+                            int schema = 2) {
+        std::string out = "{\"schema_version\":" + std::to_string(schema) +
+                          ",\"version\":" + std::to_string(version) + ",\"tenants\":[";
+        for (std::size_t i = 0; i < tenants.size(); ++i) {
+            const auto& [cn, tenant] = tenants[i];
+            out += std::string(i ? "," : "") + R"({"tenant":")" + tenant + R"(","data":")" + tenant +
+                   R"(-data","identities":[{"cn":")" + cn + R"(","kind":"tenant"}]})";
+        }
+        return out + "]}";
+    }
+    void Put(const std::string& body, const std::string& key = IdentityListKey("one")) {
+        std::string err;
+        ASSERT_TRUE(etcd.Put(key, body, kNoLease, nullptr, &err)) << err;
+    }
+    // "" if `cn` is not listed, "-" if it is listed without a tenant that is sure.
+    std::string TenantOf(const std::string& cn) const {
+        const auto id = list.Resolve(cn);
+        return !id ? "" : id->tenant.empty() ? "-" : id->tenant;
+    }
+    std::uint64_t Version() const { return list.List().version; }
+
+    FlakyEtcd                etcd;
+    MtlsRegistry             list;
+    std::atomic<int>         news{0};
+    std::vector<std::string> log;
+    IdentityWatcher          w{etcd, list,
+                      {IdentityListKey("one"), std::chrono::milliseconds(20), [this] { ++news; },
+                       [this](const std::string& line) { log.push_back(line); }}};
+};
 }  // namespace
 
-TEST(IdentityParseTest, ParsesSpiffeCnTenantKind) {
-    auto e = IdentityWatcher::ParseEntry(
-        R"({"spiffe_id":"spiffe://td/tenant/acme","cn":"acme.client",
-            "tenant":"acme","kind":"tenant"})");
-    ASSERT_TRUE(e.has_value());
-    EXPECT_EQ(e->spiffe_id, "spiffe://td/tenant/acme");
-    EXPECT_EQ(e->cn, "acme.client");
-    EXPECT_EQ(e->identity.tenant, "acme");
-    EXPECT_EQ(e->identity.kind, kvcache::node::security::IdentityKind::kTenant);
+// The test of the operator writes the same file.
+TEST(IdentityListTest, ReadsWhatTheOperatorWrites) {
+    std::stringstream body;
+    body << std::ifstream(KVCACHE_TENANT_LIST_SAMPLE).rdbuf();
+    const auto l = IdentityWatcher::ParseList(body.str());
+    ASSERT_TRUE(l) << body.str();
+    EXPECT_EQ(l->version, 2u);
+    ASSERT_EQ(l->by_cn.size(), 3u);
+    ASSERT_EQ(l->by_spiffe.size(), 1u);
+    const auto& both = l->by_spiffe.at("spiffe://example.org/tenant/acme");
+    EXPECT_EQ(both.tenant, "11111111111111111111111111111111");
+    EXPECT_EQ(both.data, "acme");
+    EXPECT_EQ(both.kind, IdentityKind::kAdmin);
+    EXPECT_EQ(l->by_cn.at("both").data, "acme");
+    EXPECT_EQ(l->by_cn.at("x").kind, IdentityKind::kTenant);
+    EXPECT_EQ(l->by_cn.at("y").data, "22222222222222222222222222222222");
 }
 
-TEST(IdentityParseTest, RejectsEntryWithNeitherSpiffeNorCn) {
-    EXPECT_FALSE(IdentityWatcher::ParseEntry(R"({"tenant":"acme"})").has_value());
-    EXPECT_FALSE(IdentityWatcher::ParseEntry("{garbage").has_value());
-    EXPECT_FALSE(IdentityWatcher::ParseEntry("[1,2]").has_value());  // not object
+// A list that is only half understood would refuse, or admit, somebody by mistake.
+TEST(IdentityListTest, TakesAListAsAWholeOrNotAtAll) {
+    const auto with = [](const std::string& tenant) {
+        return R"({"schema_version":2,"version":1,"tenants":[)" + tenant + "]}";
+    };
+    const std::string good = R"({"tenant":"t","data":"d","identities":[{"cn":"x"}]})";
+    EXPECT_TRUE(IdentityWatcher::ParseList(with(good)));
+    EXPECT_TRUE(IdentityWatcher::ParseList(with("")));
+    for (const std::string& bad : {
+             std::string(""), std::string("{"), std::string("[]"), std::string("{}"),
+             std::string(R"({"schema_version":3,"version":1,"tenants":[]})"),
+             std::string(R"({"schema_version":2,"version":0,"tenants":[]})"),
+             std::string(R"({"schema_version":2,"version":-1,"tenants":[]})"),
+             std::string(R"({"schema_version":2,"version":"1","tenants":[]})"),
+             std::string(R"({"schema_version":2,"version":1})"),
+             std::string(R"({"schema_version":2,"version":1,"tenants":{}})"),
+             with("1"), with(good + ",{}"),
+             with(R"({"tenant":"","data":"d","identities":[]})"),
+             with(R"({"tenant":"t","data":"","identities":[]})"),
+             with(R"({"tenant":"t","identities":[]})"),
+             with(R"({"tenant":"t","data":"d"})"),
+             with(R"({"tenant":"t","data":"d","identities":[{}]})"),
+             with(R"({"tenant":"t","data":"d","identities":[{"cn":1}]})"),
+             with(R"({"tenant":"t","data":"d","identities":["x"]})")}) {
+        EXPECT_FALSE(IdentityWatcher::ParseList(bad)) << bad;
+    }
 }
 
-TEST(IdentityWatcherTest, SeedsRegistryFromExistingEntries) {
-    InMemoryEtcdClient etcd;
+// The operator lists nobody twice. If it happens, the node cannot tell who is meant.
+TEST(IdentityListTest, AnIdentityOfTwoTenantsHasNone) {
+    const auto l = IdentityWatcher::ParseList(R"({"schema_version":2,"version":1,"tenants":[
+        {"tenant":"a","data":"a","identities":[{"cn":"x"},{"cn":"x"},{"cn":"y"},{"spiffe_id":"spiffe://d/x"}]},
+        {"tenant":"b","data":"b","identities":[{"cn":"y"},{"spiffe_id":"spiffe://d/x"}]}]})");
+    ASSERT_TRUE(l);
+    EXPECT_EQ(l->by_cn.at("x").tenant, "a");
+    EXPECT_EQ(l->by_cn.at("y").tenant, "");
+    EXPECT_EQ(l->by_spiffe.at("spiffe://d/x").tenant, "");
+}
+
+TEST_F(IdentityWatcherTest, FollowsTheList) {
+    Put(List(1, {{"x", "a"}}));
+    EXPECT_TRUE(w.Start());
+    EXPECT_EQ(TenantOf("x"), "a");
+    EXPECT_EQ(list.Resolve("x")->data, "a-data");
+    EXPECT_EQ(Version(), 1u);
+    EXPECT_EQ(news, 1);
+
+    Put(List(2, {{"y", "a"}}));
+    EXPECT_TRUE(WaitFor([&] { return news == 2; }));
+    EXPECT_EQ(TenantOf("x"), "");
+    EXPECT_EQ(TenantOf("y"), "a");
+    EXPECT_EQ(Version(), 2u);
+
+    Put(List(3, {}));
+    EXPECT_TRUE(WaitFor([&] { return Version() == 3; }));
+    EXPECT_EQ(TenantOf("y"), "");
+}
+
+// "Nobody is listed" would refuse everybody. "There is no list" says nothing.
+TEST_F(IdentityWatcherTest, NoListIsNotAnEmptyOne) {
+    EXPECT_TRUE(w.Start());
+    EXPECT_EQ(Version(), 0u);
+    EXPECT_EQ(news, 0);
+    Put(List(1, {}));
+    EXPECT_TRUE(WaitFor([&] { return Version() == 1; }));
+
+    // An etcd that is replaced is empty for a while.
+    Put(List(2, {{"x", "a"}}));
+    EXPECT_TRUE(WaitFor([&] { return Version() == 2; }));
     std::string err;
-    ASSERT_TRUE(etcd.Put(Key("acme"),
-        R"({"spiffe_id":"spiffe://td/node/n1","tenant":"acme"})",
-        kNoLease, nullptr, &err)) << err;
-
-    MtlsRegistry reg;
-    IdentityWatcher w(etcd, reg);
-    ASSERT_TRUE(w.Start());
-
-    // The table now resolves the spiffe id to tenant "acme".
-    CertInfo cert;
-    cert.spiffe_id = "spiffe://td/node/n1";  // no /tenant/ seg → must come from table
-    auto t = MtlsRegistry::ResolveTenant(cert, &reg);
-    ASSERT_TRUE(t.has_value());
-    EXPECT_EQ(*t, "acme");
+    ASSERT_TRUE(etcd.Delete(IdentityListKey("one"), &err)) << err;
+    Put("x", IdentityListKey("one") + "-of-another");  // so that the deletion is through
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_EQ(TenantOf("x"), "a");
 }
 
-TEST(IdentityWatcherTest, LivePutAndDelete) {
-    InMemoryEtcdClient etcd;
-    MtlsRegistry reg;
-    IdentityWatcher w(etcd, reg);
-    ASSERT_TRUE(w.Start());
-    EXPECT_EQ(reg.SpiffeSize(), 0u);
-
-    // Put → mapping appears.
-    std::string err;
-    ASSERT_TRUE(etcd.Put(Key("acme"),
-        R"({"spiffe_id":"spiffe://td/node/n1","tenant":"acme"})",
-        kNoLease, nullptr, &err)) << err;
-    EXPECT_TRUE(WaitFor([&] { return reg.SpiffeSize() == 1u; }));
-    EXPECT_TRUE(reg.ResolveBySpiffe("spiffe://td/node/n1").has_value());
-
-    // Delete → mapping removed.
-    ASSERT_TRUE(etcd.Delete(Key("acme"), &err)) << err;
-    EXPECT_TRUE(WaitFor([&] { return reg.SpiffeSize() == 0u; }));
+// The counts start again with each list, so the same one must not count as new.
+TEST_F(IdentityWatcherTest, TheSameListAgainIsNoNews) {
+    Put(List(1, {{"x", "a"}}));
+    EXPECT_TRUE(w.Start());
+    int reads       = 0;
+    etcd.after_read = [&](const std::string&) { ++reads; };
+    Put(List(1, {{"x", "a"}}));
+    Put(List(1, {{"x", "a"}}));
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    w.Stop();
+    EXPECT_GT(reads, 0);
+    EXPECT_EQ(news, 1);
 }
 
-TEST(IdentityWatcherTest, CnOnlyEntryPopulatesCnTable) {
-    InMemoryEtcdClient etcd;
-    std::string err;
-    ASSERT_TRUE(etcd.Put(Key("legacy"),
-        R"({"cn":"legacy.client","tenant":"legacy-tenant"})",
-        kNoLease, nullptr, &err)) << err;
-    MtlsRegistry reg;
-    IdentityWatcher w(etcd, reg);
-    ASSERT_TRUE(w.Start());
-
-    // ResolveCert via CN table → Identity with tenant; ResolveTenant
-    // returns it (table path).
-    CertInfo cert;
-    cert.cn = "legacy.client";
-    auto t = MtlsRegistry::ResolveTenant(cert, &reg);
-    ASSERT_TRUE(t.has_value());
-    EXPECT_EQ(*t, "legacy-tenant");
-}
-
-TEST(IdentityWatcherTest, StartFailSafeKeepsExistingOnNoEntries) {
-    // No entries → Start succeeds with an empty seed; registry stays empty
-    // (not an error). A subsequent ResolveTenant with no cert identity is
-    // nullopt.
-    InMemoryEtcdClient etcd;
-    MtlsRegistry reg;
-    IdentityWatcher w(etcd, reg);
-    ASSERT_TRUE(w.Start());
-    EXPECT_EQ(reg.SpiffeSize(), 0u);
+TEST_F(IdentityWatcherTest, KeepsTheLastListItUnderstood) {
+    Put(List(1, {{"x", "a"}}));
+    EXPECT_TRUE(w.Start());
+    Put(List(2, {}, /*schema=*/3));
+    Put(List(3, {{"y", "a"}}));
+    EXPECT_TRUE(WaitFor([&] { return Version() == 3; }));
+    Put("garbage");
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    w.Stop();
+    EXPECT_EQ(TenantOf("y"), "a");
+    ASSERT_FALSE(log.empty());
+    EXPECT_NE(log.back().find("cannot read the list"), std::string::npos) << log.back();
 }
 
 // An identity that is taken off the list while the node starts must not stay.
-TEST(IdentityWatcherTest, SeesAChangeRightAfterTheFirstRead) {
-    FlakyEtcd   etcd;
-    std::string err;
-    ASSERT_TRUE(etcd.Put(Key("a/x"), Cn("x", "a"), kNoLease, nullptr, &err)) << err;
+TEST_F(IdentityWatcherTest, SeesAChangeRightAfterTheFirstRead) {
+    Put(List(1, {{"x", "a"}}));
     bool first      = true;
     etcd.after_read = [&](const std::string&) {
-        if (std::exchange(first, false)) etcd.real.Delete(Key("a/x"), &err);
+        std::string err;
+        if (std::exchange(first, false)) {
+            etcd.real.Put(IdentityListKey("one"), List(2, {}), kNoLease, nullptr, &err);
+        }
     };
-    MtlsRegistry    reg;
-    IdentityWatcher w(etcd, reg, Quick());
     ASSERT_TRUE(w.Start());
-    EXPECT_TRUE(WaitFor([&] { return TenantOf(reg, "x").empty(); }));
+    EXPECT_TRUE(WaitFor([&] { return TenantOf("x").empty(); }));
 }
 
-TEST(IdentityWatcherTest, ReadsLaterWhatEtcdDoesNotReturnNow) {
-    FlakyEtcd   etcd;
-    std::string err;
-    ASSERT_TRUE(etcd.Put(Key("a/x"), Cn("x", "a"), kNoLease, nullptr, &err)) << err;
+TEST_F(IdentityWatcherTest, ReadsLaterWhatEtcdDoesNotReturnNow) {
+    Put(List(1, {{"x", "a"}}));
     etcd.refuse_reads = 2;
-    MtlsRegistry    reg;
-    IdentityWatcher w(etcd, reg, Quick());
     EXPECT_FALSE(w.Start());
-    EXPECT_TRUE(WaitFor([&] { return w.HasRead(); }));
-    EXPECT_EQ(TenantOf(reg, "x"), "a");
+    EXPECT_TRUE(WaitFor([&] { return Version() == 1; }));
+    EXPECT_EQ(TenantOf("x"), "a");
 }
 
-TEST(IdentityWatcherTest, KeepsTheListWhileEtcdIsAway) {
-    FlakyEtcd   etcd;
-    std::string err;
-    ASSERT_TRUE(etcd.Put(Key("a/x"), Cn("x", "a"), kNoLease, nullptr, &err)) << err;
-    MtlsRegistry    reg;
-    IdentityWatcher w(etcd, reg, Quick());
+TEST_F(IdentityWatcherTest, KeepsTheListWhileEtcdIsAway) {
+    Put(List(1, {{"x", "a"}}));
     ASSERT_TRUE(w.Start());
     etcd.refuse_reads = 3;
-    ASSERT_TRUE(etcd.Put(Key("a/y"), Cn("y", "a"), kNoLease, nullptr, &err)) << err;
+    Put(List(2, {{"x", "a"}, {"y", "b"}}));
     EXPECT_TRUE(WaitFor([&] {
-        EXPECT_EQ(TenantOf(reg, "x"), "a");
-        return TenantOf(reg, "y") == "a";
+        EXPECT_EQ(TenantOf("x"), "a");
+        return TenantOf("y") == "b";
     }));
 }
 
-// The old tenant's entry may go after the new one's has come.
-TEST(IdentityWatcherTest, LateCleanUpLeavesTheNewTenantAlone) {
-    InMemoryEtcdClient etcd;
-    std::string        err;
-    ASSERT_TRUE(etcd.Put(Key("a/x"), Cn("x", "a"), kNoLease, nullptr, &err)) << err;
-    MtlsRegistry    reg;
-    IdentityWatcher w(etcd, reg, Quick());
-    ASSERT_TRUE(w.Start());
-    EXPECT_EQ(TenantOf(reg, "x"), "a");
-
-    ASSERT_TRUE(etcd.Put(Key("b/x"), Cn("x", "b"), kNoLease, nullptr, &err)) << err;
-    // Listed for both: the node cannot tell which one is meant.
-    EXPECT_TRUE(WaitFor([&] { return TenantOf(reg, "x") == "-"; }));
-
-    ASSERT_TRUE(etcd.Delete(Key("a/x"), &err)) << err;
-    EXPECT_TRUE(WaitFor([&] { return TenantOf(reg, "x") == "b"; }));
-}
-
-TEST(IdentityWatcherTest, ListedTwiceForOneTenantIsNoConflict) {
-    InMemoryEtcdClient etcd;
-    std::string        err;
-    ASSERT_TRUE(etcd.Put(Key("a/1"), Cn("x", "a"), kNoLease, nullptr, &err)) << err;
-    ASSERT_TRUE(etcd.Put(Key("a/2"), Cn("x", "a"), kNoLease, nullptr, &err)) << err;
-    MtlsRegistry    reg;
-    IdentityWatcher w(etcd, reg, Quick());
-    ASSERT_TRUE(w.Start());
-    EXPECT_EQ(TenantOf(reg, "x"), "a");
-}
-
-TEST(IdentityWatcherTest, AnEntryThatChangesDropsItsOldIdentity) {
-    InMemoryEtcdClient etcd;
-    std::string        err;
-    ASSERT_TRUE(etcd.Put(Key("a/1"), Cn("old", "a"), kNoLease, nullptr, &err)) << err;
-    MtlsRegistry    reg;
-    IdentityWatcher w(etcd, reg, Quick());
-    ASSERT_TRUE(w.Start());
-    ASSERT_TRUE(etcd.Put(Key("a/1"), Cn("new", "a"), kNoLease, nullptr, &err)) << err;
-    EXPECT_TRUE(WaitFor([&] { return TenantOf(reg, "new") == "a"; }));
-    EXPECT_EQ(TenantOf(reg, "old"), "");
-}
-
-TEST(IdentityWatcherTest, ReadsOnlyItsOwnCluster) {
-    InMemoryEtcdClient etcd;
-    std::string        err;
-    ASSERT_TRUE(etcd.Put(std::string(kIdentitiesPrefix) + "one/a/x", Cn("x", "a"), kNoLease,
-                         nullptr, &err)) << err;
-    ASSERT_TRUE(etcd.Put(std::string(kIdentitiesPrefix) + "one-more/b/y", Cn("y", "b"), kNoLease,
-                         nullptr, &err)) << err;
-    MtlsRegistry reg;
-    auto         o = Quick();
-    o.prefix       = std::string(kIdentitiesPrefix) + "one/";
-    IdentityWatcher w(etcd, reg, o);
-    ASSERT_TRUE(w.Start());
-    EXPECT_EQ(TenantOf(reg, "x"), "a");
-    EXPECT_EQ(TenantOf(reg, "y"), "");
+TEST_F(IdentityWatcherTest, ReadsOnlyItsOwnCluster) {
+    Put(List(1, {{"y", "b"}}), IdentityListKey("one-more"));
+    Put(List(1, {{"z", "c"}}), IdentityListKey("on"));
+    EXPECT_TRUE(w.Start());
+    EXPECT_EQ(Version(), 0u);
 }

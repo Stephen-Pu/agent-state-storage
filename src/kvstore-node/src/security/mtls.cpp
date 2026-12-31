@@ -78,10 +78,17 @@ std::size_t MtlsRegistry::SpiffeSize() const noexcept {
 }
 
 void MtlsRegistry::Replace(std::unordered_map<std::string, Identity> by_cn,
-                           std::unordered_map<std::string, Identity> by_spiffe) {
+                           std::unordered_map<std::string, Identity> by_spiffe,
+                           std::uint64_t version) {
     std::lock_guard lk(mu_);
     by_cn_.swap(by_cn);
     by_spiffe_.swap(by_spiffe);
+    list_ = {list_.replaced + 1, version};
+}
+
+MtlsRegistry::ListVersion MtlsRegistry::List() const {
+    std::lock_guard lk(mu_);
+    return list_;
 }
 
 void MtlsRegistry::SetRequiredTrustDomain(std::string trust_domain) {
@@ -115,12 +122,13 @@ std::optional<MtlsRegistry::SpiffeId> MtlsRegistry::ParseSpiffeId(
     return out;
 }
 
-std::optional<Identity> MtlsRegistry::ResolveCert(const CertInfo& cert) const {
+std::optional<Identity> MtlsRegistry::ResolveCert(const CertInfo& cert, ListVersion* from) const {
+    std::lock_guard lk(mu_);
+    if (from) *from = list_;
     // SPIFFE-first. Only consult the SPIFFE map when the cert carries a
     // well-formed id that passes the (optional) trust-domain check.
     if (cert.spiffe_id.has_value()) {
         if (auto parsed = ParseSpiffeId(*cert.spiffe_id)) {
-            std::lock_guard lk(mu_);
             if (!required_trust_domain_.empty() &&
                 parsed->trust_domain != required_trust_domain_) {
                 // Foreign trust domain → SPIFFE path refuses. Do NOT fall
@@ -137,7 +145,6 @@ std::optional<Identity> MtlsRegistry::ResolveCert(const CertInfo& cert) const {
         // Malformed spiffe id → ignore it, try CN.
     }
     if (!cert.cn.empty()) {
-        std::lock_guard lk(mu_);
         auto it = by_cn_.find(cert.cn);
         if (it != by_cn_.end()) return it->second;
     }

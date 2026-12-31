@@ -22,6 +22,7 @@ Each `KVCacheCluster` drives a four-resource desired-state tree:
 | `StatefulSet` | `<cluster>-nodes` | `kvstore-node` replicas; per-pod PVC for agent session state, and one more when the NVMe tier is configured |
 | `Service` (headless) | `<cluster>-etcd` | etcd client + peer ports — emitted unless `byoEtcd: true` |
 | `StatefulSet` | `<cluster>-etcd` | 3-replica in-cluster etcd peer group; per-pod PVC for `/var/lib/etcd` |
+| `ConfigMap` | `<cluster>-tenants` | which tenant owns which data; stays when the cluster is deleted, see [Whose data it is](#whose-data-it-is) |
 | `Secret` | `<cluster>-etcd-access` | certificates of etcd and the passwords of its users; see [Access control in etcd](#access-control-in-etcd) |
 | `Service` (headless) | `<cluster>-cp` | control-plane gRPC (7101) and HTTP (7100: `/readyz`, `/metrics`) ports |
 | `StatefulSet` | `<cluster>-cp` | 3-replica control-plane, leader-elected through etcd; only with `spec.controlPlane.image` |
@@ -37,49 +38,88 @@ deleted cluster with the same name, is left as it is (`NotOwned`). `Ready` is
 only about the nodes. The control plane does not use the mounted certificate yet:
 its gRPC port is plaintext and accepts any caller.
 
-A second controller reconciles `KVCacheTenant` CRs: it validates the
+Two more controllers reconcile `KVCacheTenant` CRs. The first one validates the
 spec (`tenantID` hex, parseable quota quantities, allowed
 `defaultPriority`, parent `clusterRef` in the same namespace) and
-publishes the validated entry to `/kvcache/tenants/<cluster>/<tenant_id>`
-in the per-cluster etcd, and `allowedIdentities` to
-`/kvcache/identities/<cluster>/<tenant_id>/`. The conditions `Validated`,
-`Published` and `IdentitiesPublished` land on `.status.conditions`. Compare their
-`observedGeneration` with `.metadata.generation`: only when they are equal is the
-condition about the current spec.
+publishes the quota to `/kvcache/tenants/<cluster>/<tenant_id>`
+in the per-cluster etcd. The second one writes [one list of all
+tenants](#whose-data-it-is), with their data and their identities, to
+`/kvcache/identities/<cluster>/list`. The conditions `Validated`, `Published`
+(the quota), `DataBound` and `IdentitiesPublished` land on `.status.conditions`.
+Compare their `observedGeneration` with `.metadata.generation`: only when they are
+equal is the condition about the current spec.
 
-**Published does not mean enforced.** No quota, no priority and no
+**Published does not mean enforced.** No quota, no priority, no `dataName` and no
 `allowedIdentities` of a `KVCacheTenant` has an effect on what the nodes or the
 control plane do. A node with mTLS takes the tenant of the agent session
 API from the client certificate (SPIFFE path, else CN): any certificate that the
-cluster's CA signed is accepted as the tenant it names. Deleting a `KVCacheTenant` leaves its entries in
-etcd, and `deletionPending` erases nothing.
+cluster's CA signed is accepted as the tenant it names. Deleting a `KVCacheTenant`
+leaves its quota in etcd, and `deletionPending` erases nothing.
+
+### Whose data it is
+
+Nodes store data under the name in the client certificate, for example `acme`. A
+`tenantID` has 32 hex digits. `dataName` connects the two, and no data is moved:
+
+```yaml
+spec:
+  clusterRef: demo
+  tenantID: 0123456789abcdef0123456789abcdef
+  dataName: acme            # the data that clients with this name in the certificate have today
+  allowedIdentities:
+    - cn: acme
+```
+
+Without `dataName`, a new tenant is bound to data with its `tenantID` as the name.
+Taking the field out again changes nothing. The operator does not know which data the
+nodes have: a name that no tenant has yet goes to the first one that asks for it.
+
+- **A tenant ID, a name of data and an identity each belong to one tenant.** A later
+  `KVCacheTenant` that asks for one of them does not get it, and the first one keeps
+  it. If two new ones ask for the same, neither gets it. `DataBound` and
+  `IdentitiesPublished` turn `False` and name the other tenant. For an identity, only
+  that entry is left out.
+- **To move an identity**, take it out of one tenant and add it to the other. The
+  list passes through a version in which nobody has it.
+- **A deleted tenant leaves the list at once; its data stays reserved.** A new
+  `KVCacheTenant` with the same name, or the same one from a backup, has another
+  `metadata.uid` and does not get the data by itself. `DataBound` shows the UID to
+  confirm it with: `spec.takeoverDataFrom`.
+- **A spec that is not valid changes nothing.** The list keeps what the last valid one
+  asked for.
+
+The list has a version that goes up with each change. The operator keeps it in the
+ConfigMap `<cluster>-tenants` and copies it to etcd. The ConfigMap stays when the
+`KVCacheCluster` is deleted, like the volumes with the sessions: it says whose they
+are. Keep the two together, and delete them together. If it cannot be read, the operator changes nothing and
+`IdentitiesPublished` says why.
+
+Update the operator and the nodes together. An older node does not understand this
+list and counts every request as `refused`. A newer node without a newer operator
+counts `not_read`.
 
 ### What would change if the list counted
 
-A node compares each request with `allowedIdentities` and refuses nothing. The
-counter `kvcache_identity_check_total` on its metrics port says what would happen
-if only the list counted. It has the label `api` (`session` or `kv`) and:
+A node compares each request with the list and refuses nothing.
+`kvcache_identity_check_requests` on its metrics port says what would happen if only
+the list counted. It has the label `api` (`session` or `kv`) and:
 
 | `result` | Meaning |
 |---|---|
 | `same` | Nothing would change |
-| `refused` | The identity is not listed, is listed for several tenants, or for another one than the request names |
-| `other_data` | The request would be served, but with the data of another tenant. **The client would get no error.** This happens when it names no tenant, and its certificate has another name than the `tenantID` that lists it |
-| `not_read` | The node has not read the list from etcd yet |
+| `refused` | The identity is not listed, or the request names neither the `tenantID` nor the `dataName` of its tenant |
+| `other_data` | The request would be served, but with other data. **The client would get no error.** The `dataName` is missing or wrong, or the request names the `tenantID` while the data has another name |
+| `not_read` | The node has not read a list from etcd yet |
 
-The log of the node says once for each difference which identity it is about
-(`identity check`). Two things to know when you read the numbers:
+**The numbers belong to one list.** They start again at 0 when another version
+arrives. `kvcache_identity_list_version` says which one they are about. The log of the
+node says once for each list and difference which identity it is about (`identity
+check`).
 
-- A `tenantID` has 32 hex digits, and data is stored today under the name in the
-  certificate. So a listed identity counts as `refused` or `other_data` unless its
-  certificate carries the `tenantID`. A way to connect the two names is planned.
-- Zero differences can also mean that nobody called, or that no request was compared
-  (`not_read`). Only `same` says that a request was compared and nothing would
-  change. The counter does not tell tenants apart, so it cannot show that each of
-  them called. For cached KV only `Lookup` and `Reserve` count, on the node that the
-  client calls.
-
-An identity stays on the list after its `KVCacheTenant` is deleted.
+Zero differences can also mean that nobody called, or that no request was compared
+(`not_read`). Only `same` says that a request was compared and nothing would change.
+The numbers do not tell tenants apart, so they cannot show that each of them called.
+For cached KV only `Lookup` and `Reserve` count, on the node that the client calls.
 
 Membership status (`.status.nodesActive` etc.) is sourced from the
 in-cluster etcd's `/nodes/` prefix when reachable; the operator falls

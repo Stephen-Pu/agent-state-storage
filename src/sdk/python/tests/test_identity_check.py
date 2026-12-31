@@ -1,4 +1,4 @@
-"""A node compares each request with the identities in etcd, and refuses nothing."""
+"""A node compares each request with the list of tenants in etcd, and refuses nothing."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ import pytest
 from agent_state_storage import Client, TlsConfig
 from conftest import _node_binary
 
-PREFIX = "/kvcache/identities/demo/"
+LIST = "/kvcache/identities/demo/list"
 
 
 @pytest.fixture
@@ -95,8 +95,13 @@ def test_compares_and_refuses_nothing(etcd, certs):
     binary = _node_binary()
     if binary is None:
         pytest.skip("kvstore-node binary not built (set KVSTORE_NODE_BIN)")
-    entry = {"cn": "acme", "tenant": "acme"}
-    other_cluster = {"/kvcache/identities/demo-2/t/acme": entry}
+
+    def a_list(version, *tenants):
+        return {"schema_version": 2, "namespace": "ns", "version": version, "retired": [],
+                "tenants": [{"tenant": t, "data": data, "uid": "u", "name": "n",
+                             "identities": [{"cn": "acme", "kind": "tenant"}]} for t, data in tenants]}
+
+    other_cluster = {"/kvcache/identities/demo-2/list": a_list(9, ("0af", "acme"))}
     etcd.up = False
     etcd.hold(other_cluster)
     log = certs / "log"
@@ -111,34 +116,50 @@ def test_compares_and_refuses_nothing(etcd, certs):
     try:
         ports = _wait(lambda: re.search(r"listening \(grpc=(\d+) metrics=(\d+)", log.read_text()))
 
-        def counts():
+        def metric(pattern):
             text = urllib.request.urlopen(f"http://127.0.0.1:{ports[2]}/metrics").read().decode()
-            found = re.findall(
-                r'kvcache_identity_check_total\{api="session",result="(\w+)"\} (\d+)', text)
-            return {result: int(n) for result, n in found}
+            return re.findall(pattern, text, re.M)
+
+        def counts():
+            found = metric(r'^kvcache_identity_check_requests{api="session",result="(\w+)"} (\d+)$')
+            return {result: int(n) for result, n in found if n != "0"}
+
+        def version():
+            return int(metric(r"^kvcache_identity_list_version (\d+)$")[0])
 
         tls = TlsConfig(*((certs / f).read_bytes() for f in ("ca.crt", "acme.crt", "acme.key")))
         with Client(f"localhost:{ports[1]}", tls=tls) as client:
-            def result_of_a_request():
-                before = counts()
-                client.append_items("s", [b"x"])
-                after = counts()
-                return [r for r in after if after[r] != before.get(r, 0)]
+            requests = 0
 
-            assert result_of_a_request() == ["not_read"]
+            def two_requests_are(result):
+                nonlocal requests
+                for _ in range(2):
+                    client.append_items("s", [b"x"])
+                    requests += 1
+                assert counts() == {result: 2}  # so the numbers start again with each list
+
+            def publish(*args):
+                etcd.hold({**other_cluster, LIST: a_list(*args)})
+                _wait(lambda: version() == args[0])
+
+            assert version() == 0
+            two_requests_are("not_read")
             etcd.up = True
-            _wait(lambda: result_of_a_request() == ["refused"])
+            time.sleep(1.5)  # the list of another cluster is not ours
+            assert version() == 0 and counts() == {"not_read": 2}
+
+            publish(1)
+            two_requests_are("refused")
             assert "CN 'acme' would be refused: it is not on the list" in log.read_text()
-
-            etcd.hold({**other_cluster, PREFIX + "t/acme": entry})
-            _wait(lambda: result_of_a_request() == ["same"])
-            etcd.hold({**other_cluster, PREFIX + "t/acme": {**entry, "tenant": "0123"}})
-            _wait(lambda: result_of_a_request() == ["other_data"])
-            etcd.hold(other_cluster)
-            _wait(lambda: result_of_a_request() == ["refused"])
-
-            assert len(client.get_items("s")) == sum(counts().values()) - 1  # this read
-        assert log.read_text().count("identity check") == 3  # two differences, and that it compares
+            publish(2, ("0af", "acme"))  # the old data, bound to the tenant
+            two_requests_are("same")
+            publish(3, ("0af", "0af"))
+            two_requests_are("other_data")
+            assert "CN 'acme' would get the data '0af' of tenant '0af'" in log.read_text()
+            etcd.hold(other_cluster)  # an etcd that was replaced says nothing yet
+            time.sleep(1.5)
+            assert version() == 3
+            assert len(client.get_items("s")) == requests  # nothing was refused
         node.terminate()
         assert node.wait(timeout=10) == 0
     finally:

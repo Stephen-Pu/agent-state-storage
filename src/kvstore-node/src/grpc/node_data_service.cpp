@@ -561,8 +561,8 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
         }
     }
     if (identity_check_ && !already_forwarded) {
-        identity_check_->Record("kv", ClientCertInfo(context), request->tenant_id(),
-                                request->tenant_id());
+        identity_check_->Record(security::IdentityCheck::Api::kKv, ClientCertInfo(context),
+                                request->tenant_id(), request->tenant_id());
     }
     if (ring_ && !already_forwarded && !self_node_id_.empty()) {
         // Token vector is read repeatedly; pack as bytes once.
@@ -745,8 +745,8 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
     if (identity_check_ && !already_forwarded) {
         // A longer one than 16 bytes is wrong, whatever follows.
         const std::string named = Hex(request->locator().tenant_id().substr(0, 17));
-        identity_check_->Record("kv", ClientCertInfo(context), named, named,
-                                [](const std::string& tenant) {
+        identity_check_->Record(security::IdentityCheck::Api::kKv, ClientCertInfo(context), named,
+                                named, [](const std::string& tenant) {
             uint8_t hash[SHA_DIGEST_LENGTH];
             SHA1(reinterpret_cast<const uint8_t*>(tenant.data()), tenant.size(), hash);
             return Hex({reinterpret_cast<const char*>(hash), 16});

@@ -67,13 +67,18 @@ func main() {
 	if err := (&controller.KVCacheTenantReconciler{
 		Client: mgr.GetClient(),
 		Scheme: mgr.GetScheme(),
-		// Production etcd publishers: validated quota (H-4) + the mTLS
-		// identity allow-list (B8.4). Both dial the per-cluster etcd
-		// discovered from the parent KVCacheCluster.
-		Publisher:         &controller.EtcdTenantPublisher{K8s: mgr.GetClient()},
-		IdentityPublisher: &controller.EtcdIdentityPublisher{K8s: mgr.GetClient()},
+		// It dials the etcd that belongs to the parent KVCacheCluster.
+		Publisher: &controller.EtcdTenantPublisher{K8s: mgr.GetClient()},
 	}).SetupWithManager(mgr); err != nil {
 		setupExit("unable to set up KVCacheTenant controller", err)
+	}
+
+	if err := (&controller.TenantListReconciler{
+		Client:    mgr.GetClient(),
+		APIReader: mgr.GetAPIReader(),
+		Etcd:      &controller.EtcdTenantLists{K8s: mgr.GetClient()},
+	}).SetupWithManager(mgr); err != nil {
+		setupExit("unable to set up the controller for the list of tenants", err)
 	}
 
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {

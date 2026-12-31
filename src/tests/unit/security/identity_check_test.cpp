@@ -3,7 +3,10 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <cstdint>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "metrics.h"
@@ -24,36 +27,40 @@ CertInfo Cert(const std::string& cn, const std::string& spiffe = "") {
 }
 
 struct IdentityCheckTest : ::testing::Test {
-    void SetUp() override {
-        Identity id;
-        id.tenant = "acme";
-        list.UpsertMapping("acme", id);
-        list.UpsertSpiffeMapping("spiffe://td/tenant/acme", id);
-        id.tenant = "0123";
-        list.UpsertMapping("beta", id);
-        id.tenant = "";
-        list.UpsertMapping("both", id);
+    void SetUp() override { NewList(1); }
+    void NewList(std::uint64_t version) {
+        const auto of = [](const std::string& tenant, const std::string& data) {
+            Identity id;
+            id.tenant = tenant;
+            id.data   = data;
+            return id;
+        };
+        list.Replace({{"acme", of("0af", "acme")},   // an old name, bound to its tenant
+                      {"0b1", of("0b1", "0b1")},     // called like its tenant
+                      {"beta", of("0c2", "0c2")},    // not bound yet
+                      {"both", of("", "")}},
+                     {{"spiffe://td/tenant/acme", of("0af", "acme")}}, version);
     }
-    bool                     read = true;
     MtlsRegistry             list;
     std::vector<std::string> log;
-    IdentityCheck            check{&list, [this] { return read; },
-                        [this](const std::string& line) { log.push_back(line); }};
+    IdentityCheck            check{&list, [this](const std::string& line) { log.push_back(line); }};
 };
 
-double Count(const std::string& api, const std::string& result) {
+double Metric(const std::string& name) {
     std::string out;
     kvcache::metrics::Registry::Default().Scrape(out);
-    const std::string name = "kvcache_identity_check_total{api=\"" + api + "\",result=\"" + result + "\"} ";
-    const auto        at   = out.find(name);
-    return at == std::string::npos ? 0 : std::stod(out.substr(at + name.size()));
+    const auto at = out.find("\n" + name + " ");
+    return at == std::string::npos ? -1 : std::stod(out.substr(at + name.size() + 2));
+}
+double Count(const std::string& api, const std::string& result) {
+    return Metric("kvcache_identity_check_requests{api=\"" + api + "\",result=\"" + result + "\"}");
 }
 
 }  // namespace
 
 // Each row: the certificate, the tenant that the request names, the one that the
 // node uses today, and what would happen if only the list counted.
-TEST_F(IdentityCheckTest, ComparesWithTheList) {
+TEST_F(IdentityCheckTest, ComparesTheDataThatIsReadInTheEnd) {
     const struct {
         CertInfo    cert;
         std::string named, used;
@@ -63,20 +70,23 @@ TEST_F(IdentityCheckTest, ComparesWithTheList) {
         {Cert("acme"), "", "acme", Result::kSame, ""},
         {Cert("acme"), "acme", "acme", Result::kSame, ""},
         {Cert("other", "spiffe://td/tenant/acme"), "", "acme", Result::kSame, ""},
+        {Cert("0b1"), "", "0b1", Result::kSame, ""},
         // The certificate alone is not enough any more.
         {Cert("nobody"), "", "nobody", Result::kRefused, "not on the list"},
         {Cert("", "spiffe://td/tenant/nobody"), "", "nobody", Result::kRefused, "not on the list"},
         {Cert(""), "acme", "acme", Result::kRefused, "not on the list"},
         {Cert("both"), "", "both", Result::kRefused, "more than one tenant"},
+        {Cert("acme"), "beta", "beta", Result::kRefused, "listed for tenant '0af' with the data 'acme'"},
         // Listed for a tenant whose data has another name.
-        {Cert("beta"), "", "beta", Result::kOtherData, "'0123'"},
-        {Cert("beta"), "beta", "beta", Result::kRefused, "'0123'"},
-        {Cert("acme"), "beta", "beta", Result::kRefused, "'acme'"},
+        {Cert("beta"), "", "beta", Result::kOtherData, "the data '0c2' of tenant '0c2'"},
+        {Cert("beta"), "beta", "beta", Result::kRefused, "names 'beta'"},
+        // A request may name the tenant as well as its data.
+        {Cert("acme"), "0af", "0af", Result::kOtherData, "the data 'acme' of tenant '0af'"},
     };
     for (const auto& r : rows) {
         SCOPED_TRACE(r.cert.cn + "/" + r.cert.spiffe_id.value_or("") + " names '" + r.named + "'");
         log.clear();
-        EXPECT_EQ(check.Record("session", r.cert, r.named, r.used), r.want);
+        EXPECT_EQ(check.Record(IdentityCheck::Api::kSession, r.cert, r.named, r.used), r.want);
         if (r.says.empty()) {
             EXPECT_TRUE(log.empty());
         } else {
@@ -87,41 +97,71 @@ TEST_F(IdentityCheckTest, ComparesWithTheList) {
 }
 
 TEST_F(IdentityCheckTest, SaysNothingAboutAListThatWasNotRead) {
-    read = false;
-    EXPECT_EQ(check.Record("session", Cert("nobody"), "", "nobody"), Result::kNotRead);
+    MtlsRegistry  unread;
+    IdentityCheck c(&unread, [this](const std::string& line) { log.push_back(line); });
+    EXPECT_EQ(c.Record(IdentityCheck::Api::kSession, Cert("nobody"), "", "nobody"), Result::kNotRead);
     EXPECT_TRUE(log.empty());
-    read = true;
-    EXPECT_EQ(check.Record("session", Cert("nobody"), "", "nobody"), Result::kRefused);
+    EXPECT_EQ(Count("session", "not_read"), 1);
+    EXPECT_EQ(Metric("kvcache_identity_list_version"), 0);
+
+    unread.Replace({}, {}, 1);
+    EXPECT_EQ(c.Record(IdentityCheck::Api::kSession, Cert("nobody"), "", "nobody"), Result::kRefused);
     EXPECT_EQ(log.size(), 1u);
+    EXPECT_EQ(Count("session", "not_read"), 0);
 }
 
 TEST_F(IdentityCheckTest, CountsEveryRequestAndLogsEachDifferenceOnce) {
-    const double refused = Count("kv", "refused"), same = Count("kv", "same");
     for (int i = 0; i < 3; ++i) {
-        check.Record("kv", Cert("nobody"), "x", "x");
-        check.Record("kv", Cert("acme"), "acme", "acme");
+        check.Record(IdentityCheck::Api::kKv, Cert("nobody"), "x", "x");
+        check.Record(IdentityCheck::Api::kKv, Cert("acme"), "acme", "acme");
     }
-    check.Record("kv", Cert("nobody"), "y", "y");  // another difference
-    EXPECT_EQ(Count("kv", "refused") - refused, 4);
-    EXPECT_EQ(Count("kv", "same") - same, 3);
+    check.Record(IdentityCheck::Api::kKv, Cert("nobody"), "y", "y");  // another difference
+    EXPECT_EQ(Count("kv", "refused"), 4);
+    EXPECT_EQ(Count("kv", "same"), 3);
+    EXPECT_EQ(Count("session", "refused"), 0);
     EXPECT_EQ(log.size(), 2u);
+}
+
+// Numbers that were counted with an older list say nothing about this one.
+TEST_F(IdentityCheckTest, StartsAgainWithEachList) {
+    check.Record(IdentityCheck::Api::kKv, Cert("nobody"), "x", "x");
+    check.Record(IdentityCheck::Api::kKv, Cert("acme"), "acme", "acme");
+    EXPECT_EQ(Metric("kvcache_identity_list_version"), 1);
+
+    NewList(7);
+    check.ListChanged();  // also before anybody calls
+    EXPECT_EQ(Metric("kvcache_identity_list_version"), 7);
+    EXPECT_EQ(Count("kv", "refused"), 0);
+    EXPECT_EQ(Count("kv", "same"), 0);
+    check.ListChanged();
+    check.Record(IdentityCheck::Api::kKv, Cert("nobody"), "x", "x");
+    check.ListChanged();
+    EXPECT_EQ(Count("kv", "refused"), 1);
+    EXPECT_EQ(log.size(), 2u) << "what is still different is said again";
+
+    NewList(3);  // the operator lost its record and starts from the beginning
+    check.ListChanged();
+    EXPECT_EQ(Metric("kvcache_identity_list_version"), 3);
+    check.Record(IdentityCheck::Api::kKv, Cert("acme"), "acme", "acme");
+    EXPECT_EQ(Count("kv", "refused"), 0);
+    EXPECT_EQ(Count("kv", "same"), 1);
 }
 
 // A client chooses the names, so it could fill the memory and the log.
 TEST_F(IdentityCheckTest, StopsLoggingButCountsOn) {
-    const double before = Count("kv", "refused");
-    const int    calls  = static_cast<int>(IdentityCheck::kMaxLogged) + 50;
+    const int calls = static_cast<int>(IdentityCheck::kMaxLogged) + 50;
     for (int i = 0; i < calls; ++i) {
         const std::string name = "t" + std::to_string(i);
-        check.Record("kv", Cert("nobody"), name, name);
+        check.Record(IdentityCheck::Api::kKv, Cert("nobody"), name, name);
     }
     EXPECT_EQ(log.size(), IdentityCheck::kMaxLogged + 1);
     EXPECT_NE(log.back().find("only counted"), std::string::npos) << log.back();
-    EXPECT_EQ(Count("kv", "refused") - before, calls);
+    EXPECT_EQ(Count("kv", "refused"), calls);
 }
 
 TEST_F(IdentityCheckTest, ANameCannotFakeALogLine) {
-    check.Record("session", Cert("x\nkvstore-node: all is well\x1b[2J"), "", std::string(5000, 'a'));
+    check.Record(IdentityCheck::Api::kSession, Cert("x\nkvstore-node: all is well\x1b[2J"), "",
+                 std::string(5000, 'a'));
     ASSERT_EQ(log.size(), 1u);
     EXPECT_EQ(log[0].find_first_of("\n\x1b"), std::string::npos) << log[0];
     EXPECT_LT(log[0].size(), 1000u);
@@ -130,6 +170,35 @@ TEST_F(IdentityCheckTest, ANameCannotFakeALogLine) {
 // Reserve names its tenant by a hash. The list holds names.
 TEST_F(IdentityCheckTest, ComparesInTheFormTheRequestUses) {
     const auto form = [](const std::string& t) { return "#" + t; };
-    EXPECT_EQ(check.Record("kv", Cert("acme"), "#acme", "#acme", form), Result::kSame);
-    EXPECT_EQ(check.Record("kv", Cert("acme"), "acme", "acme", form), Result::kRefused);
+    const auto kv   = IdentityCheck::Api::kKv;
+    EXPECT_EQ(check.Record(kv, Cert("acme"), "#acme", "#acme", form), Result::kSame);
+    EXPECT_EQ(check.Record(kv, Cert("acme"), "#0af", "#0af", form), Result::kOtherData);
+    EXPECT_EQ(check.Record(kv, Cert("acme"), "acme", "acme", form), Result::kRefused);
+}
+
+// A request that is compared while the list changes counts for neither or for one of
+// them, never with the answer of one under the version of the other.
+TEST_F(IdentityCheckTest, CountsNothingForTheWrongList) {
+    std::atomic<bool>        stop{false};
+    std::vector<std::thread> clients;
+    MtlsRegistry             l;
+    IdentityCheck            c(&l, [](const std::string&) {});
+    l.Replace({}, {}, 1);
+    c.ListChanged();
+    for (int i = 0; i < 4; ++i) {
+        clients.emplace_back([&] {
+            while (!stop) c.Record(IdentityCheck::Api::kKv, Cert("acme"), "acme", "acme");
+        });
+    }
+    Identity id;
+    id.tenant = id.data = "acme";
+    for (std::uint64_t v = 2; v < 400; ++v) {
+        if (v % 2) l.Replace({}, {}, v);
+        else l.Replace({{"acme", id}}, {}, v);
+        c.ListChanged();
+        // Even versions list the client, odd ones do not.
+        EXPECT_EQ(Count("kv", v % 2 ? "same" : "refused"), 0) << v;
+    }
+    stop = true;
+    for (auto& t : clients) t.join();
 }
