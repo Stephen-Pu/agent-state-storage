@@ -617,8 +617,8 @@ func TestATenantWakesItsCluster(t *testing.T) {
 
 // The node parses the same file in its test: what the operator writes is what it reads.
 func TestTenantListIsWrittenAsTheNodeReadsIt(t *testing.T) {
-	a := listedAs("a", "1", "acme", "both", "x")
-	a.Spec.AllowedIdentities[0].SpiffeID, a.Spec.AllowedIdentities[0].Kind = "spiffe://example.org/tenant/acme", "admin"
+	a := listedAs("a", "1", "acme", "", "x")
+	a.Spec.AllowedIdentities[0] = kvcachev1alpha1.TenantIdentity{SpiffeID: "spiffe://example.org/tenant/acme", Kind: "admin"}
 	b := listedAs("b", "2", "", "y")
 	l := newListTest(t, a, b, listedAs("c", "3", "old"))
 	l.must()

@@ -115,7 +115,12 @@ type tenantRules struct {
 	identities []kvcachev1alpha1.TenantIdentityApproval
 }
 
+// approvedIdentity is false for an entry with two names. A node lets in a certificate
+// that has either of them, so withdrawing one would leave the other one behind.
 func (r tenantRules) approvedIdentity(i listedIdentity, who types.UID) bool {
+	if len(i.keys()) != 1 {
+		return false
+	}
 	for _, a := range r.identities {
 		if a.TenantUID == who && listed(a.TenantIdentity) == i {
 			return true
@@ -295,14 +300,16 @@ func nextTenantList(prev tenantList, claims []tenantClaim, rules tenantRules) (t
 		}
 		t := listedTenant{TenantID: w.id, Data: w.data, UID: w.who.UID, Name: w.who.Name, Identities: []listedIdentity{}}
 		for _, i := range w.identities {
-			why := ""
-			for _, k := range i.keys() {
-				if r := wantKey.refusal(k, w.who, ownsKey); r != "" && why == "" {
-					why = describeKey(k) + " " + r
-				}
+			why, keys := "", i.keys()
+			if len(keys) == 0 {
+				continue
 			}
-			if why == "" && !rules.approvedIdentity(i, w.who.UID) {
-				why, out.unapproved = describeKey(i.keys()[0])+" is not approved", true
+			if len(keys) > 1 {
+				why, out.unapproved = describeKey(keys[0])+" and "+describeKey(keys[1])+" are in one entry: write one for each", true
+			} else if r := wantKey.refusal(keys[0], w.who, ownsKey); r != "" {
+				why = describeKey(keys[0]) + " " + r
+			} else if !rules.approvedIdentity(i, w.who.UID) {
+				why, out.unapproved = describeKey(keys[0])+" is not approved", true
 			}
 			if why != "" {
 				out.refused = append(out.refused, why)

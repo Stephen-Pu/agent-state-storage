@@ -101,9 +101,11 @@ spec:
 - **Find out whose data it is before you approve.** The operator knows the tenants of
   its record, not who has stored something on the nodes. They take data under any name,
   so this is also needed in a new cluster and for data that is called like a `tenantID`.
-- **All values must match.** An identity with a `spiffeID` and a `cn` lets in a
-  certificate that has either of them. One with a `cn` also lets in a certificate with
-  that name and a SPIFFE ID that is not listed.
+- **All values must match, and an entry has one name:** a `spiffeID` or a `cn`. An entry
+  of `allowedIdentities` with both is left out until you write two, and each needs its own
+  approval.
+- **A `cn` also matches a certificate with a SPIFFE ID that is not listed.** So taking out
+  the `spiffeID` of a certificate is not enough if its `cn` is approved as well.
 - **The operator reads the approvals again right before it writes.** Taking one out does
   not stop a write that is already under way, so look at the conditions afterwards.
 - **An approval takes nothing from the tenant that has it,** data or identity. What is

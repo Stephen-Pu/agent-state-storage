@@ -163,16 +163,11 @@ func TestTenantListIdentities(t *testing.T) {
 			{"", []tenantClaim{wants("B", "2", "", "y", "x"), A},
 				"1=1[x] 2=2[y]", map[string]string{"A": "", "B": `CN "x" belongs to KVCacheTenant "A"`}},
 		},
-		"one with two names needs both": {
-			{"", []tenantClaim{wants("A", "1", "", "s://d/x+x")}, "1=1[s://d/x+x]", nil},
-			{"", []tenantClaim{wants("A", "1", "", "s://d/x+x"), wants("B", "2", "", "s://d/y+x", "s://d/x")},
-				"1=1[s://d/x+x] 2=2[]", map[string]string{"A": "", "B": "spiffe"}},
-		},
 		"SPIFFE IDs come first": {
-			{"", []tenantClaim{wants("B", "2", "", "y", "s://d/y", "s://d/z+z")}, "2=2[s://d/y s://d/z+z y]", nil},
+			{"", []tenantClaim{wants("B", "2", "", "y", "s://d/y", "a", "s://d/z")}, "2=2[s://d/y s://d/z a y]", nil},
 		},
 		"named twice by one tenant is no conflict": {
-			{"", []tenantClaim{wants("A", "1", "", "x", "x", "s://d/x+x")}, "1=1[s://d/x+x x]", map[string]string{"A": ""}},
+			{"", []tenantClaim{wants("A", "1", "", "x", "x", "s://d/x")}, "1=1[s://d/x x]", map[string]string{"A": ""}},
 		},
 		"a spec that is not valid leaves everything as it was": {
 			{"", []tenantClaim{A}, "1=1[x]", nil},
@@ -232,9 +227,17 @@ func TestTenantListIdentityApprovals(t *testing.T) {
 			{"x@A x@B", []tenantClaim{A, B}, "1=1[] 2=2[]", map[string]string{"A": `is also claimed by KVCacheTenant "B"`, "B": `"A"`}},
 		},
 		"it is for all of the entry": {
-			{"s://d/x@A x@A s://d/x+y@A", []tenantClaim{wants("A", "1", "", "s://d/x+x")}, "1=1[]", map[string]string{"A": "is not approved"}},
-			{"s://d/x+x@A", []tenantClaim{wants("A", "1", "", "s://d/x")}, "1=1[]", map[string]string{"A": "is not approved"}},
 			{"x@A", []tenantClaim{A.with(admin)}, "1=1[]", map[string]string{"A": "is not approved"}},
+			{"x@A", []tenantClaim{wants("A", "1", "", "s://d/x")}, "1=1[]", map[string]string{"A": "is not approved"}},
+		},
+		// A node lets in a certificate that has either name. Who withdraws one of them
+		// must see that the other one is still there.
+		"an entry with two names is not approved, whatever the cluster says": {
+			{"s://d/x@A x@A s://d/x+x@A", []tenantClaim{wants("A", "1", "", "s://d/x+x")}, "1=1[]",
+				map[string]string{"A": `spiffe "s://d/x" and CN "x" are in one entry: write one for each`}},
+			{"s://d/x@A x@A", []tenantClaim{wants("A", "1", "", "s://d/x", "x")}, "1=1[s://d/x x]", map[string]string{"A": ""}},
+			{"x@A", []tenantClaim{wants("A", "1", "", "s://d/x", "x")}, "1=1[x]", map[string]string{"A": `spiffe "s://d/x" is not approved`}},
+			{"s://d/x+x@A x@B", []tenantClaim{wants("A", "1", "", "s://d/x+x"), B}, "1=1[] 2=2[x]", map[string]string{"B": ""}},
 		},
 		"a new tenant of the same name is another one": {
 			{"x@A", []tenantClaim{A}, "1=1[x]", nil},
@@ -256,6 +259,11 @@ func TestTenantListIdentityApprovals(t *testing.T) {
 				}
 			}
 		})
+	}
+	// Somebody has edited the record, and the spec does not replace what is in it.
+	odd := tenantList{Version: 1, Tenants: []listedTenant{{TenantID: "1", Data: "1", UID: "A", Name: "A", Identities: []listedIdentity{{Kind: "tenant"}, {CN: "x", Kind: "tenant"}}}}}
+	if versions, _ := settle(t, odd, approving("").letting("x@A"), A.with(broken)); show(last(odd, versions)) != "1=1[x]" {
+		t.Errorf("an entry without a name: %v", versions)
 	}
 	// "tenant" is what an entry without a kind means.
 	rules := approving("1:A").letting("x@A")

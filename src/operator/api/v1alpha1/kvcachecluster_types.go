@@ -117,7 +117,7 @@ type TenantDataApproval struct {
 }
 
 // TenantIdentityApproval is an entry of allowedIdentities, all of it, with the
-// tenant that it is approved for.
+// tenant that it is approved for. It has a spiffeID or a cn, not both.
 type TenantIdentityApproval struct {
 	// metadata.uid of the KVCacheTenant.
 	TenantUID      types.UID `json:"tenantUID"`
