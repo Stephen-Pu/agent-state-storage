@@ -119,6 +119,9 @@ func TestTenantListRules(t *testing.T) {
 			{[]tenantClaim{A, wants("B", "2", "acme", "y").with(takeover("A"))},
 				"1=acme[x]", map[string]string{"A": "", "B": `"acme" belongs to KVCacheTenant "A"`}},
 		},
+		"data can be called like the ID of another tenant": {
+			{[]tenantClaim{A, wants("B", "2", "1", "y")}, "1=acme[x] 2=1[y]", map[string]string{"A": "", "B": ""}},
+		},
 		"a tenant ID belongs to one tenant": {
 			{[]tenantClaim{A}, "1=acme[x]", nil},
 			{[]tenantClaim{A, wants("B", "1", "beta", "y")},

@@ -38,6 +38,7 @@ struct IdentityCheckTest : ::testing::Test {
         list.Replace({{"acme", of("0af", "acme")},   // an old name, bound to its tenant
                       {"0b1", of("0b1", "0b1")},     // called like its tenant
                       {"beta", of("0c2", "0c2")},    // not bound yet
+                      {"twin", of("0d3", "0af")},    // its data is called like another tenant
                       {"both", of("", "")}},
                      {{"spiffe://td/tenant/acme", of("0af", "acme")}}, version);
     }
@@ -82,6 +83,10 @@ TEST_F(IdentityCheckTest, ComparesTheDataThatIsReadInTheEnd) {
         {Cert("beta"), "beta", "beta", Result::kRefused, "names 'beta'"},
         // A request may name the tenant as well as its data.
         {Cert("acme"), "0af", "0af", Result::kOtherData, "the data 'acme' of tenant '0af'"},
+        // The certificate comes first. The same name leads each one to its own data.
+        {Cert("twin"), "0af", "0af", Result::kSame, ""},
+        {Cert("twin"), "0d3", "0d3", Result::kOtherData, "the data '0af' of tenant '0d3'"},
+        {Cert("twin"), "acme", "acme", Result::kRefused, "listed for tenant '0d3' with the data '0af'"},
     };
     for (const auto& r : rows) {
         SCOPED_TRACE(r.cert.cn + "/" + r.cert.spiffe_id.value_or("") + " names '" + r.named + "'");
