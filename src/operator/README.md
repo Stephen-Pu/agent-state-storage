@@ -106,6 +106,10 @@ spec:
   approval.
 - **A `cn` also matches a certificate with a SPIFFE ID that is not listed.** So taking out
   the `spiffeID` of a certificate is not enough if its `cn` is approved as well.
+- **To withdraw an identity in a hurry, change nothing else in that update.** The API
+  server takes an update as a whole or not at all: if a new entry in it is not valid, the
+  old one is still there. Read the `KVCacheCluster` again, then the list in
+  `<cluster>-tenants`, and add the replacement afterwards.
 - **The operator reads the approvals again right before it writes.** Taking one out does
   not stop a write that is already under way, so look at the conditions afterwards.
 - **An approval takes nothing from the tenant that has it,** data or identity. What is
