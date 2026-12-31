@@ -364,7 +364,7 @@ func TestOnlyListedTenantsIsAboutAllNodes(t *testing.T) {
 		}
 	}
 	process := func(node string, created int64, listed bool, list int64) askingProcess {
-		return askingProcess{Node: node, Question: "q", OnlyListed: listed, List: list, id: node, created: created}
+		return askingProcess{Node: node, Question: "q", OnlyListed: listed, List: list, MaxAge: 60, id: node, created: created}
 	}
 	nodes(func(s *appsv1.StatefulSet) { setOnlyListed(s); s.Generation = 6 })
 	both := map[string]bool{"demo-nodes-0": true, "demo-nodes-1": true}
@@ -399,6 +399,23 @@ func TestOnlyListedTenantsIsAboutAllNodes(t *testing.T) {
 	l.etcd.asked.Processes[2].List = 1
 	pass()
 	expect("all have one", current, "True", "Confirmed", "last 60 seconds")
+
+	// The limit in the spec is only that of the nodes once they have restarted.
+	limits := func(node0, node1 int64) {
+		for i := range l.etcd.asked.Processes {
+			p := &l.etcd.asked.Processes[i]
+			p.MaxAge = map[string]int64{"demo-nodes-0": node0, "demo-nodes-1": node1}[p.Node]
+		}
+		pass()
+	}
+	limits(900, 60)
+	expect("one has a longer limit", current, "False", "NotConfirmed", "demo-nodes-0 still goes by 900 seconds, not 60")
+	limits(60, 30)
+	expect("one has a shorter limit", current, "False", "NotConfirmed", "demo-nodes-1 still goes by 30 seconds, not 60")
+	limits(0, 60)
+	expect("one has an older image", current, "False", "NotConfirmed", "demo-nodes-0 does not say how long its list counts: its image is older than the operator")
+	limits(60, 60)
+	expect("all have the limit", current, "True", "Confirmed", "last 60 seconds")
 	version := l.kept0().ResourceVersion
 	pass()
 	if l.kept0().ResourceVersion != version {
@@ -420,7 +437,7 @@ func TestOnlyListedTenantsIsAboutAllNodes(t *testing.T) {
 	expect("would not start", only, "False", "Held", "spec.nixlBackend: loopback (tcp")
 	l.editCluster(func(s *kvcachev1alpha1.KVCacheClusterSpec) { s.NixlBackend, s.TenantListMaxAgeSeconds = "", nil })
 	l.etcd.asked.Registered = both
-	pass()
+	limits(900, 900)
 	expect("the limit is the default", current, "True", "Confirmed", "last 900 seconds")
 
 	// Nodes with the new rule let nobody in without an answer, also on the way back.

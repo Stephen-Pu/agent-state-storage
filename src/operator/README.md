@@ -235,7 +235,8 @@ gives one only after it has read the cluster, the record and all tenants from th
   than the limit lets nobody in. It answers `UNAVAILABLE`, also to those who are not on its
   list, because it does not know any better.
 - The condition `TenantListCurrent` of the `KVCacheCluster` says whether each node has a list
-  that counts, and which one does not.
+  that counts, and which one does not. After a change of the limit it is only `True` again when
+  every node goes by the new one.
 - The limit is for what a node lets in from then on: new calls, the next part of a download,
   and the end of an upload. A write that was let in before may still finish later.
 
@@ -343,6 +344,9 @@ when its list is too old. So a rolling restart waits for each node, and without 
 stops at the first one. That node lets nobody in until the operator is back; the others go on
 until their lists are too old. The Service of the nodes also has the addresses of those that
 are not ready.
+
+**Build the image of the nodes from the same version as the operator.** An older one says that it
+is ready although it lets nobody in yet, and `TenantListCurrent` then says that the image is older.
 
 #### A new cluster with this mode
 

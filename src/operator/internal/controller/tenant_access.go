@@ -350,6 +350,10 @@ func listCurrentCondition(cluster *kvcachev1alpha1.KVCacheCluster, limit int32, 
 			not = append(not, node+" has not asked")
 		case p.List == 0:
 			not = append(not, node+" has no list that it knows to be the current one")
+		case p.MaxAge == 0:
+			not = append(not, node+" does not say how long its list counts: its image is older than the operator")
+		case p.MaxAge != int64(limit): // a node has the new one when it has restarted
+			not = append(not, fmt.Sprintf("%s still goes by %d seconds, not %d", node, p.MaxAge, limit))
 		}
 	}
 	if len(not) > 0 {

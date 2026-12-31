@@ -151,9 +151,10 @@ void IdentityWatcher::Ask() {
     if (sent_ && version == sent_list_) return;
     sent_list_ = version;
     const auto    ttl   = std::chrono::ceil<std::chrono::seconds>(2 * opts_.max_age).count();
+    const auto    limit = std::chrono::duration_cast<std::chrono::seconds>(opts_.max_age).count();
     const auto    value = nlohmann::json{{"node", opts_.node_id}, {"question", questions_.back().text},
                                          {"only_listed", opts_.only_listed}, {"list", version},
-                                         {"first", now_by.first}}.dump();
+                                         {"first", now_by.first}, {"max_age", limit}}.dump();
     std::string   err;
     const LeaseId lease = etcd_.LeaseGrant(static_cast<std::uint32_t>(ttl), &err);
     if (lease == kNoLease) return;

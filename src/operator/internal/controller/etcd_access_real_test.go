@@ -444,7 +444,7 @@ func TestRealEtcdTenantList(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, kv := range [][2]string{{"demo/p1", `{"node":"n","question":"q1","only_listed":true,"list":7,"first":4}`}, {"demo/p2", `{"node":"n"}`}, {"demo/p3", "x"},
+	for _, kv := range [][2]string{{"demo/p1", `{"node":"n","question":"q1","only_listed":true,"list":7,"first":4,"max_age":60}`}, {"demo/p2", `{"node":"n"}`}, {"demo/p3", "x"},
 		{"demo/p4", `{"question":"` + strings.Repeat("q", 200) + `"}`}, {"demo/" + strings.Repeat("p", 200), `{"question":"q"}`},
 		{"demo-2/p5", `{"question":"q5"}`}} {
 		if _, err := node.Put(ctx, "/kvcache/identity-questions/"+kv[0], kv[1]); err != nil {
@@ -459,7 +459,7 @@ func TestRealEtcdTenantList(t *testing.T) {
 		t.Fatalf("the questions are %+v, %v", got, err)
 	}
 	got.Processes[0].created = 0
-	want := askingNodes{[]askingProcess{{Node: "n", Question: "q1", OnlyListed: true, List: 7, First: 4, id: "p1"}}, map[string]bool{"n": true}}
+	want := askingNodes{[]askingProcess{{Node: "n", Question: "q1", OnlyListed: true, List: 7, First: 4, MaxAge: 60, id: "p1"}}, map[string]bool{"n": true}}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("the questions are %+v, want %+v", got, want)
 	}

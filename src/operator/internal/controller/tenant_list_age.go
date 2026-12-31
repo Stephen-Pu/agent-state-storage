@@ -43,6 +43,7 @@ type askingProcess struct {
 	OnlyListed bool   `json:"only_listed"` // it refuses everybody else
 	List       int64  `json:"list"`        // the version that it goes by; 0 if it has none that counts
 	First      int64  `json:"first"`       // the version that it started with; 0 if it has none yet
+	MaxAge     int64  `json:"max_age"`     // how long a list counts for it, in seconds; 0 if it does not say so
 
 	id      string
 	created int64
