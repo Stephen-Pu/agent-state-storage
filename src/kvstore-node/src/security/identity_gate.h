@@ -59,6 +59,9 @@ class IdentityGate {
     };
     Decision Decide(const CertInfo& cert, const std::string& named, TenantForm form = nullptr) const;
 
+    // False while every answer is kNotNow.
+    bool HasCurrentList() const { return Counts(list_->List()); }
+
     // Whether this node does what another one has decided by the list of this version. Not
     // if its own list is newer. That call was held up: meanwhile the client may have been
     // taken off the list, or the data may have got another owner. Nodes have a new list
@@ -66,6 +69,8 @@ class IdentityGate {
     bool Takes(std::uint64_t version) const;
 
    private:
+    bool Counts(const MtlsRegistry::ListVersion& list) const;
+
     const MtlsRegistry*                    list_;
     BootClock::duration                    max_age_;
     std::function<BootClock::time_point()> now_;

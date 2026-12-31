@@ -688,15 +688,15 @@ func newClusterTest(t *testing.T, tenants ...client.Object) (*KVCacheClusterReco
 // start with the old rule either.
 func TestANewClusterNeverHasTheOldRule(t *testing.T) {
 	r, l := newClusterTest(t)
-	l.editCluster(func(s *kvcachev1alpha1.KVCacheClusterSpec) { s.TenantListMaxAgeSeconds = nil })
+	l.editCluster(func(s *kvcachev1alpha1.KVCacheClusterSpec) { s.NixlBackend = "tcp" })
 	both(t, r, l)
 	if sts := nodesOf(t, l.cli); sts != nil {
 		t.Fatalf("there are nodes, with the flag: %v", hasFlag(sts))
 	}
-	if c := l.condition("OnlyListedTenants"); c.Reason != "Held" || c.Message != "the nodes are not started without spec.tenantListMaxAgeSeconds" {
+	if c := l.condition("OnlyListedTenants"); c.Reason != "Held" || c.Message != "the nodes are not started without spec.nixlBackend: loopback (tcp does not ask who connects)" {
 		t.Errorf("%s: %s", c.Reason, c.Message)
 	}
-	l.editCluster(func(s *kvcachev1alpha1.KVCacheClusterSpec) { s.TenantListMaxAgeSeconds = seconds(60) })
+	l.editCluster(func(s *kvcachev1alpha1.KVCacheClusterSpec) { s.NixlBackend = "" })
 	both(t, r, l)
 	if !hasFlag(nodesOf(t, l.cli)) || !isFromStart(recordOf(t, l.cli), l.cluster) {
 		t.Errorf("nothing is missing: %+v", recordOf(t, l.cli).Data)

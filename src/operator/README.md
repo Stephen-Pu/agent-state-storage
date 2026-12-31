@@ -214,7 +214,7 @@ the operator is gone. With a limit it finds out:
 ```yaml
 kind: KVCacheCluster
 spec:
-  tenantListMaxAgeSeconds: 300   # 10 to 86400; a change restarts the nodes
+  tenantListMaxAgeSeconds: 900   # 10 to 86400; a change restarts the nodes
 ```
 
 Each node then asks the operator, through etcd, whether its list is still the current one,
@@ -222,14 +222,21 @@ three times in this time. The answer counts from the moment of the question. The
 gives one only after it has read the cluster, the record and all tenants from the API server.
 
 - `kvcache_identity_list_age_seconds` is the time since the list was last known to be the
-  current one, `+Inf` before the first answer. Look at its highest value during an update of
-  the operator before you choose a limit: up to about half of the limit is normal, and the
+  current one, `+Inf` before the first answer. Up to about half of the limit is normal, and the
   time without an operator comes on top.
+- **The limit is a choice between two risks.** It is how long somebody whom you have withdrawn
+  can still get in at a node that is cut off. And it has to be longer than the time without an
+  operator, by more than half.
+- **With `OnlyListed` the default is 900.** A node asks every 5 minutes then, so it goes on for
+  about 10 minutes without an operator, or for 5 if it has missed an answer before. That is for
+  an operator with one replica whose machine is lost: by default, Kubernetes starts another one
+  after about 6 minutes. If you want less, make that time shorter first, and measure it.
 - **Without `OnlyListed` the limit is only measured.** With it, a node whose list is older
   than the limit lets nobody in. It answers `UNAVAILABLE`, also to those who are not on its
   list, because it does not know any better.
 - The condition `TenantListCurrent` of the `KVCacheCluster` says whether each node has a list
-  that counts, and which one does not.
+  that counts, and which one does not. After a change of the limit it is only `True` again when
+  every node goes by the new one.
 - The limit is for what a node lets in from then on: new calls, the next part of a download,
   and the end of an upload. A write that was let in before may still finish later.
 
@@ -302,7 +309,6 @@ other call exists.
 ```yaml
 kind: KVCacheCluster
 spec:
-  tenantListMaxAgeSeconds: 300
   tenantAccess:
     mode: OnlyListed          # AnyCertificate, the default: as before
     withoutExpectedCalls: no clients yet   # only if there is nobody whose calls you could list
@@ -313,7 +319,7 @@ request calls it, and refuses everybody else with `PERMISSION_DENIED`.
 
 **The operator restarts the nodes one by one with the new rule, once nothing is missing:**
 
-- the limit is set, and `nixlBackend` is empty or `loopback`: other backends do not ask who connects;
+- `nixlBackend` is empty or `loopback`: other backends do not ask who connects;
 - `EtcdAccessControl` is `True`, or you run etcd yourself. **Whoever can write to that etcd can
   write the list**, so protect it;
 - `DataBound` and `IdentitiesPublished` are `True` for each tenant;
@@ -327,11 +333,20 @@ The last two are not asked of a cluster that has this mode from the start.
 | `NotReady` | Something is missing; the message says what. The nodes go on with the old rule |
 | `Switching` | Not all nodes have the new rule. **Until then, who connects to one of the others gets in as before, and what they store stays.** To keep them out from a certain moment on, cut off the clients first. Cached KV that one node would get from another can fail with `UNAVAILABLE` meanwhile |
 | `AllNodes` | `True`: every node has said so, and Kubernetes runs no other |
-| `Held` | Something is missing without which the nodes do not start or must not; the message says what. They keep the settings that they have, and a new cluster has no nodes yet |
+| `Held` | Something is missing without which the nodes do not start or must not; the message says what. They keep the settings that they have, and a new cluster has no nodes yet. Also while `AgentStateVolumesOwned` is not `True` |
 
 New differences do not bring the old rule back, and neither does `kubectl rollout undo`: the
 operator then changes the nodes again. Only `mode: AnyCertificate` does, or taking `tenantAccess`
 out: the nodes restart one by one, and everybody with a certificate gets in.
+
+**A node is ready once it has a list that counts,** also an empty one, and not ready any more
+when its list is too old. So a rolling restart waits for each node, and without an operator it
+stops at the first one. That node lets nobody in until the operator is back; the others go on
+until their lists are too old. The Service of the nodes also has the addresses of those that
+are not ready.
+
+**Build the image of the nodes from the same version as the operator.** An older one says that it
+is ready although it lets nobody in yet, and `TenantListCurrent` then says that the image is older.
 
 #### A new cluster with this mode
 

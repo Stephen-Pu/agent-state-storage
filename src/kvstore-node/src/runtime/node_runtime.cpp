@@ -110,7 +110,7 @@ void WriteHttpResponse(const SocketIo& io, int status, std::string_view content_
     head.reserve(128);
     head += "HTTP/1.1 ";
     head += std::to_string(status);
-    head += (status == 200 ? " OK\r\n" : " Not Found\r\n");
+    head += (status == 200 ? " OK\r\n" : status == 503 ? " Service Unavailable\r\n" : " Not Found\r\n");
     head += "Content-Type: ";
     head.append(content_type.data(), content_type.size());
     head += "\r\n";
@@ -244,6 +244,10 @@ void NodeRuntime::HandleMetricsConnection(int fd) {
     }
     const std::string path = req.substr(sp1 + 1, sp2 - sp1 - 1);
 
+    if (path == "/readyz" && ready_ && !ready_()) {
+        WriteHttpResponse(io, 503, "text/plain", "not ready\n");
+        return;
+    }
     if (path == "/healthz" || path == "/readyz") {
         WriteHttpResponse(io, 200, "text/plain", "ok\n");
         return;

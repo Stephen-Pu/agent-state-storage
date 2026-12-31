@@ -357,6 +357,7 @@ struct IdentityQuestionTest : IdentityWatcherTest {
         EXPECT_EQ(j["node"], "n1");
         EXPECT_NE(all[0].lease, kNoLease);  // it goes away with the process
         EXPECT_EQ(j["only_listed"], true);
+        EXPECT_EQ(j["max_age"], 30);
         return Question{all[0].key.substr(std::string(kQuestions).size()), j["question"], j["list"], j["first"]};
     }
     Question Ask() {
