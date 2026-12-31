@@ -1,6 +1,7 @@
 // LLD §5.2 — MtlsRegistry implementation.
 #include "security/mtls.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <memory>
 #include <string_view>
@@ -122,33 +123,28 @@ std::optional<MtlsRegistry::SpiffeId> MtlsRegistry::ParseSpiffeId(
     return out;
 }
 
-std::optional<Identity> MtlsRegistry::ResolveCert(const CertInfo& cert, ListVersion* from) const {
+std::optional<Identity> MtlsRegistry::ResolveCert(const CertInfo& cert, ListVersion* from,
+                                                  bool* cn_listed) const {
     std::lock_guard lk(mu_);
     if (from) *from = list_;
-    // SPIFFE-first. Only consult the SPIFFE map when the cert carries a
-    // well-formed id that passes the (optional) trust-domain check.
-    if (cert.spiffe_id.has_value()) {
-        if (auto parsed = ParseSpiffeId(*cert.spiffe_id)) {
-            if (!required_trust_domain_.empty() &&
-                parsed->trust_domain != required_trust_domain_) {
-                // Foreign trust domain → SPIFFE path refuses. Do NOT fall
-                // back to CN here: a cert minted under a rogue domain
-                // must not slip through on a CN coincidence.
-                return std::nullopt;
-            }
-            auto it = by_spiffe_.find(*cert.spiffe_id);
-            if (it != by_spiffe_.end()) return it->second;
-            // SPIFFE id present + valid + right domain but unmapped →
-            // fall through to CN (the deployment may not have migrated
-            // this identity to the SPIFFE table yet).
-        }
-        // Malformed spiffe id → ignore it, try CN.
+    const auto by_cn = by_cn_.find(cert.cn);
+    const bool found = !cert.cn.empty() && by_cn != by_cn_.end();
+    if (cn_listed) *cn_listed = found && cert.spiffe_id.has_value();
+    if (!cert.spiffe_id.has_value()) return found ? std::optional(by_cn->second) : std::nullopt;
+
+    // No way back to the CN from here on. Otherwise a certificate would still be let
+    // in after its SPIFFE ID was withdrawn.
+    const auto parsed = ParseSpiffeId(*cert.spiffe_id);
+    if (!parsed) return std::nullopt;
+    if (!required_trust_domain_.empty() && parsed->trust_domain != required_trust_domain_) {
+        return std::nullopt;
     }
-    if (!cert.cn.empty()) {
-        auto it = by_cn_.find(cert.cn);
-        if (it != by_cn_.end()) return it->second;
-    }
-    return std::nullopt;
+    const auto ids = std::count_if(cert.uri_sans.begin(), cert.uri_sans.end(), [](const auto& uri) {
+        return uri.rfind("spiffe://", 0) == 0;
+    });
+    if (ids > 1) return std::nullopt;  // SPIFFE allows one; which one would it be?
+    const auto it = by_spiffe_.find(*cert.spiffe_id);
+    return it != by_spiffe_.end() ? std::optional(it->second) : std::nullopt;
 }
 
 std::optional<std::string> MtlsRegistry::TenantFromSpiffePath(

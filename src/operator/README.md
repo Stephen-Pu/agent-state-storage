@@ -104,8 +104,9 @@ spec:
 - **All values must match, and an entry has one name:** a `spiffeID` or a `cn`. An entry
   of `allowedIdentities` with both is left out until you write two, and each needs its own
   approval.
-- **A `cn` also matches a certificate with a SPIFFE ID that is not listed.** So taking out
-  the `spiffeID` of a certificate is not enough if its `cn` is approved as well.
+- **A certificate with a SPIFFE ID counts only by that.** A `cn` is for certificates
+  without one. Otherwise a certificate would still get in by its `cn` after you have taken
+  out its `spiffeID`. A certificate with two SPIFFE IDs is not accepted.
 - **To withdraw an identity in a hurry, change nothing else in that update.** The API
   server takes an update as a whole or not at all: if a new entry in it is not valid, the
   old one is still there. Read the `KVCacheCluster` again, then the list in
@@ -161,6 +162,7 @@ the list counted. It has the label `api` (`session` or `kv`) and:
 |---|---|
 | `same` | Nothing would change |
 | `refused` | The identity is not listed, or the request names neither the `tenantID` nor the `dataName` of its tenant |
+| `cn_only` | It would be refused, too. The certificate has a SPIFFE ID that is not listed. Its `cn` is, but that does not count. Find out first whether this client should have access: its `spiffeID` may never have been approved, or you have just withdrawn it |
 | `other_data` | The request would be served, but with other data. **The client would get no error.** The `dataName` is missing or wrong, or the request names the `tenantID` while the data has another name |
 | `not_read` | The node has not read a list from etcd yet |
 

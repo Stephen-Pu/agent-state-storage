@@ -20,6 +20,7 @@ from agent_state_storage import Client, TlsConfig
 from conftest import _node_binary
 
 LIST = "/kvcache/identities/demo/list"
+AGENT = "spiffe://td/agent/1"
 
 
 @pytest.fixture
@@ -73,10 +74,11 @@ def certs(tmp_path):
     key = ["-newkey", "rsa:2048", "-nodes"]
     openssl("req", "-x509", *key, "-keyout", tmp_path / "ca.key", "-out", tmp_path / "ca.crt",
             "-subj", "/CN=ca", "-days", "2")
-    (tmp_path / "ext").write_text("subjectAltName=DNS:localhost,IP:127.0.0.1\n")
-    for name in ("node", "acme"):
+    for name, cn, san in (("node", "node", "DNS:localhost,IP:127.0.0.1"), ("acme", "acme", "DNS:acme"),
+                          ("spiffe", "acme", f"DNS:acme,URI:{AGENT}")):
+        (tmp_path / "ext").write_text(f"subjectAltName={san}\n")
         openssl("req", *key, "-keyout", tmp_path / f"{name}.key", "-out", tmp_path / f"{name}.csr",
-                "-subj", f"/CN={name}")
+                "-subj", f"/CN={cn}")
         openssl("x509", "-req", "-in", tmp_path / f"{name}.csr", "-CA", tmp_path / "ca.crt",
                 "-CAkey", tmp_path / "ca.key", "-CAcreateserial", "-days", "2",
                 "-extfile", tmp_path / "ext", "-out", tmp_path / f"{name}.crt")
@@ -96,10 +98,10 @@ def test_compares_and_refuses_nothing(etcd, certs):
     if binary is None:
         pytest.skip("kvstore-node binary not built (set KVSTORE_NODE_BIN)")
 
-    def a_list(version, *tenants):
+    def a_list(version, *tenants, more=()):
         return {"schema_version": 2, "namespace": "ns", "version": version, "retired": [],
                 "tenants": [{"tenant": t, "data": data, "uid": "u", "name": "n",
-                             "identities": [{"cn": "acme", "kind": "tenant"}]} for t, data in tenants]}
+                             "identities": [{"cn": "acme", "kind": "tenant"}, *more]} for t, data in tenants]}
 
     other_cluster = {"/kvcache/identities/demo-2/list": a_list(9, ("0af", "acme"))}
     etcd.up = False
@@ -127,19 +129,22 @@ def test_compares_and_refuses_nothing(etcd, certs):
         def version():
             return int(metric(r"^kvcache_identity_list_version (\d+)$")[0])
 
-        tls = TlsConfig(*((certs / f).read_bytes() for f in ("ca.crt", "acme.crt", "acme.key")))
-        with Client(f"localhost:{ports[1]}", tls=tls) as client:
+        def connect(name):
+            tls = TlsConfig(*((certs / f).read_bytes() for f in ("ca.crt", f"{name}.crt", f"{name}.key")))
+            return Client(f"localhost:{ports[1]}", tls=tls)
+
+        with connect("acme") as client, connect("spiffe") as agent:
             requests = 0
 
-            def two_requests_are(result):
+            def two_requests_are(result, client=client):
                 nonlocal requests
                 for _ in range(2):
                     client.append_items("s", [b"x"])
                     requests += 1
                 assert counts() == {result: 2}  # so the numbers start again with each list
 
-            def publish(*args):
-                etcd.hold({**other_cluster, LIST: a_list(*args)})
+            def publish(*args, **more):
+                etcd.hold({**other_cluster, LIST: a_list(*args, **more)})
                 _wait(lambda: version() == args[0])
 
             assert version() == 0
@@ -156,9 +161,18 @@ def test_compares_and_refuses_nothing(etcd, certs):
             publish(3, ("0af", "0af"))
             two_requests_are("other_data")
             assert "CN 'acme' would get the data '0af' of tenant '0af'" in log.read_text()
+            publish(4, ("0af", "acme"))  # the same CN, but the certificate has a SPIFFE ID too
+            two_requests_are("cn_only", agent)
+            assert f"'{AGENT}' would be refused: it is not on the list; its CN 'acme' is" in log.read_text()
+            publish(5, ("0af", "acme"), more=[{"spiffe_id": AGENT, "kind": "tenant"}])
+            two_requests_are("same", agent)
+            publish(6, ("0af", "acme"))  # withdrawn: that it would be refused is what was asked for
+            two_requests_are("cn_only", agent)
+            publish(7, ("0af", "acme"))
+            two_requests_are("same")
             etcd.hold(other_cluster)  # an etcd that was replaced says nothing yet
             time.sleep(1.5)
-            assert version() == 3
+            assert version() == 7
             assert len(client.get_items("s")) == requests  # nothing was refused
         node.terminate()
         assert node.wait(timeout=10) == 0

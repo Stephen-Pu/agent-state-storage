@@ -18,7 +18,8 @@ std::string Quoted(const std::string& name) {
 }
 
 constexpr std::array<const char*, 2> kApiNames{"session", "kv"};
-constexpr std::array<const char*, 4> kResultNames{"same", "refused", "other_data", "not_read"};
+constexpr std::array<const char*, 5> kResultNames{"same", "refused", "other_data", "not_read",
+                                                  "cn_only"};
 
 constexpr std::array<std::string_view, 2> kLabels{"api", "result"};
 
@@ -71,9 +72,14 @@ IdentityCheck::Result IdentityCheck::Record(
     Result                    result = Result::kSame;
     std::string               what;
     MtlsRegistry::ListVersion list;
-    const auto                id = list_->ResolveCert(cert, &list);
+    bool                      cn_listed = false;
+    const auto                id        = list_->ResolveCert(cert, &list, &cn_listed);
     if (list.replaced == 0) {
         result = Result::kNotRead;
+    } else if (!id && cn_listed) {
+        result = Result::kCnOnly;
+        what   = "would be refused: it is not on the list; its CN " + Quoted(cert.cn) +
+               " is, but counts only without a SPIFFE ID";
     } else if (!id) {
         result = Result::kRefused;
         what   = "would be refused: it is not on the list";
