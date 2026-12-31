@@ -71,7 +71,8 @@ type listTest struct {
 	cluster *kvcachev1alpha1.KVCacheCluster
 }
 
-// newListTest approves what the tenants ask for.
+// newListTest approves what the tenants ask for. The names x and y are approved for
+// everybody, because most of the tests are not about that.
 func newListTest(t *testing.T, objects ...client.Object) *listTest {
 	c := sampleCluster()
 	c.Spec.TenantData = &kvcachev1alpha1.TenantDataSpec{}
@@ -82,8 +83,14 @@ func newListTest(t *testing.T, objects ...client.Object) *listTest {
 				data = x.Spec.TenantID
 			}
 			c.Spec.TenantData.Approvals = append(c.Spec.TenantData.Approvals, approval(data, x.UID, "", "record-1"))
+			for _, i := range x.Spec.AllowedIdentities {
+				c.Spec.TenantIdentities = append(c.Spec.TenantIdentities,
+					kvcachev1alpha1.TenantIdentityApproval{TenantUID: x.UID, TenantIdentity: i})
+			}
 		}
 	}
+	c.Spec.TenantIdentities = append(c.Spec.TenantIdentities,
+		tenantRules{}.letting("x@uid-a y@uid-a x@uid-b y@uid-b x@uid-a2").identities...)
 	_, cli := newTenantReconciler(t, append(objects, c)...)
 	cli = withUIDs(cli)
 	etcd := &memListEtcd{}
@@ -107,17 +114,32 @@ func approval(data string, who, from types.UID, record string) kvcachev1alpha1.T
 	return kvcachev1alpha1.TenantDataApproval{DataName: data, TenantUID: who, FromTenantUID: from, RecordID: record}
 }
 
-// approve replaces the approvals.
-func (l *listTest) approve(a ...kvcachev1alpha1.TenantDataApproval) {
+func (l *listTest) editCluster(change func(*kvcachev1alpha1.KVCacheClusterSpec)) {
 	l.Helper()
 	var c kvcachev1alpha1.KVCacheCluster
 	if err := l.cli.Get(context.Background(), client.ObjectKeyFromObject(l.cluster), &c); err != nil {
 		l.Fatal(err)
 	}
-	c.Spec.TenantData = &kvcachev1alpha1.TenantDataSpec{Approvals: a}
+	change(&c.Spec)
 	if err := l.cli.Update(context.Background(), &c); err != nil {
 		l.Fatal(err)
 	}
+}
+
+// approve replaces the approvals of data.
+func (l *listTest) approve(a ...kvcachev1alpha1.TenantDataApproval) {
+	l.Helper()
+	l.editCluster(func(s *kvcachev1alpha1.KVCacheClusterSpec) {
+		s.TenantData = &kvcachev1alpha1.TenantDataSpec{Approvals: a}
+	})
+}
+
+// let replaces the approvals of identities. They are written like "x@uid-a".
+func (l *listTest) let(identities string) {
+	l.Helper()
+	l.editCluster(func(s *kvcachev1alpha1.KVCacheClusterSpec) {
+		s.TenantIdentities = tenantRules{}.letting(identities).identities
+	})
 }
 
 func (l *listTest) reconcile() (ctrl.Result, error) {
@@ -385,7 +407,8 @@ func TestApprovalsEndWithTheirRecord(t *testing.T) {
 // What was read at the beginning may not be true any more when the record is written.
 func TestAnApprovalThatIsWithdrawnMeanwhile(t *testing.T) {
 	for name, change := range map[string]func(*listTest){
-		"withdrawn": func(l *listTest) { l.approve() },
+		"withdrawn":                  func(l *listTest) { l.approve() },
+		"withdrawn for the identity": func(l *listTest) { l.let("x@uid-b") },
 		"for another one now": func(l *listTest) {
 			l.approve(approval("acme", "uid-b", "", "record-1"))
 		},
@@ -417,6 +440,30 @@ func TestAnApprovalThatIsWithdrawnMeanwhile(t *testing.T) {
 			t.Errorf("%s: %v, %s", name, l.record().Data, l.etcd.body)
 		}
 	}
+}
+
+func TestApprovedIdentities(t *testing.T) {
+	l := newListTest(t, listedAs("a", "1", "", "x", "y"), listedAs("b", "2", "", "y"))
+	l.let("x@uid-a")
+	l.must()
+	l.holds("one of three", id1+"="+id1+"[x] "+id2+"="+id2+"[]", 1)
+	l.expect("one of three", "a", "DataBound", "True", 1, "")
+	l.expect("one of three", "a", "IdentitiesPublished", "False", 1, `1 of 2 identities; left out: CN "y" is not approved. `+
+		`To approve one, copy its entry of allowedIdentities to spec.tenantIdentities of the KVCacheCluster and add tenantUID: uid-a`)
+	if c := getCondition(t, l.cli, "a", l.cluster.Namespace, "IdentitiesPublished"); c.Reason != "NeedsApproval" {
+		t.Errorf("%+v", c)
+	}
+	l.let("x@uid-a y@uid-b")
+	l.must()
+	l.holds("each its own", id1+"="+id1+"[x] "+id2+"="+id2+"[y]", 2)
+	l.expect("each its own", "a", "IdentitiesPublished", "False", 1, `left out: CN "y" belongs to KVCacheTenant "b"`)
+	if c := getCondition(t, l.cli, "a", l.cluster.Namespace, "IdentitiesPublished"); c.Reason != "IdentityTaken" || strings.Contains(c.Message, "approve") {
+		t.Errorf("%+v", c)
+	}
+	l.let("y@uid-b")
+	l.must()
+	l.holds("withdrawn", id1+"="+id1+"[] "+id2+"="+id2+"[y]", 3)
+	l.expect("withdrawn", "a", "DataBound", "True", 1, "")
 }
 
 // Once the record has it, it counts, also when the rest is done later.
@@ -570,8 +617,8 @@ func TestATenantWakesItsCluster(t *testing.T) {
 
 // The node parses the same file in its test: what the operator writes is what it reads.
 func TestTenantListIsWrittenAsTheNodeReadsIt(t *testing.T) {
-	a := listedAs("a", "1", "acme", "both", "x")
-	a.Spec.AllowedIdentities[0].SpiffeID, a.Spec.AllowedIdentities[0].Kind = "spiffe://example.org/tenant/acme", "admin"
+	a := listedAs("a", "1", "acme", "", "x")
+	a.Spec.AllowedIdentities[0] = kvcachev1alpha1.TenantIdentity{SpiffeID: "spiffe://example.org/tenant/acme", Kind: "admin"}
 	b := listedAs("b", "2", "", "y")
 	l := newListTest(t, a, b, listedAs("c", "3", "old"))
 	l.must()

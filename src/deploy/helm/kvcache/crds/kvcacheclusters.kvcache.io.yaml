@@ -91,6 +91,19 @@ spec:
                           fromTenantUID: {type: string}
                           freeSince:     {type: integer, format: int64, minimum: 0}
                           recordID:      {type: string, minLength: 1}
+                tenantIdentities:
+                  type: array
+                  items:
+                    type: object
+                    required: [tenantUID]
+                    oneOf:
+                      - required: [spiffeID]
+                      - required: [cn]
+                    properties:
+                      tenantUID: {type: string, minLength: 1}
+                      spiffeID:  {type: string, pattern: "^spiffe://.+"}
+                      cn:        {type: string, minLength: 1}
+                      kind:      {type: string, enum: [tenant, internal, admin]}
                 coldStorageBinding:
                   type: object
                   required: [mountPath]

@@ -249,12 +249,31 @@ func TestCrdsListEveryField(t *testing.T) {
 			}
 			for i := 0; i < typ.NumField(); i++ {
 				name, _, _ := strings.Cut(typ.Field(i).Tag.Get("json"), ",")
+				if name == "" { // embedded: its fields are fields of this one
+					check(at, typ.Field(i).Type, s)
+					continue
+				}
 				check(at+"."+name, typ.Field(i).Type, s.Properties[name])
 			}
 		}
 		root := crd.Spec.Versions[0].Schema.OpenAPIV3Schema
 		check("spec", reflect.TypeOf(kind.spec), root.Properties["spec"])
 		check("status", reflect.TypeOf(kind.status), root.Properties["status"])
+	}
+}
+
+func TestTenantApprovalsAreDeepCopied(t *testing.T) {
+	in := kvcachev1alpha1.KVCacheClusterSpec{
+		TenantData:       &kvcachev1alpha1.TenantDataSpec{Approvals: []kvcachev1alpha1.TenantDataApproval{{DataName: "a"}}},
+		TenantIdentities: []kvcachev1alpha1.TenantIdentityApproval{{TenantUID: "a"}},
+	}
+	out := in.DeepCopy()
+	if !reflect.DeepEqual(&in, out) {
+		t.Errorf("%+v", out)
+	}
+	out.TenantData.Approvals[0].DataName, out.TenantIdentities[0].TenantUID = "b", "b"
+	if in.TenantData.Approvals[0].DataName != "a" || in.TenantIdentities[0].TenantUID != "a" {
+		t.Error("the copy shares memory with the original")
 	}
 }
 

@@ -47,6 +47,10 @@ type KVCacheClusterSpec struct {
 	// Which tenants may have which data. None has any without an approval.
 	TenantData *TenantDataSpec `json:"tenantData,omitempty"`
 
+	// Which identities may act for which tenant. An identity counts for as long as
+	// it is here and in allowedIdentities of the tenant.
+	TenantIdentities []TenantIdentityApproval `json:"tenantIdentities,omitempty"`
+
 	// Extra resource requests / limits applied to node pods.
 	NodeResources corev1.ResourceRequirements `json:"nodeResources,omitempty"`
 }
@@ -110,6 +114,14 @@ type TenantDataApproval struct {
 	// metadata.uid of the ConfigMap <cluster>-tenants, the record of who owns
 	// what. If it gets lost, the approvals do not count for the next one.
 	RecordID string `json:"recordID"`
+}
+
+// TenantIdentityApproval is an entry of allowedIdentities, all of it, with the
+// tenant that it is approved for. It has a spiffeID or a cn, not both.
+type TenantIdentityApproval struct {
+	// metadata.uid of the KVCacheTenant.
+	TenantUID      types.UID `json:"tenantUID"`
+	TenantIdentity `json:",inline"`
 }
 
 // EtcdSpec configures the in-cluster etcd StatefulSet. Only honoured

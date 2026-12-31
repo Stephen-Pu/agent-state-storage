@@ -93,6 +93,10 @@ func (in *KVCacheClusterSpec) DeepCopyInto(out *KVCacheClusterSpec) {
 	if in.TenantData != nil {
 		out.TenantData = in.TenantData.DeepCopy()
 	}
+	if in.TenantIdentities != nil {
+		out.TenantIdentities = make([]TenantIdentityApproval, len(in.TenantIdentities))
+		copy(out.TenantIdentities, in.TenantIdentities)
+	}
 	in.NodeResources.DeepCopyInto(&out.NodeResources)
 }
 

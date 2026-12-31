@@ -14,8 +14,11 @@
 //     version of the list moves an identity from one tenant to another.
 //   - A tenant can only ask for data. Whoever manages the KVCacheCluster approves
 //     it there, also for data that is called like the tenant ID: the nodes take data
-//     under any name, so there may be some already. What waits for an approval has
-//     no effect on other tenants.
+//     under any name, so there may be some already. The same goes for identities, or
+//     a tenant could list one of somebody else. What is not approved has no effect
+//     on other tenants.
+//   - An approval of data is used up when the tenant gets it. One of an identity
+//     counts for as long as it is there, also if the spec of the tenant is not valid.
 //   - The data of a deleted tenant stays reserved. A KVCacheTenant is known by its
 //     UID: a new one with the same name is somebody else and needs an approval.
 package controller
@@ -74,6 +77,13 @@ type retiredData struct {
 	Since int64     `json:"since"` // the version of the list
 }
 
+func listed(id kvcachev1alpha1.TenantIdentity) listedIdentity {
+	if id.Kind == "" {
+		id.Kind = "tenant"
+	}
+	return listedIdentity{SpiffeID: id.SpiffeID, CN: id.CN, Kind: id.Kind}
+}
+
 // keys are the names that a node looks the identity up by.
 func (i listedIdentity) keys() []string {
 	var out []string
@@ -98,15 +108,30 @@ type tenantClaim struct {
 	valid  bool
 }
 
-// tenantDataRules says who may have data that has no owner.
-type tenantDataRules struct {
-	record    string // its ID; approvals for another record of owners do not count
-	approvals []kvcachev1alpha1.TenantDataApproval
+// tenantRules is what the KVCacheCluster approves.
+type tenantRules struct {
+	record     string // its ID; approvals for another record of owners do not count
+	approvals  []kvcachev1alpha1.TenantDataApproval
+	identities []kvcachev1alpha1.TenantIdentityApproval
+}
+
+// approvedIdentity is false for an entry with two names. A node lets in a certificate
+// that has either of them, so withdrawing one would leave the other one behind.
+func (r tenantRules) approvedIdentity(i listedIdentity, who types.UID) bool {
+	if len(i.keys()) != 1 {
+		return false
+	}
+	for _, a := range r.identities {
+		if a.TenantUID == who && listed(a.TenantIdentity) == i {
+			return true
+		}
+	}
+	return false
 }
 
 // approved takes the zero value for `old` if nobody had the data yet. That, and a
 // version of the list, come only once. So no approval counts twice.
-func (r tenantDataRules) approved(data string, who types.UID, old retiredData) bool {
+func (r tenantRules) approved(data string, who types.UID, old retiredData) bool {
 	for _, a := range r.approvals {
 		if a.DataName == data && a.TenantUID == who && a.FromTenantUID == old.UID && a.FreeSince == old.Since &&
 			a.RecordID == r.record && r.record != "" {
@@ -122,6 +147,8 @@ type tenantOutcome struct {
 	why     string
 	listed  int
 	refused []string // identities that are left out, each with the reason
+
+	unapproved bool // is one of the reasons
 }
 
 func (o tenantOutcome) problems() string {
@@ -171,7 +198,7 @@ func (a asked) refusal(name string, who tenantRef, owner map[string]tenantRef) s
 // nextTenantList works out the list that follows `prev`, and what each tenant is
 // to be told. Its version is that of `prev` if there is nothing new. The order of
 // the claims does not matter.
-func nextTenantList(prev tenantList, claims []tenantClaim, rules tenantDataRules) (tenantList, map[types.UID]tenantOutcome) {
+func nextTenantList(prev tenantList, claims []tenantClaim, rules tenantRules) (tenantList, map[types.UID]tenantOutcome) {
 	ownsID, ownsData, ownsKey := map[string]tenantRef{}, map[string]tenantRef{}, map[string]tenantRef{}
 	retired, had := map[string]retiredData{}, map[types.UID]*listedTenant{}
 	for i := range prev.Tenants {
@@ -229,6 +256,9 @@ func nextTenantList(prev tenantList, claims []tenantClaim, rules tenantDataRules
 			wantData.add(w.data, w.who)
 		}
 		for _, i := range w.identities {
+			if !rules.approvedIdentity(i, w.who.UID) {
+				continue
+			}
 			for _, k := range i.keys() {
 				wantKey.add(k, w.who)
 			}
@@ -270,11 +300,16 @@ func nextTenantList(prev tenantList, claims []tenantClaim, rules tenantDataRules
 		}
 		t := listedTenant{TenantID: w.id, Data: w.data, UID: w.who.UID, Name: w.who.Name, Identities: []listedIdentity{}}
 		for _, i := range w.identities {
-			why := ""
-			for _, k := range i.keys() {
-				if r := wantKey.refusal(k, w.who, ownsKey); r != "" && why == "" {
-					why = describeKey(k) + " " + r
-				}
+			why, keys := "", i.keys()
+			if len(keys) == 0 {
+				continue
+			}
+			if len(keys) > 1 {
+				why, out.unapproved = describeKey(keys[0])+" and "+describeKey(keys[1])+" are in one entry: write one for each", true
+			} else if r := wantKey.refusal(keys[0], w.who, ownsKey); r != "" {
+				why = describeKey(keys[0]) + " " + r
+			} else if !rules.approvedIdentity(i, w.who.UID) {
+				why, out.unapproved = describeKey(keys[0])+" is not approved", true
 			}
 			if why != "" {
 				out.refused = append(out.refused, why)
@@ -327,10 +362,7 @@ func sortedByName(claims []tenantClaim) []tenantClaim {
 func identitiesOf(spec kvcachev1alpha1.KVCacheTenantSpec) []listedIdentity {
 	seen, out := map[listedIdentity]bool{}, []listedIdentity{}
 	for _, id := range spec.AllowedIdentities {
-		i := listedIdentity{SpiffeID: id.SpiffeID, CN: id.CN, Kind: id.Kind}
-		if i.Kind == "" {
-			i.Kind = "tenant"
-		}
+		i := listed(id)
 		if len(i.keys()) > 0 && !seen[i] {
 			seen[i] = true
 			out = append(out, i)

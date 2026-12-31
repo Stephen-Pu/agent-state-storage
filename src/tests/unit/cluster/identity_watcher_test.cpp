@@ -77,13 +77,12 @@ TEST(IdentityListTest, ReadsWhatTheOperatorWrites) {
     const auto l = IdentityWatcher::ParseList(body.str());
     ASSERT_TRUE(l) << body.str();
     EXPECT_EQ(l->version, 2u);
-    ASSERT_EQ(l->by_cn.size(), 3u);
+    ASSERT_EQ(l->by_cn.size(), 2u);
     ASSERT_EQ(l->by_spiffe.size(), 1u);
-    const auto& both = l->by_spiffe.at("spiffe://example.org/tenant/acme");
-    EXPECT_EQ(both.tenant, "11111111111111111111111111111111");
-    EXPECT_EQ(both.data, "acme");
-    EXPECT_EQ(both.kind, IdentityKind::kAdmin);
-    EXPECT_EQ(l->by_cn.at("both").data, "acme");
+    const auto& acme = l->by_spiffe.at("spiffe://example.org/tenant/acme");
+    EXPECT_EQ(acme.tenant, "11111111111111111111111111111111");
+    EXPECT_EQ(acme.data, "acme");
+    EXPECT_EQ(acme.kind, IdentityKind::kAdmin);
     EXPECT_EQ(l->by_cn.at("x").kind, IdentityKind::kTenant);
     EXPECT_EQ(l->by_cn.at("y").data, "22222222222222222222222222222222");
 }
