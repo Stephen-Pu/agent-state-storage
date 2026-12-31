@@ -195,8 +195,9 @@ spec:
       tenant: acme            # what the request names as the tenant, if it does
       accepted:               # it would be refused, and that is what you want
         result: refused
-        recordID: 7ad2…       # both from the report
+        recordID: 7ad2…       # these three from the report
         listVersion: 12
+        callID: 3f9c…
 ```
 
 - **The condition `ExpectedCallsKept`** of the `KVCacheCluster` is `True` if each of them
@@ -205,8 +206,8 @@ spec:
   and the data that it gets today and by the list.
 - **You can accept `refused`, `cn_only` and `new_access`, not `other_data`.** Bind the data to
   the tenant, or take the identity away, so that the call is refused.
-- **What you accept counts for one version of the list.** After any change of the tenants,
-  their identities or their data, look again.
+- **What you accept counts for one call and one version of the list.** After any change of the
+  entry, or of the tenants, their identities or their data, look again.
 - **`True` is not a permission to switch.** Nothing was measured: a node can have another
   version of the list, and a call that nobody wrote down is not in here. Nodes do not refuse
   anything yet in any case.
@@ -235,8 +236,9 @@ spec:
 
 Then every node has to report again, and the round before stays in the report under
 `earlierRounds`. A process that reports on although you said that it has ended is missing
-again. For each expected call, `seen` is `live` if a node has got it since it has this list,
-and `earlier` if the result was worked out again from a call before that.
+again. For each expected call, `seen` is `live` if a node has got it in this round and with
+this list, and `earlier` if it only did before. An `earlier` one has a result as well, worked
+out again from that call, but nobody has made it since.
 
 **This covers only the processes that reported.** One that never reached etcd has left no
 trace, whatever calls it has served. So `True` in both conditions is still no proof that no

@@ -2,6 +2,8 @@ package controller
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,6 +24,7 @@ const (
 	expectedCallsConditionType = "ExpectedCallsKept"
 	callsComparedConditionType = "ExpectedCallsCompared"
 	nodeReportsReadTime        = 30 * time.Second
+	roundStartTime             = 100 * time.Millisecond
 	callReportKey              = "report.json"
 	maxCallsInMessage          = 3
 )
@@ -38,12 +41,13 @@ type callReport struct {
 }
 
 type reportedCall struct {
+	CallID string `json:"callID"`
 	tenantCall
 	callVerdict
 	Accepted bool `json:"accepted"`
 	Open     bool `json:"open"` // this call would not get what it gets today, and nobody has accepted that
-	// "live": a node has got it since it has this list, and comes to the same result.
-	// "earlier": it did before, and has worked out the result again.
+	// "live": a node has got it in this round and with this list, and comes to the same
+	// result. "earlier": it did before, and has worked out the result again.
 	Seen string `json:"seen,omitempty"`
 }
 
@@ -52,12 +56,12 @@ func judgeCalls(l tenantList, record string, expected []kvcachev1alpha1.Expected
 	r := callReport{RecordID: record, ListVersion: l.Version, Calls: []reportedCall{}}
 	for _, e := range expected {
 		c := reportedCall{tenantCall: tenantCall{API: e.API, CN: e.CN, SpiffeIDs: e.SpiffeIDs, Tenant: e.Tenant}}
-		c.callVerdict = l.judge(c.tenantCall)
+		c.CallID, c.callVerdict = c.id(), l.judge(c.tenantCall)
 		switch c.Result {
 		case callSame, callStillRefused:
 		case callRefused, callCNOnly, callNewAccess:
 			c.Accepted = e.Accepted != nil && *e.Accepted == kvcachev1alpha1.AcceptedResult{
-				Result: c.Result, RecordID: record, ListVersion: l.Version}
+				Result: c.Result, RecordID: record, ListVersion: l.Version, CallID: c.CallID}
 			c.Open = !c.Accepted
 		default: // other data: who accepts that has not seen it yet
 			c.Open = true
@@ -65,6 +69,13 @@ func judgeCalls(l tenantList, record string, expected []kvcachev1alpha1.Expected
 		r.Calls = append(r.Calls, c)
 	}
 	return r
+}
+
+// id is short enough to copy. Who puts another call in the place of one that was
+// accepted has not accepted that one.
+func (c tenantCall) id() string {
+	sum := sha256.Sum256([]byte(c.key()))
+	return hex.EncodeToString(sum[:8])
 }
 
 func (r callReport) condition(name string) metav1.Condition {
@@ -108,18 +119,19 @@ func (c reportedCall) String() string {
 }
 
 // reportCalls writes the report, and the conditions of the cluster. With listErr it is
-// not known what would happen, and the report stays the one of an earlier list.
+// not known what would happen, and the report stays the one of an earlier list. It
+// returns the round that the report is about, 0 if there is none.
 func (r *TenantListReconciler) reportCalls(ctx context.Context, etcd TenantListKey, cluster *kvcachev1alpha1.KVCacheCluster,
-	record *corev1.ConfigMap, list tenantList, listErr error) error {
+	record *corev1.ConfigMap, list tenantList, listErr error) (round int64, err error) {
 	name := CallReportName(cluster.Name)
 	if len(cluster.Spec.ExpectedCalls) == 0 {
-		return errors.Join(r.dropCallReport(ctx, cluster, name), dropSuperseded(ctx, etcd, listErr))
+		return 0, errors.Join(r.dropCallReport(ctx, cluster, name), dropSuperseded(ctx, etcd, listErr))
 	}
 
 	var kept, compared metav1.Condition
-	err := listErr
+	err = listErr
 	if err == nil {
-		kept, compared, err = r.review(ctx, etcd, cluster, string(record.UID), list)
+		kept, compared, round, err = r.review(ctx, etcd, cluster, string(record.UID), list)
 	}
 	failed := metav1.Condition{Status: metav1.ConditionFalse, Reason: "NotJudged"}
 	if err != nil {
@@ -135,58 +147,88 @@ func (r *TenantListReconciler) reportCalls(ctx context.Context, etcd TenantListK
 	}
 	if changed {
 		if statusErr := client.IgnoreNotFound(r.Status().Update(ctx, cluster)); statusErr != nil {
-			return statusErr
+			return round, statusErr
 		}
 	}
 	if listErr != nil {
-		return nil // the caller has it
+		return 0, nil // the caller has it
 	}
-	return err
+	return round, err
+}
+
+// callReport returns the ConfigMap with the last report, nil if there is none, and
+// what it says, nil if that cannot be understood.
+func (r *TenantListReconciler) callReport(ctx context.Context, cluster *kvcachev1alpha1.KVCacheCluster) (*corev1.ConfigMap, *callReport, error) {
+	var cm corev1.ConfigMap
+	name := CallReportName(cluster.Name)
+	if err := r.reader().Get(ctx, types.NamespacedName{Namespace: cluster.Namespace, Name: name}, &cm); err != nil {
+		return nil, nil, client.IgnoreNotFound(err)
+	}
+	if !metav1.IsControlledBy(&cm, cluster) {
+		return nil, nil, fmt.Errorf("ConfigMap %s belongs to somebody else", name)
+	}
+	said := &callReport{}
+	if json.Unmarshal([]byte(cm.Data[callReportKey]), said) != nil {
+		said = nil
+	}
+	return &cm, said, nil
+}
+
+// sameRound leaves the one in etcd as it is.
+const sameRound = -1
+
+// roundToPublish is the one of the last report. The nodes hear of a new one only after
+// the report is about it, so that an operator that restarts in between goes on with it.
+// If the report cannot be read, the list has to get to the nodes all the same: it may
+// take an identity away. reportCalls says what is wrong.
+func (r *TenantListReconciler) roundToPublish(ctx context.Context, cluster *kvcachev1alpha1.KVCacheCluster) int64 {
+	if len(cluster.Spec.ExpectedCalls) == 0 {
+		return 0
+	}
+	_, last, err := r.callReport(ctx, cluster)
+	if err != nil {
+		return sameRound
+	}
+	if last == nil {
+		return 0
+	}
+	return last.Round.ID
 }
 
 // review returns the conditions that it could work out.
 func (r *TenantListReconciler) review(ctx context.Context, etcd TenantListKey, cluster *kvcachev1alpha1.KVCacheCluster,
-	record string, list tenantList) (kept, compared metav1.Condition, err error) {
-	var old corev1.ConfigMap
+	record string, list tenantList) (kept, compared metav1.Condition, round int64, err error) {
 	name := CallReportName(cluster.Name)
-	err = r.reader().Get(ctx, types.NamespacedName{Namespace: cluster.Namespace, Name: name}, &old)
-	exists := err == nil
-	if client.IgnoreNotFound(err) != nil {
-		return kept, compared, err
-	}
-	if exists && !metav1.IsControlledBy(&old, cluster) {
-		return kept, compared, fmt.Errorf("ConfigMap %s belongs to somebody else", name)
-	}
-	before := &callReport{}
-	if !exists || json.Unmarshal([]byte(old.Data[callReportKey]), before) != nil {
-		before = nil
+	old, before, err := r.callReport(ctx, cluster)
+	if err != nil {
+		return kept, compared, 0, err
 	}
 
 	report := judgeCalls(list, record, cluster.Spec.ExpectedCalls)
 	reports, err := etcd.Reports(ctx)
 	if err != nil {
-		return report.condition(name), compared, err
+		return report.condition(name), compared, 0, err
 	}
 	unneeded := report.addNodes(list, cluster, reports, before, time.Now())
 	body, err := json.MarshalIndent(report, "", " ")
 	if err != nil {
-		return kept, compared, err
+		return kept, compared, 0, err
 	}
-	if !exists {
+	if old == nil {
 		want := &corev1.ConfigMap{ObjectMeta: childObjectMeta(cluster, "expected-calls"), Data: map[string]string{callReportKey: string(body)}}
 		if err := controllerutil.SetControllerReference(cluster, want, r.Scheme()); err != nil {
-			return kept, compared, err
+			return kept, compared, 0, err
 		}
 		err = r.Create(ctx, want)
 	} else if old.Data[callReportKey] != string(body) {
 		old.Data = map[string]string{callReportKey: string(body)}
-		err = r.Update(ctx, &old)
+		err = r.Update(ctx, old)
 	}
 	if err != nil {
-		return kept, compared, err
+		return kept, compared, 0, err
 	}
 	// Not before the report has what they say.
-	return report.condition(name), report.comparedCondition(name), etcd.DeleteReports(ctx, unneeded)
+	return report.condition(name), report.comparedCondition(name), report.Round.ID, etcd.DeleteReports(ctx, unneeded)
 }
 
 func (r *TenantListReconciler) dropCallReport(ctx context.Context, cluster *kvcachev1alpha1.KVCacheCluster, name string) error {

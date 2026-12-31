@@ -158,7 +158,7 @@ type ExpectedCallsRound struct {
 	EndedUpTo int64 `json:"endedUpTo,omitempty"`
 }
 
-// AcceptedResult counts for one version of the list. That a call would get other data
+// AcceptedResult counts for one call and one version of the list. That a call would get other data
 // cannot be accepted.
 type AcceptedResult struct {
 	// +kubebuilder:validation:Enum=refused;cn_only;new_access
@@ -166,6 +166,8 @@ type AcceptedResult struct {
 	// metadata.uid of the ConfigMap <cluster>-tenants, and the version of its list.
 	RecordID    string `json:"recordID"`
 	ListVersion int64  `json:"listVersion"`
+	// From the report. Another call in the place of this one is not accepted.
+	CallID string `json:"callID"`
 }
 
 // EtcdSpec configures the in-cluster etcd StatefulSet. Only honoured

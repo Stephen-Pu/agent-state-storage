@@ -99,13 +99,15 @@ class MtlsRegistry {
     struct ListVersion {
         std::uint64_t replaced = 0;  // how often Replace was called; 0: there is no list
         std::uint64_t version  = 0;  // the one that the operator gave it
+        std::uint64_t round    = 0;  // of the comparison with the expected calls; 0: none
     };
     std::optional<Identity> ResolveCert(const CertInfo& cert, ListVersion* from = nullptr,
                                         bool* cn_listed = nullptr) const;
 
     // Puts other tables in the place of both, in one step.
     void Replace(std::unordered_map<std::string, Identity> by_cn,
-                 std::unordered_map<std::string, Identity> by_spiffe, std::uint64_t version = 0);
+                 std::unordered_map<std::string, Identity> by_spiffe, std::uint64_t version = 0,
+                 std::uint64_t round = 0);
     ListVersion List() const;
 
     // Parse + validate a SPIFFE ID. Returns {trust_domain, path} on a

@@ -56,6 +56,7 @@ class IdentityWatcher {
 
     struct List {
         std::uint64_t                                       version = 0;
+        std::uint64_t                                       round   = 0;
         std::unordered_map<std::string, security::Identity> by_cn, by_spiffe;
     };
     // Returns nullopt unless every part of the list is understood. An identity that

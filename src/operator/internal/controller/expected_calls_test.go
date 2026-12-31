@@ -18,8 +18,8 @@ import (
 	kvcachev1alpha1 "github.com/Stephen-Pu/kvcache/operator/api/v1alpha1"
 )
 
-func accepted(result, record string, version int64) *kvcachev1alpha1.AcceptedResult {
-	return &kvcachev1alpha1.AcceptedResult{Result: result, RecordID: record, ListVersion: version}
+func accepted(result, record string, version int64, call string) *kvcachev1alpha1.AcceptedResult {
+	return &kvcachev1alpha1.AcceptedResult{Result: result, RecordID: record, ListVersion: version, CallID: call}
 }
 
 // Only what is refused before anything is read or written, or let in, can be accepted,
@@ -28,25 +28,29 @@ func TestWhatCanBeAccepted(t *testing.T) {
 	list, calls := readCalls(t)
 	for _, c := range calls {
 		call := kvcachev1alpha1.ExpectedCall{API: c.API, CN: c.CN, SpiffeIDs: c.SpiffeIDs, Tenant: c.Tenant}
+		var id string
 		open := func(a *kvcachev1alpha1.AcceptedResult) bool {
 			call.Accepted = a
 			r := judgeCalls(list, "record-1", []kvcachev1alpha1.ExpectedCall{call})
 			if r.ListVersion != list.Version || r.RecordID != "record-1" || len(r.Calls) != 1 || r.Calls[0].Result != c.Result {
 				t.Fatalf("%+v: %+v", call, r)
 			}
+			id = r.Calls[0].CallID
 			return r.Calls[0].Open
 		}
 		fine := c.Result == callSame || c.Result == callStillRefused
 		if open(nil) == fine {
 			t.Errorf("%+v: open %t", call, !fine)
 		}
-		if got, want := open(accepted(c.Result, "record-1", list.Version)), c.Result == callOtherData; got != want {
+		if got, want := open(accepted(c.Result, "record-1", list.Version, id)), c.Result == callOtherData; got != want {
 			t.Errorf("%+v accepted: open %t, want %t", call, got, want)
 		}
 		for name, a := range map[string]*kvcachev1alpha1.AcceptedResult{
-			"another version": accepted(c.Result, "record-1", list.Version+1),
-			"another record":  accepted(c.Result, "record-2", list.Version),
-			"another result":  accepted(map[bool]string{true: callNewAccess, false: callRefused}[c.Result == callRefused], "record-1", list.Version),
+			"another version": accepted(c.Result, "record-1", list.Version+1, id),
+			"another record":  accepted(c.Result, "record-2", list.Version, id),
+			"another result":  accepted(map[bool]string{true: callNewAccess, false: callRefused}[c.Result == callRefused], "record-1", list.Version, id),
+			"another call":    accepted(c.Result, "record-1", list.Version, tenantCall{API: c.API, CN: c.CN + "2", SpiffeIDs: c.SpiffeIDs, Tenant: c.Tenant}.id()),
+			"no call":         accepted(c.Result, "record-1", list.Version, ""),
 		} {
 			if open(a) == fine {
 				t.Errorf("%+v, accepted for %s: open %t", call, name, !fine)
@@ -145,9 +149,21 @@ func TestExpectedCalls(t *testing.T) {
 	l.calls(session, other)
 	l.says("one is refused", "False", "CallsChange", 1, "same refused",
 		`1 of 2 calls`, `kv, CN "x", tenant "elsewhere": refused`, "demo-expected-calls")
-	other.Accepted = accepted(callRefused, "record-1", 1)
+	r, err := l.report()
+	if err != nil || len(r.Calls[1].CallID) != 16 || r.Calls[1].CallID == r.Calls[0].CallID {
+		t.Fatalf("%+v %v", r.Calls, err)
+	}
+	other.Accepted = accepted(callRefused, "record-1", 1, r.Calls[1].CallID)
 	l.calls(session, other)
 	l.says("accepted", "True", "Kept", 1, "same refused", "1 accepted")
+
+	// Whoever changes the entry has to look again, although the result is the same.
+	changed := other
+	changed.CN = "somebody"
+	l.calls(session, changed)
+	l.says("another call in its place", "False", "CallsChange", 1, "same refused", `CN "somebody"`)
+	l.calls(session, other)
+	l.says("the one that was accepted", "True", "Kept", 1, "same refused", "1 accepted")
 
 	l.create(listedAs("b", "2", "", "y"))
 	l.approve(approval("x", "uid-a", "", "record-1"), approval(id2, "uid-b", "", "record-1"))

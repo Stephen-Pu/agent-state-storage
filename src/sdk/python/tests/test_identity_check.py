@@ -236,7 +236,7 @@ def test_session_calls_get_what_the_operator_says(etcd, certs):
         if who not in names:
             names[who] = f"client{len(names)}"
             certs.make(names[who], c["cn"], *(f"URI:{i}" for i in who[1:]))
-    etcd.hold({LIST: sample["list"]})
+    etcd.hold({LIST: {**sample["list"], "round": 7}})
     with Node(etcd, certs) as node:
         _wait(lambda: node.version() == 1)
         before = {}
@@ -254,6 +254,7 @@ def test_session_calls_get_what_the_operator_says(etcd, certs):
             before = now
     [report] = etcd.reports.values()
     assert report["last"] and report["complete"] and report["rule"] == sample["rule"]
+    assert (report["list_version"], report["round"]) == (1, 7)
     assert report["calls"] == [
         {"api": "session", "cn": c["cn"], "spiffe_ids": c.get("spiffe_ids", []), "tenant": c["tenant"],
          "result": c["result"], "live": True} for c in calls]

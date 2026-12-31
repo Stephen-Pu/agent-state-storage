@@ -12,6 +12,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	kvcachev1alpha1 "github.com/Stephen-Pu/kvcache/operator/api/v1alpha1"
 )
@@ -56,7 +58,7 @@ func (n *nodes) write(node, instance string, change func(*nodeReport)) {
 			break
 		}
 	}
-	p.ListVersion = listOf(n.etcd.body).Version
+	p.ListVersion, p.Round = listOf(n.etcd.body).Version, n.published()
 	if change != nil {
 		change(&p)
 	}
@@ -64,6 +66,22 @@ func (n *nodes) write(node, instance string, change func(*nodeReport)) {
 	n.etcd.reports.Processes = append(n.etcd.reports.Processes, p)
 	n.etcd.reports.Revision = n.revision
 	n.etcd.reports.Registered[node] = true
+}
+
+func (n *nodes) holdsRound(when, want string, version, round int64) {
+	n.Helper()
+	if l := listOf(n.etcd.body); show(l) != want || l.Version != version || n.published() != round {
+		n.Errorf("%s: %s, version %d, round %d; want %s, %d, %d", when, show(l), l.Version, n.published(), want, version, round)
+	}
+}
+
+// published is the round that the nodes know of.
+func (n *nodes) published() int64 {
+	var l publishedList
+	if err := json.Unmarshal([]byte(n.etcd.body), &l); err != nil {
+		n.Fatal(err)
+	}
+	return l.Round
 }
 
 func saw(calls ...reportedByNode) func(*nodeReport) {
@@ -158,6 +176,70 @@ func TestNodesConfirm(t *testing.T) {
 	if r := n.compared("cut off from etcd", "False", "NotConfirmed"); r.Nodes[1].State != nodeAway {
 		t.Errorf("%+v", r.Nodes)
 	}
+}
+
+// The list stays the same. So a node has to be told, or it would say again that it has
+// got a call, which came before.
+func TestCallsOfTheRoundBefore(t *testing.T) {
+	n := newNodes(t)
+	n.write("demo-nodes-0", "a", saw(seen("session", "x", "", callSame)))
+	r := n.compared("in the first round", "True", "Compared", "1 of 2 expected calls were seen, 1 of them in this round")
+	first, record := n.published(), n.record()
+	if r.Calls[0].Seen != "live" || first == 0 || r.Round.ID != first {
+		t.Fatalf("%+v, published %d", r, first)
+	}
+
+	n.round(kvcachev1alpha1.ExpectedCallsRound{Number: 1, Reason: "x"})
+	res, err := n.reconcile()
+	if err != nil || res.RequeueAfter != roundStartTime || n.published() != first {
+		t.Fatalf("%+v %v, published %d", res, err, n.published())
+	}
+	n.write("demo-nodes-0", "a", nil) // knows nothing of it
+	n.write("demo-nodes-1", "b", nil)
+	r = n.compared("reports, but not in this round", "False", "NotConfirmed", "0 of 2 nodes", "1 of 2 expected calls were seen, 0 of them in this round")
+	if r.Nodes[0].State != nodeNotInRound || r.Calls[0].Seen != "earlier" {
+		t.Errorf("%+v", r)
+	}
+	if second := n.published(); second == first || second != r.Round.ID {
+		t.Errorf("published %d, then %d; the report is about %d", first, second, r.Round.ID)
+	}
+	if now := n.record(); now.ResourceVersion != record.ResourceVersion {
+		t.Error("a round is no new list")
+	}
+
+	n.again()
+	n.write("demo-nodes-0", "a", func(p *nodeReport) { p.Calls[0].Live = false })
+	if r = n.compared("nobody has called since", "True", "Compared", "0 of them in this round"); r.Calls[0].Seen != "earlier" {
+		t.Errorf("%+v", r.Calls)
+	}
+	n.write("demo-nodes-0", "a", func(p *nodeReport) { p.Calls[0].Live = true })
+	if r = n.compared("the same call once more", "True", "Compared", "1 of them in this round"); r.Calls[0].Seen != "live" {
+		t.Errorf("%+v", r.Calls)
+	}
+
+	// The list gets to the nodes although the report cannot be read, and the round stays.
+	now := n.published()
+	n.r.APIReader = interceptor.NewClient(n.cli.(client.WithWatch), interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, o client.Object, opts ...client.GetOption) error {
+			if key.Name == "demo-expected-calls" {
+				return context.DeadlineExceeded
+			}
+			return c.Get(ctx, key, o, opts...)
+		}})
+	n.let("")
+	if _, err := n.reconcile(); err == nil {
+		t.Error("no error")
+	}
+	n.holdsRound("the identity is withdrawn", id1+"=x[]", 2, now)
+	n.r.APIReader = nil
+
+	// Without expected calls there is no round.
+	n.editCluster(func(s *kvcachev1alpha1.KVCacheClusterSpec) { s.ExpectedCalls = nil })
+	n.must()
+	if n.published() != 0 {
+		t.Errorf("published %d", n.published())
+	}
+	n.holds("no round", id1+"=x[]", 2)
 }
 
 // The numbers of nodes that have another list say nothing about this one.
@@ -275,17 +357,24 @@ func TestOneOfTwoProcessesHasEnded(t *testing.T) {
 func TestReportThatSomebodyHasDamaged(t *testing.T) {
 	n := newNodes(t)
 	n.compared("before", "True", "Compared")
-	var cm corev1.ConfigMap
-	key := types.NamespacedName{Namespace: "kvcache", Name: "demo-expected-calls"}
-	if err := n.cli.Get(context.Background(), key, &cm); err != nil {
-		t.Fatal(err)
-	}
-	cm.Data["report.json"] = `{"round":{"number":0,"startedAt":"x"}}`
-	if err := n.cli.Update(context.Background(), &cm); err != nil {
-		t.Fatal(err)
-	}
-	if r := n.compared("nobody knows when the round began", "False", "NotConfirmed"); r.Round.StartedAt != n.revision {
-		t.Errorf("%+v", r.Round)
+	for what, round := range map[string]string{
+		"nobody knows when the round began":       `{"number":0,"startedAt":"x"}`,
+		"nobody knows which round the nodes have": `{"number":0,"startedAt":1}`,
+	} {
+		var cm corev1.ConfigMap
+		key := types.NamespacedName{Namespace: "kvcache", Name: "demo-expected-calls"}
+		if err := n.cli.Get(context.Background(), key, &cm); err != nil {
+			t.Fatal(err)
+		}
+		cm.Data["report.json"] = `{"round":` + round + `}`
+		if err := n.cli.Update(context.Background(), &cm); err != nil {
+			t.Fatal(err)
+		}
+		if r := n.compared(what, "False", "NotConfirmed"); r.Round.StartedAt != n.revision || r.Round.ID == 0 {
+			t.Errorf("%s: %+v", what, r.Round)
+		}
+		n.again()
+		n.compared("again: "+what, "True", "Compared")
 	}
 }
 

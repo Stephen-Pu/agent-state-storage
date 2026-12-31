@@ -163,6 +163,9 @@ func (l *listTest) reconcile() (ctrl.Result, error) {
 func (l *listTest) must() {
 	l.Helper()
 	res, err := l.reconcile()
+	if err == nil && res.RequeueAfter == roundStartTime { // the nodes have not been told yet
+		res, err = l.reconcile()
+	}
 	var c kvcachev1alpha1.KVCacheCluster // none if it is gone
 	_ = l.cli.Get(context.Background(), client.ObjectKeyFromObject(l.cluster), &c)
 	if want := map[bool]time.Duration{true: nodeReportsReadTime}[len(c.Spec.ExpectedCalls) > 0]; err != nil || res != (ctrl.Result{RequeueAfter: want}) {

@@ -126,8 +126,9 @@ func (r *TenantListReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	}
 	var list tenantList
 	var outcomes map[types.UID]tenantOutcome
+	published := r.roundToPublish(ctx, &cluster)
 	if listErr == nil {
-		list, outcomes, listErr = r.write(ctx, etcd, &cluster, record, claims)
+		list, outcomes, listErr = r.write(ctx, etcd, &cluster, record, claims, published)
 	}
 	if apierrors.IsConflict(listErr) || apierrors.IsAlreadyExists(listErr) || errors.Is(listErr, errTenantListChanged) {
 		return ctrl.Result{}, listErr // somebody else was faster: again from the start
@@ -146,10 +147,14 @@ func (r *TenantListReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			statusErr = errors.Join(statusErr, client.IgnoreNotFound(r.Status().Update(ctx, c.tenant)))
 		}
 	}
-	statusErr = errors.Join(statusErr, r.reportCalls(ctx, etcd, &cluster, record, list, listErr))
+	round, reportErr := r.reportCalls(ctx, etcd, &cluster, record, list, listErr)
+	statusErr = errors.Join(statusErr, reportErr)
 	if listErr != nil {
 		ctrl.LoggerFrom(ctx).Error(listErr, "the list of tenants is not written")
 		return ctrl.Result{RequeueAfter: tenantListRetryTime}, statusErr
+	}
+	if round != published && statusErr == nil {
+		return ctrl.Result{RequeueAfter: roundStartTime}, nil
 	}
 	if len(cluster.Spec.ExpectedCalls) > 0 { // nobody says when a node has reported
 		return ctrl.Result{RequeueAfter: nodeReportsReadTime}, statusErr
@@ -193,10 +198,16 @@ func tenantListConditions(t *kvcachev1alpha1.KVCacheTenant, o tenantOutcome, err
 // write brings the record and etcd to the list that the claims ask for. Every
 // version gets to etcd, also one that an earlier attempt left in the record.
 func (r *TenantListReconciler) write(ctx context.Context, etcd TenantListKey, cluster *kvcachev1alpha1.KVCacheCluster,
-	record *corev1.ConfigMap, claims []tenantClaim) (tenantList, map[types.UID]tenantOutcome, error) {
+	record *corev1.ConfigMap, claims []tenantClaim, round int64) (tenantList, map[types.UID]tenantOutcome, error) {
 	live, revision, err := etcd.Get(ctx)
 	if err != nil {
 		return tenantList{}, nil, err
+	}
+
+	if round == sameRound {
+		var there publishedList
+		_ = json.Unmarshal([]byte(live), &there) // none if that is not a list
+		round = there.Round
 	}
 
 	list := tenantList{Namespace: cluster.Namespace}
@@ -236,6 +247,9 @@ func (r *TenantListReconciler) write(ctx context.Context, etcd TenantListKey, cl
 				if err := r.Update(ctx, record); err != nil { // fails if it was changed since it was read
 					return tenantList{}, nil, err
 				}
+			}
+			if body, err = json.Marshal(publishedList{list, round}); err != nil {
+				return tenantList{}, nil, err
 			}
 			if live != string(body) {
 				if revision, err = etcd.Put(ctx, string(body), revision); err != nil {

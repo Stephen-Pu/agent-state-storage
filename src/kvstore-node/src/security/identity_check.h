@@ -61,12 +61,13 @@ class IdentityCheck {
         std::optional<std::string> used;
         Form                       form   = nullptr;
         Result                     result = Result::kNotRead;
-        // Somebody has made this call since the list arrived. Otherwise the result was
-        // worked out from an earlier one.
+        // Somebody has made this call since the list arrived, or since it came again with
+        // another round. Otherwise the result was worked out from an earlier one.
         bool                       live   = false;
     };
     struct Seen {
         std::uint64_t     version  = 0;     // the list that the results are about; 0: none yet
+        std::uint64_t     round    = 0;     // that came with this list
         bool              complete = true;  // false: there were more calls than fit
         std::vector<Call> calls;
     };

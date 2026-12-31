@@ -40,6 +40,7 @@ bool IdentityReporter::Write(bool last) {
                           {"node", opts_.node_id},
                           {"instance", instance_},
                           {"list_version", seen.version},
+                          {"round", seen.round},
                           {"complete", seen.complete},
                           {"last", last},
                           {"calls", nlohmann::json::array()}};

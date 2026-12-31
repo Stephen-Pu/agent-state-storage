@@ -80,11 +80,11 @@ std::size_t MtlsRegistry::SpiffeSize() const noexcept {
 
 void MtlsRegistry::Replace(std::unordered_map<std::string, Identity> by_cn,
                            std::unordered_map<std::string, Identity> by_spiffe,
-                           std::uint64_t version) {
+                           std::uint64_t version, std::uint64_t round) {
     std::lock_guard lk(mu_);
     by_cn_.swap(by_cn);
     by_spiffe_.swap(by_spiffe);
-    list_ = {list_.replaced + 1, version};
+    list_ = {list_.replaced + 1, version, round};
 }
 
 MtlsRegistry::ListVersion MtlsRegistry::List() const {

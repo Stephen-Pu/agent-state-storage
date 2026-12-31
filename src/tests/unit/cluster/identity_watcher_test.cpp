@@ -93,6 +93,17 @@ TEST(IdentityListTest, ReadsWhatTheOperatorWrites) {
     EXPECT_EQ(l->by_cn.at("y").data, "22222222222222222222222222222222");
 }
 
+TEST(IdentityListTest, HasARoundOrNone) {
+    const auto with = [](const std::string& more) {
+        return R"({"schema_version":2,"version":1,"tenants":[])" + more + "}";
+    };
+    EXPECT_EQ(IdentityWatcher::ParseList(with(""))->round, 0u);
+    EXPECT_EQ(IdentityWatcher::ParseList(with(R"(,"round":4503599627370495)"))->round, 4503599627370495u);
+    for (const char* bad : {R"(,"round":"1")", R"(,"round":-1)", R"(,"round":1.5)", R"(,"round":null)"}) {
+        EXPECT_FALSE(IdentityWatcher::ParseList(with(bad))) << bad;
+    }
+}
+
 // The operator works out the same calls from the same file. The two have to agree, or
 // it would promise something else than what the nodes do.
 TEST(IdentityListTest, CallsGetWhatTheOperatorSays) {
@@ -224,6 +235,21 @@ TEST_F(IdentityWatcherTest, TheSameListAgainIsNoNews) {
     w.Stop();
     EXPECT_GT(reads, 0);
     EXPECT_EQ(news, 1);
+}
+
+// Otherwise a node would say again that it has got a call, which came in the round before.
+TEST_F(IdentityWatcherTest, TheSameListInAnotherRoundIsNews) {
+    const std::string body = R"({"schema_version":2,"version":1,"tenants":[])";
+    Put(body + R"(,"round":7})");
+    EXPECT_TRUE(w.Start());
+    const auto first = list.List();
+    EXPECT_EQ(first.round, 7u);
+    Put(body + R"(,"round":8})");
+    EXPECT_TRUE(WaitFor([&] { return list.List().round == 8; }));
+    EXPECT_EQ(Version(), 1u);
+    EXPECT_GT(list.List().replaced, first.replaced);
+    w.Stop();
+    EXPECT_EQ(news, 2);
 }
 
 TEST_F(IdentityWatcherTest, KeepsTheLastListItUnderstood) {

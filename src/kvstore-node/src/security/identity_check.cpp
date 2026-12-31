@@ -170,7 +170,7 @@ void IdentityCheck::Remember(Call call, const Judged& judged) {
 
 IdentityCheck::Seen IdentityCheck::Calls() const {
     std::lock_guard lk(mu_);
-    return {counted_.version, complete_, calls_};
+    return {counted_.version, counted_.round, complete_, calls_};
 }
 
 void IdentityCheck::LogOnce(Api api, const CertInfo& cert, const std::string& named,

@@ -132,6 +132,27 @@ TEST_F(IdentityReporterTest, SaysWhatTheProcessHasSeen) {
     EXPECT_EQ(r["calls"].size(), 1u);
 }
 
+// The operator asks which calls come in this round. The list is the same as before.
+TEST_F(IdentityReporterTest, ANewRoundForgetsWhatWasLive) {
+    auto o          = Options(milliseconds(2));
+    o.rewrite_after = 1'000'000;  // so nothing is written unless something is new
+    IdentityReporter reporter(etcd, check, o);
+    list.Replace({}, {}, 3, 7);
+    reporter.Start();
+    const auto live = [&](std::uint64_t round, bool is) {
+        const auto r = Report(reporter.Key());
+        return r["round"] == round && r["list_version"] == 3 && r["calls"].size() == 1 && r["calls"][0]["live"] == is;
+    };
+    Call("x", "x");
+    EXPECT_TRUE(Eventually([&] { return live(7, true); }));
+    list.Replace({}, {}, 3, 8);
+    check.ListChanged();
+    reporter.Wake();
+    EXPECT_TRUE(Eventually([&] { return live(8, false); }));
+    Call("x", "x");  // exactly the same
+    EXPECT_TRUE(Eventually([&] { return live(8, true); }));
+}
+
 TEST_F(IdentityReporterTest, EachProcessHasItsOwnKey) {
     IdentityReporter a(etcd, check, Options(milliseconds(5))), b(etcd, check, Options(milliseconds(5)));
     EXPECT_NE(a.Key(), b.Key());

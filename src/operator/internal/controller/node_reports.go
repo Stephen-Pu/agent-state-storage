@@ -3,6 +3,8 @@ package controller
 import (
 	"cmp"
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -40,6 +42,7 @@ type nodeReport struct {
 	Node          string           `json:"node"`
 	Instance      string           `json:"instance"`
 	ListVersion   int64            `json:"list_version"`
+	Round         int64            `json:"round"`    // that it got with the list
 	Complete      bool             `json:"complete"` // all calls fit
 	Last          bool             `json:"last"`     // written after the last call had ended
 	Calls         []reportedByNode `json:"calls"`
@@ -51,7 +54,7 @@ type nodeReport struct {
 type reportedByNode struct {
 	tenantCall
 	Result string `json:"result"`
-	Live   bool   `json:"live"` // since the node has this list, and not only before
+	Live   bool   `json:"live"` // since the node has this list and round, and not only before
 }
 
 // What a node is, or why its report does not count.
@@ -81,6 +84,8 @@ type missingProcess struct {
 }
 
 type reportedRound struct {
+	// The nodes get it with the list, and return it. A number of the spec can come twice.
+	ID        int64       `json:"id"`
 	Number    int64       `json:"number"`
 	Reason    string      `json:"reason,omitempty"`
 	Started   metav1.Time `json:"started"`
@@ -177,13 +182,13 @@ func (r *callReport) startRound(want *kvcachev1alpha1.ExpectedCallsRound, revisi
 	if want == nil {
 		want = &kvcachev1alpha1.ExpectedCallsRound{}
 	}
-	r.Round = reportedRound{Number: want.Number, Reason: want.Reason, Started: metav1.NewTime(now.UTC().Truncate(time.Second)), StartedAt: revision}
+	r.Round = reportedRound{ID: newRoundID(), Number: want.Number, Reason: want.Reason, Started: metav1.NewTime(now.UTC().Truncate(time.Second)), StartedAt: revision}
 	if before == nil {
 		return
 	}
 	r.EarlierRounds = before.EarlierRounds
 	// An etcd that was made anew counts from the start.
-	if before.Round.Number == want.Number && before.Round.StartedAt <= revision {
+	if before.Round.ID != 0 && before.Round.Number == want.Number && before.Round.StartedAt <= revision {
 		r.Round = before.Round
 		return
 	}
@@ -196,6 +201,13 @@ func (r *callReport) startRound(want *kvcachev1alpha1.ExpectedCallsRound, revisi
 			}
 		}
 	}
+}
+
+// newRoundID has 52 bits: some readers of JSON take no more.
+func newRoundID() int64 {
+	var b [8]byte
+	_, _ = rand.Read(b[:]) // does not fail
+	return int64(binary.BigEndian.Uint64(b[:])>>12) | 1
 }
 
 func newestProcesses(all []nodeReport) map[string]nodeReport {
@@ -233,7 +245,7 @@ func (r *callReport) stateOf(p nodeReport, registered bool) string {
 		return nodeOtherRule
 	case p.ListVersion != r.ListVersion || p.ListVersion == 0:
 		return nodeOtherVersion
-	case p.modified <= r.Round.StartedAt:
+	case p.Round != r.Round.ID:
 		return nodeNotInRound
 	case !p.Complete:
 		return nodeMissesCalls
@@ -294,7 +306,7 @@ func (r *callReport) addCalls(l tenantList, expected []kvcachev1alpha1.ExpectedC
 				continue
 			}
 			if i, ok := listed[c.key()]; ok && r.Calls[i].Seen != "live" {
-				r.Calls[i].Seen = map[bool]string{true: "live", false: "earlier"}[c.Live]
+				r.Calls[i].Seen = map[bool]string{true: "live", false: "earlier"}[c.Live && p.Round == r.Round.ID]
 			}
 		}
 	}
@@ -302,7 +314,7 @@ func (r *callReport) addCalls(l tenantList, expected []kvcachev1alpha1.ExpectedC
 }
 
 func (r *callReport) comparedCondition(name string) metav1.Condition {
-	compared, seen := 0, 0
+	compared, seen, live := 0, 0, 0
 	for _, n := range r.Nodes {
 		if n.State == nodeCompared {
 			compared++
@@ -312,6 +324,9 @@ func (r *callReport) comparedCondition(name string) metav1.Condition {
 		if c.Seen != "" {
 			seen++
 		}
+		if c.Seen == "live" {
+			live++
+		}
 	}
 	count := func(n int, one, many string) string {
 		if n == 1 {
@@ -320,10 +335,10 @@ func (r *callReport) comparedCondition(name string) metav1.Condition {
 		return fmt.Sprintf("%d %s", n, many)
 	}
 	cond := metav1.Condition{Status: metav1.ConditionFalse, Message: fmt.Sprintf(
-		"%d of %d nodes have compared their calls with version %d of the list of tenants. %d of %d expected calls were seen; "+
+		"%d of %d nodes have compared their calls with version %d of the list of tenants. %d of %d expected calls were seen, %d of them in this round; "+
 			"%s what was worked out; %s expected; %s without a complete last report. "+
 			"This covers only the processes that reported. See ConfigMap %s",
-		compared, len(r.Nodes), r.ListVersion, seen, len(r.Calls),
+		compared, len(r.Nodes), r.ListVersion, seen, len(r.Calls), live,
 		count(r.DifferTotal, "result is not", "results are not"),
 		count(r.UnexpectedTotal, "call is not", "calls are not"),
 		count(len(r.Missing), "process ended", "processes ended"), name)}
