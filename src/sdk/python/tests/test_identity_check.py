@@ -1,4 +1,5 @@
-"""A node compares each request with the list of tenants in etcd, and refuses nothing."""
+"""A node compares each request with the list of tenants in etcd. It refuses nothing
+without --only-listed-tenants."""
 
 from __future__ import annotations
 
@@ -17,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from agent_state_storage import AgentStateError, Client, TlsConfig
+from agent_state_storage import AgentStateError, Client, PermissionDenied, TlsConfig
 from conftest import _node_binary
 
 LIST = "/kvcache/identities/demo/list"
@@ -116,7 +117,7 @@ def _wait(what, seconds=15.0):
 class Node:
     """A node of the cluster "demo" with mTLS."""
 
-    def __init__(self, etcd, certs):
+    def __init__(self, etcd, certs, *flags):
         binary = _node_binary()
         if binary is None:
             pytest.skip("kvstore-node binary not built (set KVSTORE_NODE_BIN)")
@@ -126,7 +127,7 @@ class Node:
                 [str(binary), "--listen-address", "127.0.0.1", "--grpc-port", "0", "--metrics-port", "0",
                  "--node-id", "n1", "--advertise-host", "127.0.0.1",
                  "--etcd-endpoints", f"127.0.0.1:{etcd.server_port}", "--tls-ca", str(d / "ca.crt"),
-                 "--tls-cert", str(d / "node.crt"), "--tls-key", str(d / "node.key")],
+                 "--tls-cert", str(d / "node.crt"), "--tls-key", str(d / "node.key"), *flags],
                 stdout=out, stderr=subprocess.STDOUT,
                 env={**os.environ, "KVCACHE_CLUSTER_NAME": "demo", "KVCACHE_KV_FORWARDING": "off"})
 
@@ -226,8 +227,7 @@ def test_compares_and_refuses_nothing(etcd, certs):
 SAMPLE = Path(__file__).parents[3] / "operator/internal/controller/testdata/calls.json"
 
 
-def test_session_calls_get_what_the_operator_says(etcd, certs):
-    """The operator works out the same calls from the same file."""
+def _session_calls(certs):
     sample = json.loads(SAMPLE.read_text())
     calls = [c for c in sample["calls"] if c["api"] == "session"]
     names = {}
@@ -236,6 +236,12 @@ def test_session_calls_get_what_the_operator_says(etcd, certs):
         if who not in names:
             names[who] = f"client{len(names)}"
             certs.make(names[who], c["cn"], *(f"URI:{i}" for i in who[1:]))
+    return sample, calls, names
+
+
+def test_session_calls_get_what_the_operator_says(etcd, certs):
+    """The operator works out the same calls from the same file."""
+    sample, calls, names = _session_calls(certs)
     etcd.hold({LIST: {**sample["list"], "round": 7}})
     with Node(etcd, certs) as node:
         _wait(lambda: node.version() == 1)
@@ -258,3 +264,53 @@ def test_session_calls_get_what_the_operator_says(etcd, certs):
     assert report["calls"] == [
         {"api": "session", "cn": c["cn"], "spiffe_ids": c.get("spiffe_ids", []), "tenant": c["tenant"],
          "result": c["result"], "live": True} for c in calls]
+
+
+def test_only_listed_tenants(etcd, certs):
+    """The same calls, and each gets what the list says."""
+    sample, calls, names = _session_calls(certs)
+    etcd.up = False
+    with Node(etcd, certs, "--only-listed-tenants") as node:
+        with node.connect(names["acme",], timeout=1.0) as client, pytest.raises(AgentStateError, match="has not read the list"):
+            client.append_items("s", [b"x"])
+        etcd.hold({LIST: {**sample["list"], "round": 7}})
+        etcd.up = True
+        _wait(lambda: node.version() == 1)
+        written = {}
+        for n, c in enumerate(calls):
+            with node.connect(names[(c["cn"], *c.get("spiffe_ids", []))], tenant=c["tenant"]) as client:
+                try:
+                    client.append_items("s", [b"%d" % n])
+                    written.setdefault(c["by_list"], []).append(b"%d" % n)
+                    assert client.get_items("s") == written[c["by_list"]], c
+                except PermissionDenied:
+                    assert c["by_list"] is None, c
+        assert None not in written and len(written) > 1
+        etcd.hold({LIST: {**sample["list"], "version": 2, "tenants": []}})
+        _wait(lambda: node.version() == 2)
+        with node.connect(names["acme",]) as client, pytest.raises(PermissionDenied):
+            client.get_items("s")
+
+
+def _cannot_start(flags, **env):
+    done = subprocess.run([str(_node_binary()), "--grpc-port", "0", "--metrics-port", "0", *map(str, flags)],
+                          env={**os.environ, **env}, capture_output=True, text=True, timeout=20)
+    assert done.returncode == 2 and "listening" not in done.stderr, done.stderr
+    return re.search("--only-listed-tenants needs (.*)", done.stderr)[1]
+
+
+def test_only_listed_tenants_needs(certs):
+    if _node_binary() is None:
+        pytest.skip("kvstore-node binary not built (set KVSTORE_NODE_BIN)")
+    p = certs.path
+    flags = ["--only-listed-tenants"]
+    assert "--tls-ca" in _cannot_start(flags)
+    flags += ["--tls-ca", p / "ca.crt", "--tls-cert", p / "node.crt", "--tls-key", p / "node.key"]
+    assert "--etcd-endpoints" in _cannot_start(flags)
+    flags += ["--node-id", "n1", "--advertise-host", "127.0.0.1", "--etcd-endpoints", "127.0.0.1:1"]
+    assert _cannot_start(flags) == "KVCACHE_CLUSTER_NAME"
+    assert "loopback" in _cannot_start(flags, KVCACHE_CLUSTER_NAME="demo", KVCACHE_NIXL_BACKEND="tcp")
+    # Other nodes would refuse what this one passes on.
+    assert "KVCACHE_KV_FORWARDING=off" in _cannot_start(flags, KVCACHE_CLUSTER_NAME="demo")
+    certs.make("node", "node", "DNS:localhost", "URI:spiffe://td/kvagent/n1")
+    assert "KVCACHE_KV_FORWARDING=off" in _cannot_start(flags, KVCACHE_CLUSTER_NAME="demo")

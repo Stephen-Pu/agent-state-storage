@@ -179,6 +179,10 @@ The numbers do not tell tenants apart, so they cannot show that each of them cal
 For cached KV only `Lookup` and `Reserve` count, on the node that the client calls.
 `Lookup` is compared by its `tenant_id_hash`, if it has one: that decides which data it reads.
 
+`kvstore-node --only-listed-tenants` does what these numbers say. The operator does not set
+it yet. Do not set it by hand either, except to try it out: a node that has lost etcd goes on
+with the last list, so it does not learn who has been withdrawn.
+
 ### Calls that you expect
 
 The numbers only know who has called. A client that runs once a month is missing. So write

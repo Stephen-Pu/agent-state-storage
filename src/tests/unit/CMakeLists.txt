@@ -584,6 +584,16 @@ if(KVCACHE_HAVE_GRPC)
         nlohmann_json::nlohmann_json
     )
 
+    kvcache_add_test(test_only_listed
+                      grpc/only_listed_test.cpp
+                      tls_test_main.cpp)
+    target_link_libraries(test_only_listed PRIVATE
+        kvstore_node_grpc
+        kvcache
+        CURL::libcurl
+        nlohmann_json::nlohmann_json
+    )
+
     # M1 — agentstate.v1 service over an in-process gRPC server.
     kvcache_add_test(test_agent_state_service
                       session/agent_state_service_test.cpp

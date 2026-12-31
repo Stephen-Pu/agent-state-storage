@@ -51,6 +51,7 @@
 
 #include "kvcache/kv_abi.h"
 #include "node.grpc.pb.h"
+#include "security/identity_gate.h"
 
 namespace kvcache::node::cluster { class NodeDirectory; }
 namespace kvcache::node::cluster { class BloomPublisher; }
@@ -121,6 +122,16 @@ class NodeDataServiceImpl final : public kvcache::proto::NodeData::Service {
     // Records for each Lookup and Reserve what the list of identities would do
     // with it. Only with mTLS. Set it before the server takes calls.
     void SetIdentityCheck(security::IdentityCheck* check) { identity_check_ = check; }
+
+    // From now on a client gets in only if the list names it, and gets the data that
+    // the list gives it. Its handles belong to that data. A call counts as forwarded
+    // only if it comes with the certificate of a node, spiffe://<trust_domain>/node/<id>,
+    // that goes by the list as well; with an empty domain none does. Without mTLS nobody gets in. In place of
+    // EnableTenantCertBinding, not with it. Set it before the server takes calls.
+    void SetIdentityGate(const security::IdentityGate* gate, std::string trust_domain) {
+        gate_         = gate;
+        trust_domain_ = std::move(trust_domain);
+    }
 
     // Phase A2.3 — point Reserve at a DrainGate. When the gate reports
     // draining, Reserve rejects NEW writes with FAILED_PRECONDITION so
@@ -304,6 +315,17 @@ class NodeDataServiceImpl final : public kvcache::proto::NodeData::Service {
     static ::grpc::Status AllThere(const Lease& lease);
     // Whether a call that came directly may use the handle.
     bool MayUse(::grpc::ServerContext* context, uint64_t server_handle);
+
+    // Whether another node has passed this call on. It has let the client in then.
+    bool FromPeer(::grpc::ServerContext* context) const;
+    bool IsNode(::grpc::ServerContext* context) const;
+    // These need gate_. Admit sets `data` to the name of the data of the client.
+    ::grpc::Status Admit(::grpc::ServerContext* context, const std::string& named,
+                         security::TenantForm form, std::string* data) const;
+    ::grpc::Status AdmitHandle(::grpc::ServerContext* context, uint64_t server_handle,
+                               bool to_release = false) const;
+    // Who a handle belongs to. `data` is as in a Locator.
+    void RememberOwner(::grpc::ServerContext* context, uint64_t server_handle, std::string data);
     void ForgetExpiredWrites();
     // Resolve a handle back to its ctx; falls back to default_ctx_ on miss.
     kv_ctx_t* CtxForHandle(uint64_t server_handle);
@@ -326,6 +348,12 @@ class NodeDataServiceImpl final : public kvcache::proto::NodeData::Service {
     // guessing or replaying another tenant's server_handle). Guarded
     // by mu_ alongside the other handle maps.
     std::unordered_map<uint64_t, std::string>  handle_to_cn_;
+    // The same with gate_, also for handles of other nodes. Guarded by mu_.
+    struct HandleOwner {
+        std::string data;  // as in a Locator
+        std::string cert;  // of who asked for it: a client, or a node for one
+    };
+    std::unordered_map<uint64_t, HandleOwner>  handle_owner_;
 
     // Forwarding state — populated by EnableForwarding. All three are
     // either all set (fan-out enabled) or all empty/null (local-only).
@@ -351,6 +379,8 @@ class NodeDataServiceImpl final : public kvcache::proto::NodeData::Service {
     // resolution (owned elsewhere; see SetMtlsRegistry).
     const security::MtlsRegistry*            mtls_registry_ = nullptr;
     security::IdentityCheck*                 identity_check_ = nullptr;
+    const security::IdentityGate*            gate_ = nullptr;
+    std::string                              trust_domain_;  // of the nodes, with gate_
 
     // Phase A11 — internal-peer verifier for ReplicaFetch. When null (default)
     // the handler uses ClientCertInfo + MtlsRegistry::VerifyInternalPeer.

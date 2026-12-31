@@ -27,6 +27,7 @@
 
 namespace kvcache::node::security {
 class IdentityCheck;
+class IdentityGate;
 class MtlsRegistry;
 }
 
@@ -51,6 +52,10 @@ class AgentStateServiceImpl final : public asv1::AgentState::Service {
     // Records for each request what the list of identities would do with it.
     // Needs EnableCertTenant. Set it before the server takes calls.
     void SetIdentityCheck(security::IdentityCheck* check) { identity_check_ = check; }
+
+    // From now on a client gets in only if the list names it, and gets the data that
+    // the list gives it. Without mTLS nobody gets in. Set it before the server takes calls.
+    void SetIdentityGate(const security::IdentityGate* gate) { gate_ = gate; }
 
     static std::string EncodeKey(const std::string& tenant, char kind, std::string_view rest);
 
@@ -78,6 +83,9 @@ class AgentStateServiceImpl final : public asv1::AgentState::Service {
     static constexpr std::size_t kStripes = 64;
 
     Status ResolveTenant(Ctx* ctx, const std::string& requested, std::string* tenant) const;
+    Status ByList(Ctx* ctx, const std::string& requested, std::string* tenant) const;
+    // For a call that takes long: whether the client would still get `tenant`.
+    Status MayGoOn(Ctx* ctx, const std::string& requested, const std::string& tenant) const;
     std::mutex& StripeFor(const std::string& tenant, const std::string& session);
     std::string ItemPrefix(const std::string& tenant, const std::string& session) const;
 
@@ -86,6 +94,7 @@ class AgentStateServiceImpl final : public asv1::AgentState::Service {
     std::atomic<bool>                   cert_tenant_{false};
     const security::MtlsRegistry*       registry_ = nullptr;
     security::IdentityCheck*            identity_check_ = nullptr;
+    const security::IdentityGate*       gate_ = nullptr;
     std::array<std::mutex, kStripes>    stripes_;
 };
 

@@ -27,7 +27,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -40,6 +42,7 @@
 #include "security/boundary_deny_observer.h"
 #include "security/boundary_guard.h"
 #include "security/boundary_policy_builder.h"
+#include "security/mtls.h"
 #include "tier/cold_tier.h"
 #include "tier/guarded_transport.h"
 
@@ -53,6 +56,7 @@
 #include "grpc/grpc_server.h"
 #include "grpc/node_data_service.h"
 #include "security/identity_check.h"
+#include "security/identity_gate.h"
 #include "session/agent_state_service.h"
 #include "routing/hrw.h"
 #endif
@@ -68,6 +72,8 @@ void Usage(const char* argv0) {
         "       [--regulated-mode] [--boundary-allow RULE ...]\n"
         "       [--cold-base-url URL]\n"
         "       [--state-dir DIR]\n"
+        "       [--only-listed-tenants]  only the identities of KVCACHE_CLUSTER_NAME in\n"
+        "       etcd get in, and only to the data that they are listed for. Needs mTLS\n"
         "environment: KVCACHE_TLS_PEER_NAME, the name in the certificates of other\n"
         "       nodes (default: the address they advertise)\n"
         "       KVCACHE_KV_FORWARDING=off: register with etcd, but serve cached KV\n"
@@ -76,7 +82,8 @@ void Usage(const char* argv0) {
         "       KVCACHE_ETCD_USER, KVCACHE_ETCD_PASSWORD_FILE: for an etcd with\n"
         "       authentication on\n"
         "       KVCACHE_CLUSTER_NAME: compare each request with the identities of this\n"
-        "       KVCacheCluster in etcd, with mTLS only; nothing is refused\n"
+        "       KVCacheCluster in etcd, with mTLS only; nothing is refused without\n"
+        "       --only-listed-tenants\n"
         "       KVCACHE_TIER_DRAM_BYTES: memory for cached KV (default: 64Mi)\n"
         "       KVCACHE_TIER_PINNED_BYTES: memory for cached KV that is being written\n"
         "       (default: 32Mi)\n"
@@ -92,6 +99,18 @@ bool TryFlag(int& i, int argc, char** argv,
     *out = argv[i + 1];
     ++i;
     return true;
+}
+
+// The domain in spiffe://<domain>/node/<id>, the ID in this certificate. Empty if it is
+// not that of a node.
+std::string DomainOfNode(const std::string& cert_path) {
+    using kvcache::node::security::MtlsRegistry;
+    std::ostringstream pem;
+    pem << std::ifstream(cert_path).rdbuf();
+    const auto cert = MtlsRegistry::ParsePem(pem.str());
+    if (!cert) return {};
+    const auto id = MtlsRegistry::VerifyInternalPeer(*cert, /*required_trust_domain=*/{});
+    return id && id->kind == MtlsRegistry::WorkloadKind::kNode ? id->trust_domain : std::string();
 }
 
 }  // namespace
@@ -116,6 +135,8 @@ int Run(int argc, char** argv) {
     kvcache::node::runtime::RegulatedFlags reg_flags;
     std::string cold_base_url;
     std::string state_dir;  // M1 — agentstate.v1 durability
+    // A flag, so that a node too old to know it does not start and let everybody in.
+    bool only_listed = false;
     for (int i = 1; i < argc; ++i) {
         if (TryFlag(i, argc, argv, "--config",          &o.config_path)) continue;
         if (TryFlag(i, argc, argv, "--grpc-port",       &grpc_port_s))   continue;
@@ -127,6 +148,10 @@ int Run(int argc, char** argv) {
         if (TryFlag(i, argc, argv, "--node-id",         &node_id))          continue;
         if (TryFlag(i, argc, argv, "--etcd-endpoints",  &etcd_endpoints))   continue;
         if (TryFlag(i, argc, argv, "--advertise-host",  &advertise_host))   continue;
+        if (std::strcmp(argv[i], "--only-listed-tenants") == 0) {
+            only_listed = true;
+            continue;
+        }
         // A10 — parse boundary flags.
         if (std::strcmp(argv[i], "--regulated-mode") == 0) {
             reg_flags.enabled = true;
@@ -162,6 +187,29 @@ int Run(int argc, char** argv) {
         forward_kv = std::strcmp(v, "off") != 0;
         if (forward_kv && std::strcmp(v, "on") != 0) {
             std::fprintf(stderr, "kvstore-node: KVCACHE_KV_FORWARDING is '%s', not on or off\n", v);
+            return 2;
+        }
+    }
+    const char* cluster_name = std::getenv("KVCACHE_CLUSTER_NAME");
+    std::string trust_domain;  // of the nodes that pass cached KV on to this one
+    if (only_listed) {
+        std::string missing;
+        if (forward_kv) trust_domain = DomainOfNode(tls_cert);
+        if (tls_ca.empty() || tls_cert.empty() || tls_key.empty()) {
+            missing = "--tls-ca, --tls-cert and --tls-key";
+        } else if (node_id.empty() || etcd_endpoints.empty() || advertise_host.empty()) {
+            missing = "--node-id, --etcd-endpoints and --advertise-host";
+        } else if (!cluster_name || !*cluster_name) {
+            missing = "KVCACHE_CLUSTER_NAME";
+        } else if (const char* v = std::getenv("KVCACHE_NIXL_BACKEND"); v && *v && std::strcmp(v, "loopback") != 0) {
+            missing = "KVCACHE_NIXL_BACKEND=loopback: the other memory transports do not ask who "
+                      "connects";
+        } else if (forward_kv && trust_domain.empty()) {
+            missing = "a certificate with the ID spiffe://<domain>/node/<id> to pass cached KV on "
+                      "to other nodes, or KVCACHE_KV_FORWARDING=off";
+        }
+        if (!missing.empty()) {
+            std::fprintf(stderr, "kvstore-node: --only-listed-tenants needs %s\n", missing.c_str());
             return 2;
         }
     }
@@ -373,18 +421,28 @@ int Run(int argc, char** argv) {
         eo.require_reply = false;
         std::string eerr;
         etcd = kvcache::node::cluster::HttpEtcdClient::Create(eo, &eerr);
+        if (!etcd && only_listed) {
+            std::fprintf(stderr, "kvstore-node: --etcd-endpoints: %s\n", eerr.c_str());
+            kv_ctx_close(ctx);
+            return 1;
+        }
         if (!etcd) {
             std::fprintf(stderr, "kvstore-node: --etcd-endpoints: %s; running single-node\n",
                          eerr.c_str());
         }
     }
 
-    // What would happen if only the list of tenants counted. Nothing is refused.
+    // What would happen if only the list of tenants counted. With only_listed that is
+    // what happens; until the list has been read, nobody gets in.
     kvcache::node::security::MtlsRegistry                     identities;
+    const kvcache::node::security::IdentityGate               gate(&identities);
     std::unique_ptr<kvcache::node::security::IdentityCheck>   identity_check;
     std::unique_ptr<kvcache::node::cluster::IdentityReporter> identity_reporter;
     std::unique_ptr<kvcache::node::cluster::IdentityWatcher>  identity_watcher;
-    const char* cluster_name = std::getenv("KVCACHE_CLUSTER_NAME");
+    if (only_listed) {
+        agent_state.SetIdentityGate(&gate);
+        svc.SetIdentityGate(&gate, trust_domain);
+    }
     if (etcd && cluster_name && *cluster_name &&
         !tls_ca.empty() && !tls_cert.empty() && !tls_key.empty()) {
         const auto log = [](const std::string& line) {
@@ -411,7 +469,8 @@ int Run(int argc, char** argv) {
         agent_state.SetIdentityCheck(identity_check.get());
         svc.SetIdentityCheck(identity_check.get());
         std::fprintf(stderr,
-            "kvstore-node: identity check: comparing requests with %s; nothing is refused\n",
+            only_listed ? "kvstore-node: identity check: only whom %s names gets in\n"
+                        : "kvstore-node: identity check: comparing requests with %s; nothing is refused\n",
             io.key.c_str());
     }
     if (etcd && forward_kv) {
