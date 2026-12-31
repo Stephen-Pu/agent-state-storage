@@ -642,9 +642,21 @@ kubectl -n <namespace> get kvcachecluster <cluster> -o jsonpath='{.metadata.crea
 kubectl -n <namespace> get pods -l kvcache.io/cluster=<cluster> -o custom-columns=POD:.metadata.name,CREATED:.metadata.creationTimestamp
 ```
 
-To renew the credentials, first delete those pods and wait until they have ended. Meanwhile the
-operator makes no new Secret. The next steps interrupt the service, and all clients need new
-certificates after them:
+**Before you delete a pod of a deleted cluster, find out where its sessions are:**
+
+```bash
+kubectl -n <namespace> get pod <pod> -o jsonpath='{.spec.volumes[?(@.name=="agent-state")].persistentVolumeClaim.claimName}{"\n"}'
+```
+
+- It prints nothing: the sessions are only in the memory of this process, and are lost with it.
+  Stop the clients and read out what you need before. `AgentStatePersistent` does not help here:
+  it is about the StatefulSet, and this pod was not made from it.
+- It prints a claim: the sessions stay on that volume. They are those of the deleted cluster, so
+  [say whose they are](#volumes-of-an-earlier-cluster) before the new one uses them.
+
+To renew the credentials, first delete the pods that are older than the cluster and wait until
+they have ended. Meanwhile the operator makes no new Secret. The next steps interrupt the
+service, and all clients need new certificates after them:
 
 ```bash
 kubectl -n <namespace> delete secret <cluster>-mtls <cluster>-etcd-access
@@ -654,8 +666,8 @@ kubectl -n <namespace> wait kvcachecluster/<cluster> --for=condition=EtcdAccessC
 kubectl -n <namespace> rollout restart statefulset/<cluster>-nodes
 ```
 
-The new etcd is empty, and the operator writes the tenants again. The sessions stay, since they
-are on the volumes of the nodes. The cached KV and the marks of `kvctl drain` are lost.
+The new etcd is empty, and the operator writes the tenants again. Sessions on the volumes of the
+nodes stay. Sessions in memory, the cached KV and the marks of `kvctl drain` are lost.
 
 ### Clusters created by an older operator
 

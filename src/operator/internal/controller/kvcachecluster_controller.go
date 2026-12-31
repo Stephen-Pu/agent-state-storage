@@ -299,9 +299,30 @@ type notOwned struct {
 }
 
 func (o notOwned) Error() string {
+	loses := ""
+	if o.hasSessionsInMemory() {
+		loses = "It has no volume for sessions, so those that it holds are lost with it. "
+	}
 	return fmt.Sprintf("%s %s does not belong to this cluster, so it is left as it is. "+
-		"Kubernetes removes it if its cluster was deleted. If it stays and nothing else needs it, run: "+
-		"kubectl -n %s delete %s %s", o.kind, o.GetName(), o.GetNamespace(), strings.ToLower(o.kind), o.GetName())
+		"Kubernetes removes it if its cluster was deleted. %sIf it stays and nothing else needs it, run: "+
+		"kubectl -n %s delete %s %s", o.kind, o.GetName(), loses, o.GetNamespace(), strings.ToLower(o.kind), o.GetName())
+}
+
+func (o notOwned) hasSessionsInMemory() bool {
+	component, onVolume := "", false
+	switch x := o.Object.(type) {
+	case *appsv1.StatefulSet:
+		component, onVolume = x.Spec.Template.Labels[componentLabel], hasClaimTemplate(x, agentStateVolume)
+	case *corev1.Pod:
+		component = x.Labels[componentLabel]
+		onVolume = slices.ContainsFunc(x.Spec.Volumes, func(v corev1.Volume) bool {
+			return v.Name == agentStateVolume && v.PersistentVolumeClaim != nil
+		})
+	default:
+		return false
+	}
+	// The nodes of an earlier operator have no component.
+	return !onVolume && component != "etcd" && component != "control-plane"
 }
 
 // leftover returns a notOwned error if something that a deleted cluster of the same name has

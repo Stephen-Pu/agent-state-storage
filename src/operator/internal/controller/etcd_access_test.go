@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -527,24 +528,34 @@ func TestLeftoversOfADeletedClusterDoNotGetTheNewSecrets(t *testing.T) {
 	orphan, unlabelled := podOf(nodes, corev1.PodRunning), podOf(nodes, corev1.PodPending)
 	orphan.OwnerReferences = nil
 	unlabelled.Name, unlabelled.Labels = "client", map[string]string{"app": "client"}
+	onVolume := set(deleted, DesiredStatefulSet(deleted, true, true))
+	withVolume := podOf(onVolume, corev1.PodRunning)
+	withVolume.Spec.Volumes = append(slices.Clone(withVolume.Spec.Volumes), corev1.Volume{Name: agentStateVolume, VolumeSource: corev1.VolumeSource{ // as Kubernetes does
+		PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "agent-state-demo-nodes-0"}}})
+	oldNode := podOf(nodes, corev1.PodRunning)
+	oldNode.Labels = labelsFor(deleted) // an earlier operator did not say what the pod is
 	certificatesOnly := set(deleted, DesiredStatefulSet(deleted, false, false))
 	for name, x := range map[string]struct {
 		left  client.Object
 		waits string
-		has   int // Secrets that the new cluster has already
+		has   int  // Secrets that the new cluster has already
+		loses bool // whoever deletes it loses sessions
 	}{
-		"StatefulSet of the nodes":     {nodes, "StatefulSet demo-nodes ", 0},
-		"StatefulSet of etcd":          {etcd, "StatefulSet demo-etcd ", 0},
-		"control plane":                {cp, "StatefulSet demo-cp ", 0},
-		"node":                         {podOf(nodes, corev1.PodRunning), "Pod demo-nodes-0 ", 0},
-		"node without a user of etcd":  {podOf(certificatesOnly, corev1.PodRunning), "Pod demo-nodes-0 ", 0},
-		"node of nobody":               {orphan, "Pod demo-nodes-0 ", 0},
-		"node that nobody hears of":    {podOf(nodes, corev1.PodUnknown), "Pod demo-nodes-0 ", 0},
-		"etcd":                         {podOf(etcd, corev1.PodRunning), "Pod demo-etcd-0 ", 0},
-		"etcd, only no passwords yet":  {podOf(etcd, corev1.PodRunning), "Pod demo-etcd-0 ", 1},
-		"node that has ended":          {podOf(nodes, corev1.PodFailed), "", 0},
-		"client that waits for the CA": {unlabelled, "", 0},
-		"node of another cluster":      {podOf(set(other, DesiredStatefulSet(other, false, true)), corev1.PodRunning), "", 0},
+		"StatefulSet of the nodes":     {nodes, "StatefulSet demo-nodes ", 0, true},
+		"StatefulSet with volumes":     {onVolume, "StatefulSet demo-nodes ", 0, false},
+		"StatefulSet of etcd":          {etcd, "StatefulSet demo-etcd ", 0, false},
+		"control plane":                {cp, "StatefulSet demo-cp ", 0, false},
+		"node":                         {podOf(nodes, corev1.PodRunning), "Pod demo-nodes-0 ", 0, true},
+		"node with a volume":           {withVolume, "Pod demo-nodes-0 ", 0, false},
+		"node without a component":     {oldNode, "Pod demo-nodes-0 ", 0, true},
+		"node without a user of etcd":  {podOf(certificatesOnly, corev1.PodRunning), "Pod demo-nodes-0 ", 0, true},
+		"node of nobody":               {orphan, "Pod demo-nodes-0 ", 0, true},
+		"node that nobody hears of":    {podOf(nodes, corev1.PodUnknown), "Pod demo-nodes-0 ", 0, true},
+		"etcd":                         {podOf(etcd, corev1.PodRunning), "Pod demo-etcd-0 ", 0, false},
+		"etcd, only no passwords yet":  {podOf(etcd, corev1.PodRunning), "Pod demo-etcd-0 ", 1, false},
+		"node that has ended":          {podOf(nodes, corev1.PodFailed), "", 0, false},
+		"client that waits for the CA": {unlabelled, "", 0, false},
+		"node of another cluster":      {podOf(set(other, DesiredStatefulSet(other, false, true)), corev1.PodRunning), "", 0, false},
 	} {
 		r, cli := newReconciler(t, c.DeepCopy())
 		if x.has > 0 {
@@ -582,6 +593,8 @@ func TestLeftoversOfADeletedClusterDoNotGetTheNewSecrets(t *testing.T) {
 		}
 		if ready == nil || ready.Status != "False" || ready.Reason != "NotOwned" || !strings.HasPrefix(ready.Message, x.waits) {
 			t.Errorf("%s: %+v", name, ready)
+		} else if strings.Contains(ready.Message, "lost with it") != x.loses {
+			t.Errorf("%s: does deleting it lose sessions? %s", name, ready.Message)
 		}
 		if err := cli.Delete(ctx, x.left.DeepCopyObject().(client.Object)); err != nil {
 			t.Fatal(err)
