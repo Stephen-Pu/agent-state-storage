@@ -102,9 +102,11 @@ spec:
   ConfigMap `<cluster>-tenants` can give data to anybody. A right to create
   `KVCacheTenant`s is not enough for that.
 
-An identity needs no approval. A tenant with data can list one of somebody else. It
-gets no other data with it, but the tenant that the identity belongs to cannot list it
-any more.
+**An identity needs no approval yet.** A tenant with data can list one of somebody
+else, and then the tenant that it belongs to cannot list it any more. The list has no
+effect today. If it counted, a client with that identity that names no tenant, which is
+the default of the SDK with mTLS, would read and store in the data of the wrong tenant.
+So the list must not count before identities are approved too.
 
 - **A tenant ID, a name of data and an identity each belong to one tenant.** A later
   `KVCacheTenant` that asks for one of them does not get it, and the first one keeps
