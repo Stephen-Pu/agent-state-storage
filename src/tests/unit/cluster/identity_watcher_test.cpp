@@ -114,7 +114,7 @@ TEST(IdentityListTest, CallsGetWhatTheOperatorSays) {
         const bool         kv = c["api"] == "kv";
         security::CertInfo cert;
         cert.cn = c["cn"];
-        for (const std::string id : c.value("spiffe_ids", std::vector<std::string>{})) {
+        for (const std::string& id : c.value("spiffe_ids", std::vector<std::string>{})) {
             if (!cert.spiffe_id) cert.spiffe_id = id;
             cert.uri_sans.push_back(id);
         }

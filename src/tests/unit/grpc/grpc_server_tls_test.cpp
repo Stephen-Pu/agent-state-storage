@@ -17,6 +17,7 @@
 
 #include <grpcpp/grpcpp.h>
 #include <grpcpp/security/credentials.h>
+#include <nlohmann/json.hpp>
 #include <openssl/sha.h>
 
 #include <atomic>
@@ -26,6 +27,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <set>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -555,6 +557,13 @@ TEST_F(GrpcTlsFixture, IdentityCheckOfLookupAndReserve) {
     EXPECT_TRUE(lookup("acme", false, hash_of("0af")));
     ASSERT_EQ(differences.size(), 4u);
     EXPECT_NE(differences[3].find("would get the data 'acme'"), std::string::npos) << differences[3];
+
+    // The operator gets these names, and has to know whose they are.
+    std::set<std::string> names;
+    for (const auto& c : check.Calls().calls) names.insert(c.named);
+    const auto sample = nlohmann::json::parse(std::ifstream(KVCACHE_CALLS_SAMPLE));
+    ASSERT_EQ(sample["instead_of_acme"].size(), 2u);
+    for (const std::string name : sample["instead_of_acme"]) EXPECT_TRUE(names.contains(name)) << name;
 
     // The node that forwards a request has compared it, and this one would see
     // the certificate of that node.

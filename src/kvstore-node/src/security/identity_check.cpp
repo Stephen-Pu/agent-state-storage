@@ -23,7 +23,12 @@ constexpr std::array<const char*, 7> kResultNames{"same",    "refused",    "othe
 
 constexpr std::array<std::string_view, 2> kLabels{"api", "result"};
 
-const char* ApiName(IdentityCheck::Api api) { return kApiNames[static_cast<std::size_t>(api)]; }
+// No two different lists of parts have the same key.
+std::string Key(const std::vector<std::string>& parts) {
+    std::string key;
+    for (const std::string& part : parts) key += std::to_string(part.size()) + ":" + part;
+    return key;
+}
 
 }  // namespace
 
@@ -44,7 +49,18 @@ IdentityCheck::IdentityCheck(const MtlsRegistry* list, std::function<void(const 
     StartAgain(list_->List());
 }
 
-void IdentityCheck::StartAgain(const MtlsRegistry::ListVersion& list) {
+void IdentityCheck::StartAgain(MtlsRegistry::ListVersion list) {
+    for (std::size_t i = 0; i < calls_.size();) {
+        const Call&  c      = calls_[i];
+        const Judged judged = Judge(c.cert, c.named, c.used, c.form);
+        if (judged.list.replaced > list.replaced) {  // replaced once more meanwhile
+            list = judged.list;
+            i    = 0;
+            continue;
+        }
+        calls_[i].live     = false;
+        calls_[i++].result = judged.result;
+    }
     counted_ = list;
     counts_  = {};
     logged_.clear();
@@ -67,64 +83,99 @@ void IdentityCheck::ListChanged() {
 }
 
 const char* IdentityCheck::Name(Result result) { return kResultNames[static_cast<std::size_t>(result)]; }
+const char* IdentityCheck::Name(Api api) { return kApiNames[static_cast<std::size_t>(api)]; }
 
-IdentityCheck::Result IdentityCheck::Record(
-    Api api, const CertInfo& cert, const std::string& named, const std::optional<std::string>& used,
-    const std::function<std::string(const std::string&)>& form) {
-    Result                    result = Result::kSame;
-    std::string               what;
-    MtlsRegistry::ListVersion list;
-    bool                      cn_listed = false;
-    const auto                id        = list_->ResolveCert(cert, &list, &cn_listed);
-    if (list.replaced == 0) {
-        result = Result::kNotRead;
+IdentityCheck::Judged IdentityCheck::Judge(const CertInfo& cert, const std::string& named,
+                                           const std::optional<std::string>& used, Form form) const {
+    Judged     j;
+    bool       cn_listed = false;
+    const auto id        = list_->ResolveCert(cert, &j.list, &cn_listed);
+    if (j.list.replaced == 0) {
+        j.result = Result::kNotRead;
     } else if (!id && cn_listed) {
-        result = Result::kCnOnly;
-        what   = "would be refused: it is not on the list; its CN " + Quoted(cert.cn) +
-               " is, but counts only without a SPIFFE ID";
+        j.result = Result::kCnOnly;
+        j.what   = "would be refused: it is not on the list; its CN " + Quoted(cert.cn) +
+                 " is, but counts only without a SPIFFE ID";
     } else if (!id) {
-        result = Result::kRefused;
-        what   = "would be refused: it is not on the list";
+        j.result = Result::kRefused;
+        j.what   = "would be refused: it is not on the list";
     } else if (id->tenant.empty()) {
-        result = Result::kRefused;
-        what   = "would be refused: it is listed for more than one tenant";
+        j.result = Result::kRefused;
+        j.what   = "would be refused: it is listed for more than one tenant";
     } else {
         const auto formed = [&](const std::string& name) { return form ? form(name) : name; };
         const std::string data = formed(id->data);
         if (!named.empty() && named != data && named != formed(id->tenant)) {
-            result = Result::kRefused;
-            what   = "would be refused: it is listed for tenant " + Quoted(id->tenant) +
-                   " with the data " + Quoted(id->data) + ", and the request names " + Quoted(named);
+            j.result = Result::kRefused;
+            j.what   = "would be refused: it is listed for tenant " + Quoted(id->tenant) +
+                     " with the data " + Quoted(id->data) + ", and the request names " + Quoted(named);
         } else if (used != data) {
-            result = used ? Result::kOtherData : Result::kNewAccess;
-            what   = std::string(used ? "" : "is refused today, and ") + "would get the data " +
-                   Quoted(id->data) + " of tenant " + Quoted(id->tenant);
+            j.result = used ? Result::kOtherData : Result::kNewAccess;
+            j.what   = std::string(used ? "" : "is refused today, and ") + "would get the data " +
+                     Quoted(id->data) + " of tenant " + Quoted(id->tenant);
         }
     }
-    if (!used && (result == Result::kRefused || result == Result::kCnOnly)) {
-        result = Result::kStillRefused;
-        what.clear();
+    if (!used && (j.result == Result::kRefused || j.result == Result::kCnOnly)) {
+        j.result = Result::kStillRefused;
+        j.what.clear();
     }
+    return j;
+}
+
+IdentityCheck::Result IdentityCheck::Record(Api api, const CertInfo& cert, const std::string& named,
+                                            const std::optional<std::string>& used, Form form) {
+    const Judged judged = Judge(cert, named, used, form);
     {
         std::lock_guard lk(mu_);
-        if (list.replaced > counted_.replaced) StartAgain(list);
+        if (judged.list.replaced > counted_.replaced) StartAgain(judged.list);
+        Remember({api, cert, named, used, form}, judged);
         // A slow request can still have been compared with the list before.
-        if (list.replaced < counted_.replaced) return result;
-        const auto a = static_cast<std::size_t>(api), r = static_cast<std::size_t>(result);
+        if (judged.list.replaced < counted_.replaced) return judged.result;
+        const auto a = static_cast<std::size_t>(api), r = static_cast<std::size_t>(judged.result);
         ++counts_[a][r];
         Publish(a, r);
     }
-    if (!what.empty()) LogOnce(api, cert, named, used, what);
-    return result;
+    if (!judged.what.empty()) LogOnce(api, cert, named, used, judged.what);
+    return judged.result;
+}
+
+void IdentityCheck::Remember(Call call, const Judged& judged) {
+    call.cert.dns_sans.clear();
+    std::erase_if(call.cert.uri_sans, [](const std::string& uri) { return !uri.starts_with("spiffe://"); });
+    std::vector<std::string> parts = call.cert.uri_sans;
+    parts.insert(parts.end(), {call.cert.spiffe_id.value_or(""), call.cert.cn, call.named, Name(call.api)});
+    std::string key = Key(parts);
+    const bool  live = judged.list.replaced == counted_.replaced;
+    if (const auto it = known_.find(key); it != known_.end()) {
+        calls_[it->second].live |= live;
+        return;
+    }
+    call_bytes_ += key.size() + sizeof(Call);
+    if (call_bytes_ > kMaxCallBytes) {
+        call_bytes_ = kMaxCallBytes;  // a short one does not fit any more either
+        complete_   = false;
+        return;
+    }
+    known_.emplace(std::move(key), calls_.size());
+    call.result = judged.result;
+    call.live   = live;
+    calls_.push_back(std::move(call));
+    if (!live) {
+        Call&        c     = calls_.back();
+        const Judged again = Judge(c.cert, c.named, c.used, c.form);
+        c.result           = again.result;
+        if (again.list.replaced > counted_.replaced) StartAgain(again.list);
+    }
+}
+
+IdentityCheck::Seen IdentityCheck::Calls() const {
+    std::lock_guard lk(mu_);
+    return {counted_.version, complete_, calls_};
 }
 
 void IdentityCheck::LogOnce(Api api, const CertInfo& cert, const std::string& named,
                             const std::optional<std::string>& used, const std::string& what) {
-    std::string key;
-    for (const std::string& part : {std::string(ApiName(api)), cert.cn, cert.spiffe_id.value_or(""),
-                                    named, used.value_or(""), what}) {
-        key += std::to_string(part.size()) + ":" + part;
-    }
+    std::string key = Key({Name(api), cert.cn, cert.spiffe_id.value_or(""), named, used.value_or(""), what});
     {
         std::lock_guard lk(mu_);
         if (logged_.size() > kMaxLogged) return;
@@ -135,7 +186,7 @@ void IdentityCheck::LogOnce(Api api, const CertInfo& cert, const std::string& na
         log_("identity check: too many differences; from now on they are only counted");
         return;
     }
-    log_("identity check (" + std::string(ApiName(api)) + "): " +
+    log_("identity check (" + std::string(Name(api)) + "): " +
          (cert.spiffe_id ? Quoted(*cert.spiffe_id) : "CN " + Quoted(cert.cn)) + " " + what +
          (used ? ". Today it gets the data " + Quoted(*used) : ""));
 }

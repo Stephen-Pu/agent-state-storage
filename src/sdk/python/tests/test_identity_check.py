@@ -21,16 +21,22 @@ from agent_state_storage import AgentStateError, Client, TlsConfig
 from conftest import _node_binary
 
 LIST = "/kvcache/identities/demo/list"
+REPORTS = b"/kvcache/identity-checks/demo/n1/"
 AGENT = "spiffe://td/agent/1"
 
 
 @pytest.fixture
 def etcd():
-    """The part of etcd that a node reads. `hold` replaces what it holds."""
+    """The part of etcd that a node needs. `hold` replaces what it holds, except the reports."""
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if self.path == "/v3/kv/put" and self.server.up:
+                key, value = (base64.b64decode(body[k]) for k in ("key", "value"))
+                if key.startswith(REPORTS):
+                    self.server.reports[key] = json.loads(value)
+                    return self.answer({"header": {"revision": "1"}})
             if self.path != "/v3/kv/range" or not self.server.up:
                 return self.send_error(503)
             start, end = base64.b64decode(body["key"]), base64.b64decode(body.get("range_end", ""))
@@ -39,7 +45,10 @@ def etcd():
                     "mod_revision": str(revision), "create_revision": "1"}
                    for k, (v, revision) in self.server.entries.items()
                    if start <= k.encode() and (k.encode() < end if end else k.encode() == start)]
-            answer = json.dumps({"kvs": kvs, "count": str(len(kvs))}).encode()
+            self.answer({"kvs": kvs, "count": str(len(kvs))})
+
+        def answer(self, what):
+            answer = json.dumps(what).encode()
             self.send_response(200)
             self.send_header("Content-Length", str(len(answer)))
             self.end_headers()
@@ -49,7 +58,7 @@ def etcd():
             pass
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    server.up, server.entries, revisions = True, {}, itertools.count(1)
+    server.up, server.entries, server.reports, revisions = True, {}, {}, itertools.count(1)
 
     def hold(entries):
         now = next(revisions)
@@ -207,6 +216,11 @@ def test_compares_and_refuses_nothing(etcd, certs):
         time.sleep(1.5)
         assert node.version() == 7
         assert len(client.get_items("s")) == requests  # nothing was refused
+        # Reported within seconds of the last list, although the second client has not called again.
+        report = _wait(lambda: next((r for r in etcd.reports.values() if r["list_version"] == 7), None))
+        assert not report["last"] and [c["result"] for c in report["calls"]] == ["same", "cn_only"]
+    [report] = etcd.reports.values()
+    assert report["last"] and [c["live"] for c in report["calls"]] == [True, False]
 
 
 SAMPLE = Path(__file__).parents[3] / "operator/internal/controller/testdata/calls.json"
@@ -238,3 +252,8 @@ def test_session_calls_get_what_the_operator_says(etcd, certs):
             now = node.counts()
             assert {k: v - before.get(k, 0) for k, v in now.items() if v != before.get(k, 0)} == {c["result"]: 1}, c
             before = now
+    [report] = etcd.reports.values()
+    assert report["last"] and report["complete"] and report["rule"] == sample["rule"]
+    assert report["calls"] == [
+        {"api": "session", "cn": c["cn"], "spiffe_ids": c.get("spiffe_ids", []), "tenant": c["tenant"],
+         "result": c["result"], "live": True} for c in calls]

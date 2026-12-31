@@ -7,6 +7,9 @@
 //
 // The numbers belong to one list. They start again when another one arrives, and
 // kvcache_identity_list_version says which one it is.
+//
+// Each kind of call is also kept for as long as the process runs, and compared again
+// with every new list. IdentityReporter passes them on to the operator.
 #pragma once
 
 #include <array>
@@ -16,7 +19,9 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 #include "security/mtls.h"
 
@@ -38,7 +43,33 @@ class IdentityCheck {
         kNewAccess,     // refused today, and would be served
         kStillRefused,  // refused today as well
     };
-    static constexpr std::size_t kMaxLogged = 1000;
+    static constexpr std::size_t kMaxLogged    = 1000;
+    static constexpr std::size_t kMaxCallBytes = 256 * 1024;
+
+    // Which rules these are. To be raised when the same call and list can get another
+    // result than before. The operator compares it with its own (tenant_calls.go).
+    static constexpr int kRule = 1;
+
+    // Turns a name of the list into what a request has in its place.
+    using Form = std::string (*)(const std::string&);
+
+    // Two calls that agree in all this get the same data.
+    struct Call {
+        Api                        api;
+        CertInfo                   cert;  // no DNS names, and no URIs but SPIFFE IDs
+        std::string                named;
+        std::optional<std::string> used;
+        Form                       form   = nullptr;
+        Result                     result = Result::kNotRead;
+        // Somebody has made this call since the list arrived. Otherwise the result was
+        // worked out from an earlier one.
+        bool                       live   = false;
+    };
+    struct Seen {
+        std::uint64_t     version  = 0;     // the list that the results are about; 0: none yet
+        bool              complete = true;  // false: there were more calls than fit
+        std::vector<Call> calls;
+    };
 
     // `log` gets one line for each difference with a list, without a line end. It
     // is called by several threads.
@@ -47,21 +78,33 @@ class IdentityCheck {
     // `named` is the tenant in the request, empty if it leaves that to the
     // certificate. It may be the ID of the tenant or the name of its data. `used`
     // is the name of the data that the node uses, or nothing if it refuses the
-    // request. `form` turns a name of the list into the form of these two.
+    // request. `form` is for requests that have something else than a name.
     Result Record(Api api, const CertInfo& cert, const std::string& named,
-                  const std::optional<std::string>& used,
-                  const std::function<std::string(const std::string&)>& form = {});
+                  const std::optional<std::string>& used, Form form = nullptr);
 
-    // To be called when `list` was replaced. Otherwise the numbers of the old one
-    // stay until the next request.
+    // To be called when `list` was replaced. Otherwise the numbers and results of the
+    // old one stay until the next request.
     void ListChanged();
 
+    // Every kind of call since the process started.
+    Seen Calls() const;
+
     static const char* Name(Result result);
+    static const char* Name(Api api);
 
    private:
+    struct Judged {
+        Result                    result = Result::kSame;
+        std::string               what;  // for the log; empty if there is nothing to say
+        MtlsRegistry::ListVersion list;
+    };
+    Judged Judge(const CertInfo& cert, const std::string& named,
+                 const std::optional<std::string>& used, Form form) const;
+    void Remember(Call call, const Judged& judged);  // with mu_ held
+
     static constexpr std::size_t kApis = 2, kResults = 7;
 
-    void StartAgain(const MtlsRegistry::ListVersion& list);  // with mu_ held
+    void StartAgain(MtlsRegistry::ListVersion list);         // with mu_ held
     void Publish(std::size_t api, std::size_t result);       // with mu_ held
     void LogOnce(Api api, const CertInfo& cert, const std::string& named,
                  const std::optional<std::string>& used, const std::string& what);
@@ -72,10 +115,14 @@ class IdentityCheck {
     metrics::Gauge&                         version_;
 
     // Guarded by mu_, and all about the list `counted_`.
-    std::mutex                                             mu_;
+    mutable std::mutex                                     mu_;
     MtlsRegistry::ListVersion                              counted_;
     std::array<std::array<std::uint64_t, kResults>, kApis> counts_{};
     std::unordered_set<std::size_t>                        logged_;  // hashes: the names can be long
+    std::vector<Call>                                      calls_;
+    std::unordered_map<std::string, std::size_t>           known_;  // where each one is in calls_
+    std::size_t                                            call_bytes_ = 0;
+    bool                                                   complete_   = true;
 };
 
 }  // namespace kvcache::node::security

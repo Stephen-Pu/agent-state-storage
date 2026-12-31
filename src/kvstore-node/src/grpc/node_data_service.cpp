@@ -72,6 +72,31 @@ uint64_t HashTenantBytes16(const std::string& s) {
     return s.empty() ? 0 : kvcache::Fnv1a64(s.data(), s.size());
 }
 
+std::string Hex(std::string_view bytes) {
+    std::string out;
+    for (const unsigned char c : bytes) {
+        out += "0123456789abcdef"[c >> 4];
+        out += "0123456789abcdef"[c & 15];
+    }
+    return out;
+}
+
+// What the comparison with the list of tenants and the operator (tenant_calls.go) call
+// a tenant, if a request has a hash and no name.
+std::string AsHash(uint64_t hash) {
+    std::string bytes(8, '\0');
+    for (int i = 0; i < 8; ++i) bytes[i] = static_cast<char>(hash >> (56 - 8 * i));
+    return "hash " + Hex(bytes);
+}
+std::string NameAsHash(const std::string& tenant) { return AsHash(HashTenantString(tenant)); }
+
+std::string AsLocator(std::string_view bytes) { return "locator " + Hex(bytes); }
+std::string NameAsLocator(const std::string& tenant) {
+    uint8_t hash[SHA_DIGEST_LENGTH];
+    SHA1(reinterpret_cast<const uint8_t*>(tenant.data()), tenant.size(), hash);
+    return AsLocator({reinterpret_cast<const char*>(hash), 16});
+}
+
 ::grpc::Status ToGrpcStatus(int rc, const char* op) {
     switch (rc) {
         case KV_OK:           return ::grpc::Status::OK;
@@ -243,15 +268,6 @@ static security::CertInfo ClientCertInfo(::grpc::ServerContext* ctx) {
         }
     }
     return info;
-}
-
-static std::string Hex(std::string_view bytes) {
-    std::string out;
-    for (const unsigned char c : bytes) {
-        out += "0123456789abcdef"[c >> 4];
-        out += "0123456789abcdef"[c & 15];
-    }
-    return out;
 }
 
 void NodeDataServiceImpl::EnableMtlsClient(std::shared_ptr<::grpc::ChannelCredentials> creds,
@@ -574,13 +590,8 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
             identity_check_->Record(security::IdentityCheck::Api::kKv, cert, request->tenant_id(),
                                     request->tenant_id());
         } else {
-            const auto form = [](uint64_t hash) {
-                std::string bytes(8, '\0');
-                for (int i = 0; i < 8; ++i) bytes[i] = static_cast<char>(hash >> (56 - 8 * i));
-                return "hash " + Hex(bytes);
-            };
-            identity_check_->Record(security::IdentityCheck::Api::kKv, cert, form(th), form(th),
-                                    [&](const std::string& name) { return form(HashTenantString(name)); });
+            identity_check_->Record(security::IdentityCheck::Api::kKv, cert, AsHash(th), AsHash(th),
+                                    NameAsHash);
         }
     }
     if (ring_ && !already_forwarded && !self_node_id_.empty()) {
@@ -754,13 +765,9 @@ kv_ctx_t* NodeDataServiceImpl::CtxForHandle(uint64_t h) {
     }
     if (identity_check_ && !already_forwarded) {
         // A longer one than 16 bytes is wrong, whatever follows.
-        const std::string named = Hex(request->locator().tenant_id().substr(0, 17));
+        const std::string named = AsLocator(request->locator().tenant_id().substr(0, 17));
         identity_check_->Record(security::IdentityCheck::Api::kKv, ClientCertInfo(context), named,
-                                named, [](const std::string& tenant) {
-            uint8_t hash[SHA_DIGEST_LENGTH];
-            SHA1(reinterpret_cast<const uint8_t*>(tenant.data()), tenant.size(), hash);
-            return Hex({reinterpret_cast<const char*>(hash), 16});
-        });
+                                named, NameAsLocator);
     }
     if (ring_ && !already_forwarded && !self_node_id_.empty()) {
         // The "key bytes" mirror Lookup's encoding but use the

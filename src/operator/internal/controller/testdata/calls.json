@@ -14,6 +14,8 @@
     ],
     "retired": []
   },
+  "rule": 1,
+  "instead_of_acme": ["hash acf912f55434d42a", "locator 293abb6b76d7791c0732cc517d38c4b5"],
   "tenant_in_spiffe_id": {
     "spiffe://td/tenant/acme": "acme",
     "spiffe://td/ns/x/tenant/acme/w/1": "acme",

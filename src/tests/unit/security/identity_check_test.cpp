@@ -4,9 +4,12 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "metrics.h"
@@ -58,6 +61,141 @@ double Count(const std::string& api, const std::string& result) {
 }
 
 }  // namespace
+
+// "session acme: same, kv x: refused*". With a star, nobody has called since the list arrived.
+std::string Show(const IdentityCheck::Seen& seen) {
+    std::string out;
+    for (const auto& c : seen.calls) {
+        out += std::string(out.empty() ? "" : ", ") + IdentityCheck::Name(c.api) + " " +
+               (c.named.empty() ? c.cert.cn : c.named) + ": " + IdentityCheck::Name(c.result) + (c.live ? "" : "*");
+    }
+    return out;
+}
+
+TEST_F(IdentityCheckTest, KeepsEachKindOfCallAndComparesItWithEveryList) {
+    using Api = IdentityCheck::Api;
+    for (int i = 0; i < 3; ++i) {
+        check.Record(Api::kSession, Cert("acme"), "", "acme");
+        check.Record(Api::kKv, Cert("acme"), "acme", "acme");
+    }
+    check.Record(Api::kSession, Cert("acme"), "acme", "acme");  // another API
+    check.Record(Api::kKv, Cert("x"), "acme", "acme");        // another certificate
+    check.Record(Api::kKv, Cert("acme"), "beta", "beta");     // another tenant
+    check.Record(Api::kKv, Cert("acme", "spiffe://td/no"), "acme", "acme");  // another SPIFFE ID
+    CertInfo two = Cert("acme", "spiffe://td/no");
+    two.uri_sans = {"https://td", "spiffe://td/no", "spiffe://td/tenant/acme"};
+    two.dns_sans = {"td"};
+    check.Record(Api::kKv, two, "acme", "acme");
+    EXPECT_EQ(check.Calls().version, 1u);
+    EXPECT_TRUE(check.Calls().complete);
+    EXPECT_EQ(Show(check.Calls()),
+              "session acme: same, kv acme: same, session acme: same, kv acme: refused, kv beta: refused, kv acme: cn_only, kv acme: cn_only");
+    EXPECT_EQ(check.Calls().calls[6].cert.uri_sans.size(), 2u);
+    EXPECT_TRUE(check.Calls().calls[6].cert.dns_sans.empty());
+
+    // Nobody calls again, and it is known what each of them would get now.
+    list.Replace({}, {}, 7);
+    EXPECT_EQ(check.Calls().version, 1u);
+    check.ListChanged();
+    EXPECT_EQ(check.Calls().version, 7u);
+    EXPECT_EQ(Show(check.Calls()),
+              "session acme: refused*, kv acme: refused*, session acme: refused*, kv acme: refused*, kv beta: refused*, kv acme: refused*, kv acme: refused*");
+    EXPECT_EQ(Count("session", "refused"), 0);  // these are requests, and there was none
+    log.clear();
+    check.Record(Api::kSession, Cert("acme"), "", "acme");
+    EXPECT_EQ(log.size(), 1u);
+    EXPECT_EQ(Show(check.Calls()).substr(0, 41), "session acme: refused, kv acme: refused*,");
+}
+
+TEST_F(IdentityCheckTest, ComparesTheCallsBeforeTheFirstListLater) {
+    MtlsRegistry  later;
+    IdentityCheck c(&later, [](const std::string&) {});
+    c.Record(IdentityCheck::Api::kKv, Cert("acme"), "acme", "acme");
+    EXPECT_EQ(c.Calls().version, 0u);
+    EXPECT_EQ(Show(c.Calls()), "kv acme: not_read");
+    later.Replace({}, {}, 4);
+    c.Record(IdentityCheck::Api::kKv, Cert("x"), "x", "x");  // sees the list before ListChanged
+    EXPECT_EQ(c.Calls().version, 4u);
+    EXPECT_EQ(Show(c.Calls()), "kv acme: refused*, kv x: refused");
+}
+
+TEST_F(IdentityCheckTest, SaysThatCallsAreMissing) {
+    using Api = IdentityCheck::Api;
+    check.Record(Api::kKv, Cert("acme"), "acme", "acme");
+    std::size_t bytes = 0;
+    int         n     = 0;
+    for (; check.Calls().complete && n < 100000; ++n) {
+        const std::string name = std::to_string(n) + std::string(5000, 'x');
+        check.Record(Api::kKv, Cert("acme"), name, name);
+    }
+    auto seen = check.Calls();
+    EXPECT_FALSE(seen.complete);
+    for (const auto& c : seen.calls) bytes += c.named.size();
+    EXPECT_EQ(seen.calls.size(), static_cast<std::size_t>(n));  // the last one is missing
+    EXPECT_GT(bytes, IdentityCheck::kMaxCallBytes / 2);
+    EXPECT_LT(bytes, IdentityCheck::kMaxCallBytes);
+
+    // Another list does not bring it back. What is known is still counted and compared.
+    NewList(2);
+    check.Record(Api::kKv, Cert("acme"), "acme", "acme");
+    check.Record(Api::kKv, Cert("acme"), "s", "s");
+    seen = check.Calls();
+    EXPECT_FALSE(seen.complete);
+    EXPECT_EQ(seen.version, 2u);
+    EXPECT_EQ(seen.calls.size(), static_cast<std::size_t>(n));
+    EXPECT_EQ(Count("kv", "same"), 1);
+    EXPECT_EQ(Count("kv", "refused"), 1);
+}
+
+// The results are always about the list that the version says, also for a call that is
+// new, and was compared just before the list changed.
+TEST_F(IdentityCheckTest, ResultsAndVersionBelongTogether) {
+    constexpr int                             kCalls = 200;
+    MtlsRegistry                              l;
+    std::unordered_map<std::string, Identity> all;
+    for (int i = 0; i < kCalls; ++i) all["c" + std::to_string(i)].tenant = all["c" + std::to_string(i)].data = "acme";
+    IdentityCheck* now = nullptr;
+    std::mutex     mu;  // of now
+    std::atomic<bool> stop{false};
+    int               wrong = 0, looked = 0;
+    std::thread       lists([&] {
+        for (std::uint64_t v = 1; !stop; ++v) {
+            l.Replace(v % 2 ? all : decltype(all){}, {}, v);
+            // The next one comes after 0 to 60 us. Sleeping would take longer than it
+            // takes to compare all calls, so no list would change meanwhile.
+            const auto next = std::chrono::steady_clock::now() + std::chrono::microseconds(v * 7 % 61);
+            while (std::chrono::steady_clock::now() < next) {
+                std::lock_guard lk(mu);
+                if (now && v % 2) now->ListChanged();  // otherwise a request is the first to see it
+            }
+        }
+    });
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+    while (std::chrono::steady_clock::now() < end) {
+        IdentityCheck c(&l, [](const std::string&) {});
+        {
+            std::lock_guard lk(mu);
+            now = &c;
+        }
+        for (int i = 0; i < kCalls; ++i) {
+            c.Record(IdentityCheck::Api::kSession, Cert("c" + std::to_string(i)), "", "acme");
+            const auto seen = c.Calls();
+            for (const auto& call : seen.calls) {
+                ++looked;
+                const Result want = seen.version == 0       ? Result::kNotRead
+                                    : seen.version % 2 == 1 ? Result::kSame
+                                                            : Result::kRefused;
+                if (call.result != want) ++wrong;
+            }
+        }
+        std::lock_guard lk(mu);
+        now = nullptr;
+    }
+    stop = true;
+    lists.join();
+    EXPECT_GT(looked, 1000);
+    EXPECT_EQ(wrong, 0);
+}
 
 // Each row: the certificate, the tenant that the request names, the one that the
 // node uses today, and what would happen if only the list counted.
