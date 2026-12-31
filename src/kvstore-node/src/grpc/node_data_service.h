@@ -43,6 +43,7 @@
 #include <memory>
 #include <chrono>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -126,7 +127,8 @@ class NodeDataServiceImpl final : public kvcache::proto::NodeData::Service {
     // From now on a client gets in only if the list names it, and gets the data that
     // the list gives it. Its handles belong to that data. A call counts as forwarded
     // only if it comes with the certificate of a node, spiffe://<trust_domain>/node/<id>,
-    // that goes by the list as well; with an empty domain none does. Without mTLS nobody gets in. In place of
+    // and that node has let the client in by a list that this one Takes; with an empty
+    // domain none does. Without mTLS nobody gets in. In place of
     // EnableTenantCertBinding, not with it. Set it before the server takes calls.
     void SetIdentityGate(const security::IdentityGate* gate, std::string trust_domain) {
         gate_         = gate;
@@ -319,11 +321,16 @@ class NodeDataServiceImpl final : public kvcache::proto::NodeData::Service {
     // Whether another node has passed this call on. It has let the client in then.
     bool FromPeer(::grpc::ServerContext* context) const;
     bool IsNode(::grpc::ServerContext* context) const;
-    // These need gate_. Admit sets `data` to the name of the data of the client.
+    struct Admitted {
+        std::string data;      // the name of the data of the client
+        uint64_t    list = 0;  // the version of the list that says so
+    };
+    // Needs gate_.
     ::grpc::Status Admit(::grpc::ServerContext* context, const std::string& named,
-                         security::TenantForm form, std::string* data) const;
+                         security::TenantForm form, Admitted* got) const;
+    // Sets `list` like Admit, if that has let the client in.
     ::grpc::Status AdmitHandle(::grpc::ServerContext* context, uint64_t server_handle,
-                               bool to_release = false) const;
+                               std::optional<uint64_t>* list, bool to_release = false) const;
     // Who a handle belongs to. `data` is as in a Locator.
     void RememberOwner(::grpc::ServerContext* context, uint64_t server_handle, std::string data);
     void ForgetExpiredWrites();

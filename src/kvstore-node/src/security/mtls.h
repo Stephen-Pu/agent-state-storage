@@ -101,6 +101,7 @@ class MtlsRegistry {
     struct ListVersion {
         std::uint64_t replaced = 0;  // how often Replace was called; 0: there is no list
         std::uint64_t version  = 0;  // the one that the operator gave it
+        std::uint64_t first    = 0;  // the version of the first list of this process
         std::uint64_t round    = 0;  // of the comparison with the expected calls; 0: none
         // It was the current one then, or later. min(): nobody has said so.
         BootClock::time_point confirmed = BootClock::time_point::min();

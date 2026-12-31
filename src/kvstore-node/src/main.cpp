@@ -476,7 +476,8 @@ int Run(int argc, char** argv) {
         io.cluster = cluster_name;
         io.log     = log;
         io.node_id = node_id;
-        io.max_age = list_max_age;
+        io.max_age     = list_max_age;
+        io.only_listed = only_listed;
         if (list_max_age.count() > 0) {
             kvcache::metrics::Registry::Default().RegisterScrapeHook([identities_owner](std::string& out) {
                 using kvcache::node::security::BootClock;

@@ -146,9 +146,14 @@ void IdentityWatcher::Ask() {
         questions_.push_back({RandomId(), now});
         sent_ = false;
     }
-    if (sent_) return;
+    const auto now_by  = registry_.List();
+    const auto version = now_by.confirmed + opts_.max_age >= now ? now_by.version : 0;
+    if (sent_ && version == sent_list_) return;
+    sent_list_ = version;
     const auto    ttl   = std::chrono::ceil<std::chrono::seconds>(2 * opts_.max_age).count();
-    const auto    value = nlohmann::json{{"node", opts_.node_id}, {"question", questions_.back().text}}.dump();
+    const auto    value = nlohmann::json{{"node", opts_.node_id}, {"question", questions_.back().text},
+                                         {"only_listed", opts_.only_listed}, {"list", version},
+                                         {"first", now_by.first}}.dump();
     std::string   err;
     const LeaseId lease = etcd_.LeaseGrant(static_cast<std::uint32_t>(ttl), &err);
     if (lease == kNoLease) return;

@@ -85,7 +85,7 @@ void MtlsRegistry::Replace(std::unordered_map<std::string, Identity> by_cn,
     std::lock_guard lk(mu_);
     by_cn_.swap(by_cn);
     by_spiffe_.swap(by_spiffe);
-    list_ = {list_.replaced + 1, version, round, confirmed};
+    list_ = {list_.replaced + 1, version, list_.replaced == 0 ? version : list_.first, round, confirmed};
 }
 
 void MtlsRegistry::Confirm(std::uint64_t version, BootClock::time_point when) {

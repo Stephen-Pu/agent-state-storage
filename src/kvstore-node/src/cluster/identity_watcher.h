@@ -45,7 +45,9 @@ class IdentityWatcher {
         // How long the list counts (IdentityGate). The node asks three times as often.
         // 0: it does not ask.
         security::BootClock::duration                    max_age{};
-        std::string                                      node_id{};  // for who reads the questions
+        // For who reads the questions.
+        std::string                                      node_id{};
+        bool                                             only_listed = false;  // others are refused
         std::function<security::BootClock::time_point()> now = security::BootClock::now;
     };
 
@@ -96,6 +98,7 @@ class IdentityWatcher {
     const std::string        process_;  // names this process in the questions
     std::deque<Question>     questions_;  // not older than max_age, the last one at the end
     bool                     sent_ = false;  // etcd has the last question
+    std::uint64_t            sent_list_ = 0;  // what it says there: the version that counts, or 0
     std::thread              worker_;
 
     std::mutex               mu_;

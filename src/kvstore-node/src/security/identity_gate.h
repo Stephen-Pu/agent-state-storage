@@ -5,6 +5,7 @@
 // refuse requests refuses those that it has reported before.
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <string>
 #include <utility>
@@ -54,8 +55,14 @@ class IdentityGate {
         Answer      answer = Answer::kNotNow;
         std::string data;  // the name of the data that the request gets, if it is let in
         std::string why;   // otherwise, for the client; does not say what others have
+        std::uint64_t version = 0;  // of the list that says so
     };
     Decision Decide(const CertInfo& cert, const std::string& named, TenantForm form = nullptr) const;
+
+    // Whether this node may do what another one has decided by the list of this version.
+    // Not if that is from before its own first list: the operator gives data to another
+    // tenant once every node was restarted since the list where nobody had it.
+    bool Takes(std::uint64_t version) const;
 
    private:
     const MtlsRegistry*                    list_;

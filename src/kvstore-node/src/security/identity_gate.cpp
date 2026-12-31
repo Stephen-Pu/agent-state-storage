@@ -23,30 +23,36 @@ ByList DecideByList(const MtlsRegistry& list, const CertInfo& cert, const std::s
     return d;
 }
 
+bool IdentityGate::Takes(std::uint64_t version) const {
+    const auto own = list_->List();
+    return own.replaced > 0 && version >= own.first;
+}
+
 IdentityGate::Decision IdentityGate::Decide(const CertInfo& cert, const std::string& named,
                                             TenantForm form) const {
-    ByList d = DecideByList(*list_, cert, named, form);
+    ByList     d   = DecideByList(*list_, cert, named, form);
+    const auto say = [&](Answer answer, const char* why) { return Decision{answer, {}, why, d.list.version}; };
     if (d.list.replaced > 0 && max_age_ > BootClock::duration::zero() &&
         now_() > d.list.confirmed + max_age_) {
-        return {Answer::kNotNow, {}, "this node has not heard for too long that its list of tenants is the current one"};
+        return say(Answer::kNotNow, "this node has not heard for too long that its list of tenants is the current one");
     }
     switch (d.answer) {
         case ByList::Answer::kAllowed:
-            return {Answer::kAllowed, std::move(d.data), {}};
+            return {Answer::kAllowed, std::move(d.data), {}, d.list.version};
         case ByList::Answer::kNotRead:
-            return {Answer::kNotNow, {}, "this node has not read the list of tenants yet"};
+            return say(Answer::kNotNow, "this node has not read the list of tenants yet");
         case ByList::Answer::kNotListed:
-            return {Answer::kRefused, {}, "the client certificate is not on the list of tenants"};
+            return say(Answer::kRefused, "the client certificate is not on the list of tenants");
         case ByList::Answer::kCnOnly:
-            return {Answer::kRefused, {},
-                    "the SPIFFE ID of the client certificate is not on the list of tenants, and its "
-                    "CN does not count"};
+            return say(Answer::kRefused,
+                       "the SPIFFE ID of the client certificate is not on the list of tenants, and its "
+                       "CN does not count");
         case ByList::Answer::kSeveralTenants:
-            return {Answer::kRefused, {}, "the client certificate is listed for more than one tenant"};
+            return say(Answer::kRefused, "the client certificate is listed for more than one tenant");
         case ByList::Answer::kOtherTenant:
             break;
     }
-    return {Answer::kRefused, {}, "the request names a tenant that the client certificate is not listed for"};
+    return say(Answer::kRefused, "the request names a tenant that the client certificate is not listed for");
 }
 
 }  // namespace kvcache::node::security

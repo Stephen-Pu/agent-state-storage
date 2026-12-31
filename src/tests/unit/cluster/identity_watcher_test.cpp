@@ -328,6 +328,7 @@ struct IdentityQuestionTest : IdentityWatcherTest {
         IdentityWatcher::Options o;
         o.cluster      = "one";
         o.node_id      = "n1";
+        o.only_listed  = true;
         o.retry_period = std::chrono::milliseconds(5);
         o.max_age      = seconds(30);
         o.now          = [this] { return At(at.load()); };
@@ -343,7 +344,9 @@ struct IdentityQuestionTest : IdentityWatcherTest {
 
     struct Question {
         std::string process, text;
-        bool        operator==(const Question&) const = default;
+        int         list  = 0;  // the version that the node goes by
+        int         first = 0;  // the one that it started with
+        bool        operator==(const Question& q) const { return process == q.process && text == q.text; }
     };
     // The one that etcd has, without waiting for it.
     std::optional<Question> Asked() {
@@ -353,7 +356,8 @@ struct IdentityQuestionTest : IdentityWatcherTest {
         const auto j = nlohmann::json::parse(all[0].value);
         EXPECT_EQ(j["node"], "n1");
         EXPECT_NE(all[0].lease, kNoLease);  // it goes away with the process
-        return Question{all[0].key.substr(std::string(kQuestions).size()), j["question"]};
+        EXPECT_EQ(j["only_listed"], true);
+        return Question{all[0].key.substr(std::string(kQuestions).size()), j["question"], j["list"], j["first"]};
     }
     Question Ask() {
         EXPECT_TRUE(WaitFor([&] { return Asked().has_value(); }));
@@ -386,13 +390,17 @@ TEST_F(IdentityQuestionTest, AnAnswerCountsFromTheQuestion) {
     asking->Start();
     const auto q = Ask();
     EXPECT_EQ(Since(), -1);
+    EXPECT_EQ(q.list, 0);
+    EXPECT_EQ(q.first, 1);  // it can have let somebody in by it, if only for a moment
     at = 7;
     Answer(1, q);
     EXPECT_TRUE(WaitFor([&] { return Since() == 0; })) << Since();
     EXPECT_EQ(news, 1);  // that is no other list
-    // It asks again in time, and not before.
+    // It asks again in time, and not before. It says at once that its list is good now.
+    EXPECT_TRUE(WaitFor([&] { return Asked() && Asked()->list == 1; }));
+    Settle();
     EXPECT_EQ(Asked(), q);
-    EXPECT_EQ(etcd.grants, 1);
+    EXPECT_EQ(etcd.grants, 2);
     at           = 10;
     const auto q2 = AskAfter(q);
     EXPECT_EQ(q2.process, q.process);
@@ -414,9 +422,13 @@ TEST_F(IdentityQuestionTest, ALateAnswerGainsNoTime) {
     Answer(1, q);
     Settle();
     EXPECT_EQ(says(), security::IdentityGate::Answer::kNotNow);
+    EXPECT_EQ(Ask().list, 0);
     Answer(1, q2);
     EXPECT_TRUE(WaitFor([&] { return Since() == 25; })) << Since();
     EXPECT_EQ(says(), security::IdentityGate::Answer::kAllowed);
+    EXPECT_TRUE(WaitFor([&] { return Asked() && Asked()->list == 1; }));
+    at = 56;  // too old again, and a new question by now
+    EXPECT_TRUE(WaitFor([&] { return Asked() && Asked()->list == 0; }));
 }
 
 TEST_F(IdentityQuestionTest, AnAnswerIsAboutOneListAndOneProcess) {
@@ -477,6 +489,13 @@ TEST_F(IdentityQuestionTest, ANewListComesWithItsAnswer) {
     EXPECT_TRUE(WaitFor([&] { return news == 1; }));
     EXPECT_EQ(unconfirmed, 0);  // a request finds the two together
     EXPECT_EQ(Since(), 0);
+    // It says at once by which version it goes, and which one it started with.
+    EXPECT_TRUE(WaitFor([&] { return Asked() && Asked()->list == 5; }));
+    EXPECT_EQ(Asked()->first, 5);
+    Answer(8, Ask());
+    Put(List(8, {{"b", "acme"}}));
+    EXPECT_TRUE(WaitFor([&] { return Asked() && Asked()->list == 8; }));
+    EXPECT_EQ(Asked()->first, 5);
 }
 
 TEST_F(IdentityQuestionTest, AsksWhenEtcdIsBack) {
@@ -488,6 +507,20 @@ TEST_F(IdentityQuestionTest, AsksWhenEtcdIsBack) {
     etcd.refuse_put = false;
     Answer(1, Ask());
     EXPECT_TRUE(WaitFor([&] { return Since() == 0; })) << Since();  // since it first tried
+}
+
+// The operator must not take it for one that refuses everybody else.
+TEST_F(IdentityWatcherTest, SaysIfItLetsEverybodyIn) {
+    IdentityWatcher::Options o;
+    o.cluster = "one";
+    o.max_age = seconds(30);
+    IdentityWatcher asking(etcd, list, o);
+    asking.Start();
+    std::string err;
+    const auto  asked = [&] { return etcd.real.GetPrefix("/kvcache/identity-questions/one/", &err); };
+    ASSERT_TRUE(WaitFor([&] { return !asked().empty(); }));
+    EXPECT_EQ(nlohmann::json::parse(asked()[0].value)["only_listed"], false);
+    asking.Stop();
 }
 
 TEST_F(IdentityWatcherTest, AsksNothingWithoutALimit) {

@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <chrono>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -173,7 +174,7 @@ class Client {
                                                           std::chrono::milliseconds t = std::chrono::seconds(10)) {
         auto c = std::make_unique<::grpc::ClientContext>();
         c->set_deadline(std::chrono::system_clock::now() + t);
-        if (forwarded) c->AddMetadata("x-kvcache-forwarded", "listed");
+        if (forwarded) c->AddMetadata("x-kvcache-forwarded", "listed:1");
         return c;
     }
 
@@ -226,7 +227,7 @@ struct OnlyListedKv : ::testing::Test {
     Client As(const std::string& who) { return Client(ca.Connect(server->BoundPort(), who)); }
 
     // The entry is larger than what is on its way at any time.
-    void ReadEndsWithTheIdentity(Client& acme) {
+    static void ReadEndsWithTheIdentity(Client& acme, const std::function<void()>& take_off_the_list) {
         uint64_t w = 0, r = 0;
         ASSERT_TRUE(acme.Reserve("acme-data", 9, &w, false, kLarge).ok());
         ASSERT_TRUE(acme.Write(w, 'x', kLarge).ok());
@@ -239,7 +240,7 @@ struct OnlyListedKv : ::testing::Test {
         auto                         in = acme.stub->Read(c.get(), q);
         kvcache::proto::ReadResponse m;
         ASSERT_TRUE(in->Read(&m));
-        list.Replace({}, {}, 2);
+        take_off_the_list();
         std::size_t got = m.data().size();
         while (in->Read(&m)) got += m.data().size();
         EXPECT_EQ(in->Finish().error_code(), StatusCode::PERMISSION_DENIED);
@@ -350,13 +351,18 @@ TEST_F(OnlyListedKv, OnlyAnotherNodeCanForward) {
     }
     EXPECT_EQ(peer.Lookup("acme-data", 1, &h).error_code(), StatusCode::PERMISSION_DENIED);  // as a client
     {
-        // A node that lets everybody in passes on what it has not looked at.
-        const auto ctx = Client::Context();
-        ctx->AddMetadata("x-kvcache-forwarded", "1");
-        kvcache::proto::LookupRequest q;
-        q.set_tenant_id("acme-data");
-        kvcache::proto::LookupResponse r;
-        EXPECT_EQ(peer.stub->Lookup(ctx.get(), q, &r).error_code(), StatusCode::PERMISSION_DENIED);
+        // A node that lets everybody in passes on what it has not looked at. It will not
+        // for long: all nodes are on the way to this rule.
+        const auto lookup = [](Client& who) {
+            const auto ctx = Client::Context();
+            ctx->AddMetadata("x-kvcache-forwarded", "1");
+            kvcache::proto::LookupRequest q;
+            q.set_tenant_id("acme-data");
+            kvcache::proto::LookupResponse r;
+            return who.stub->Lookup(ctx.get(), q, &r).error_code();
+        };
+        EXPECT_EQ(lookup(peer), StatusCode::UNAVAILABLE);
+        EXPECT_EQ(lookup(beta), StatusCode::PERMISSION_DENIED);
     }
     ASSERT_TRUE(peer.Lookup("acme-data", 1, &h, 0, /*forwarded=*/true).ok());
     ASSERT_NE(h, 0u);
@@ -377,10 +383,38 @@ TEST_F(OnlyListedKv, OnlyAnotherNodeCanForward) {
     at_alone.Stop();
 }
 
+// A node lets a client in, and passes the call on later. Meanwhile the data can have got
+// another owner, once every node was restarted since the list without the old one.
+TEST_F(OnlyListedKv, TakesNoDecisionFromBeforeItsFirstList) {
+    auto       peer   = As("peer");
+    const auto passed = [&](const char* how) {
+        kvcache::proto::LookupRequest q;
+        q.set_tenant_id("acme-data");
+        q.set_model_id_hash(kModel);
+        q.add_tokens(1);
+        kvcache::proto::LookupResponse r;
+        const auto                     ctx = Client::Context();
+        ctx->AddMetadata("x-kvcache-forwarded", how);
+        return peer.stub->Lookup(ctx.get(), q, &r).error_code();
+    };
+    EXPECT_EQ(passed("listed:5"), StatusCode::UNAVAILABLE);  // it has no list yet
+    const auto replace = [&](int version) { list.Replace({{"acme", Of("0af", "acme-data")}}, {}, version); };
+    replace(5);
+    EXPECT_EQ(passed("listed:4"), StatusCode::UNAVAILABLE);
+    EXPECT_EQ(passed("listed:5"), StatusCode::OK);
+    EXPECT_EQ(passed("listed:6"), StatusCode::OK);  // the other one has read the next one already
+    replace(7);
+    EXPECT_EQ(passed("listed:5"), StatusCode::OK);  // the other one will hear of it in time
+    EXPECT_EQ(passed("listed:4"), StatusCode::UNAVAILABLE);
+    for (const char* how : {"listed", "listed:", "listed:x", "listed:7x", "listed:-7", "listed: 7", "7", "listed:99999999999999999999"}) {
+        EXPECT_EQ(passed(how), StatusCode::UNAVAILABLE) << how;
+    }
+}
+
 TEST_F(OnlyListedKv, AReadEndsWithTheIdentity) {
     ListAll();
     auto acme = As("acme");
-    ReadEndsWithTheIdentity(acme);
+    ReadEndsWithTheIdentity(acme, [&] { list.Replace({}, {}, 2); });
 }
 
 // Every call there is, so that a new one is not forgotten.
@@ -452,7 +486,20 @@ TEST_F(OnlyListedKv, ForwardsWhatItHasAllowed) {
     ASSERT_TRUE(owner.Start(&err)) << err;
     for (int i = 0; dir.NodeCount() < 1 && i < 500; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
 
-    auto                          front = Service();
+    // The other node has a list of its own.
+    security::MtlsRegistry its_list;
+    std::function<void()>  after_decision = [] {};
+    security::IdentityGate its_gate(&its_list, std::chrono::hours(1), [&] {
+        after_decision();
+        return security::BootClock::time_point();
+    });
+    const auto its = [&](int version) {
+        its_list.Replace({{"acme", Of("0af", "acme-data")}, {"beta", Of("0b1", "beta-data")}}, {}, version, 0,
+                         security::BootClock::time_point());
+    };
+    its(1);
+    auto front = Service();
+    front->SetIdentityGate(&its_gate, "td");
     ::grpc::SslCredentialsOptions so;
     const auto                    read = [&](const char* f) {
         std::ostringstream ss;
@@ -481,6 +528,48 @@ TEST_F(OnlyListedKv, ForwardsWhatItHasAllowed) {
     EXPECT_EQ(acme.Read(h), std::string(kBytes, 'x'));
     EXPECT_TRUE(acme.Release(h).ok());
     EXPECT_EQ(front->TrackedHandles(), 0u);
-    ReadEndsWithTheIdentity(acme);
+    ReadEndsWithTheIdentity(acme, [&] { its_list.Replace({}, {}, 2, 0, security::BootClock::time_point()); });
+
+    // The owner of the entries is restarted. Its first list is version 3.
+    server->Stop();
+    owner.Stop();
+    security::MtlsRegistry new_list;
+    security::IdentityGate new_gate(&new_list);
+    new_list.Replace({}, {}, 3);
+    const auto restarted = Service();
+    restarted->SetIdentityGate(&new_gate, "td");
+    GrpcServer at_restarted(ca.Listener(), restarted.get());
+    ASSERT_TRUE(at_restarted.Ok()) << at_restarted.error();
+    o.grpc_port = at_restarted.BoundPort();
+    cl::NodeRegistrar again(&etcd, o);
+    ASSERT_TRUE(again.Start(&err)) << err;
+    its(2);
+    const auto lookup = [&] { return acme.Lookup("", 7, &h).error_code(); };
+    for (int i = 0; lookup() != StatusCode::UNAVAILABLE && i < 500; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    EXPECT_NE(acme.Lookup("", 1, &h).error_message().find("list of tenants"), std::string::npos);
+    EXPECT_EQ(acme.Reserve("acme-data", 2, &h).error_code(), StatusCode::UNAVAILABLE);
+    // What counts is the list that it was let in by, not the one that is there when the call goes on.
+    after_decision = [&] { its(3); };
+    EXPECT_EQ(lookup(), StatusCode::UNAVAILABLE);
+    its(2);
+    EXPECT_EQ(acme.Reserve("acme-data", 2, &h).error_code(), StatusCode::UNAVAILABLE);
+    after_decision = [] {};
+    EXPECT_EQ(lookup(), StatusCode::OK);
+    ASSERT_TRUE(acme.Reserve("acme-data", 2, &h).ok());
+    after_decision = [&] { its(3); };
+    its(2);
+    EXPECT_EQ(acme.Write(h, 'y').error_code(), StatusCode::UNAVAILABLE);
+    its(2);
+    EXPECT_EQ(acme.Publish(h).error_code(), StatusCode::UNAVAILABLE);
+    its(2);
+    EXPECT_EQ(acme.Seal(h, 2).error_code(), StatusCode::UNAVAILABLE);
+    its(2);
+    EXPECT_EQ(acme.Fetch(h).error_code(), StatusCode::UNAVAILABLE);
+    its(2);
+    EXPECT_EQ(acme.Read(h), "not now");
+    after_decision = [] {};
+    EXPECT_TRUE(acme.Release(h).ok());
+    EXPECT_EQ(restarted->TrackedHandles(), 0u);
     at_front.Stop();
+    at_restarted.Stop();
 }
