@@ -23,6 +23,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "security/identity_gate.h"
 #include "security/mtls.h"
 
 namespace kvcache::metrics {
@@ -50,8 +51,7 @@ class IdentityCheck {
     // result than before. The operator compares it with its own (tenant_calls.go).
     static constexpr int kRule = 1;
 
-    // Turns a name of the list into what a request has in its place.
-    using Form = std::string (*)(const std::string&);
+    using Form = TenantForm;
 
     // Two calls that agree in all this get the same data.
     struct Call {

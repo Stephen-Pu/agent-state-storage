@@ -20,6 +20,7 @@
 #include "cluster/etcd_client.h"
 #include "flaky_etcd.h"
 #include "security/identity_check.h"
+#include "security/identity_gate.h"
 #include "security/mtls.h"
 
 using kvcache::node::cluster::FlakyEtcd;
@@ -114,6 +115,7 @@ TEST(IdentityListTest, CallsGetWhatTheOperatorSays) {
     registry.Replace(std::move(list->by_cn), std::move(list->by_spiffe), 1);
     std::vector<std::string> log;
     security::IdentityCheck  check(&registry, [&](const std::string& line) { log.push_back(line); });
+    security::IdentityGate   gate(&registry);
 
     for (const auto& [id, tenant] : sample["tenant_in_spiffe_id"].items()) {
         EXPECT_EQ(MtlsRegistry::TenantFromSpiffePath(id).value_or(""), tenant.get<std::string>()) << id;
@@ -138,6 +140,10 @@ TEST(IdentityListTest, CallsGetWhatTheOperatorSays) {
         const auto got = check.Record(kv ? security::IdentityCheck::Api::kKv : security::IdentityCheck::Api::kSession,
                                       cert, tenant, today);
         EXPECT_EQ(security::IdentityCheck::Name(got), result);
+        // What was promised is what the node does when only the list counts.
+        const auto d = gate.Decide(cert, tenant);
+        EXPECT_EQ(d.answer == security::IdentityGate::Answer::kAllowed, !c["by_list"].is_null());
+        EXPECT_EQ(d.data, c["by_list"].is_null() ? "" : c["by_list"].get<std::string>());
         seen.insert(result);
         EXPECT_EQ(log.size(), result == "same" || result == "still_refused" ? 0u : 1u);
         if (!c["by_list"].is_null() && !log.empty()) {

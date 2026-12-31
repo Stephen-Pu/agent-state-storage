@@ -1,0 +1,57 @@
+// What the list of tenants says about a request.
+//
+// DecideByList is the only place with these rules. IdentityCheck uses it to say what
+// would happen, and IdentityGate to let requests in or not. So a node that starts to
+// refuse requests refuses those that it has reported before.
+#pragma once
+
+#include <string>
+
+#include "security/mtls.h"
+
+namespace kvcache::node::security {
+
+// Turns a name of the list into what a request has in its place.
+using TenantForm = std::string (*)(const std::string&);
+
+struct ByList {
+    enum class Answer {
+        kAllowed,
+        kNotRead,         // there is no list yet
+        kNotListed,
+        kCnOnly,          // the CN is listed, but the certificate has a SPIFFE ID that is not
+        kSeveralTenants,  // listed for more than one, so it is not known for whom it calls
+        kOtherTenant,     // the request names another one
+    };
+    Answer                    answer = Answer::kNotRead;
+    std::string               tenant, data;  // of the certificate; also with kOtherTenant
+    MtlsRegistry::ListVersion list;          // the one that says so
+};
+
+// `named` is the tenant in the request, empty if it leaves that to the certificate. It
+// may be the ID of the tenant or the name of its data, both in the same `form`.
+ByList DecideByList(const MtlsRegistry& list, const CertInfo& cert, const std::string& named,
+                    TenantForm form = nullptr);
+
+// Lets in only whom the list names.
+class IdentityGate {
+   public:
+    explicit IdentityGate(const MtlsRegistry* list) : list_(list) {}
+
+    enum class Answer {
+        kAllowed,
+        kRefused,
+        kNotNow,  // the node cannot tell; it may know later
+    };
+    struct Decision {
+        Answer      answer = Answer::kNotNow;
+        std::string data;  // the name of the data that the request gets, if it is let in
+        std::string why;   // otherwise, for the client; does not say what others have
+    };
+    Decision Decide(const CertInfo& cert, const std::string& named, TenantForm form = nullptr) const;
+
+   private:
+    const MtlsRegistry* list_;
+};
+
+}  // namespace kvcache::node::security

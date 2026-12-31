@@ -84,6 +84,7 @@ set(NODE_QOS_SRCS
 set(NODE_SECURITY_SRCS
     ${KVCACHE_NODE_SRC}/security/mtls.cpp
     ${KVCACHE_NODE_SRC}/security/identity_check.cpp
+    ${KVCACHE_NODE_SRC}/security/identity_gate.cpp
     ${KVCACHE_NODE_SRC}/security/rbac.cpp
     ${KVCACHE_NODE_SRC}/security/audit.cpp
 )
@@ -301,6 +302,7 @@ kvcache_add_test(test_tenant            qos/tenant_test.cpp                  ${N
 
 kvcache_add_test(test_mtls              security/mtls_test.cpp               ${NODE_SECURITY_SRCS} ${NODE_QOS_SRCS})
 kvcache_add_test(test_identity_check    security/identity_check_test.cpp     ${NODE_SECURITY_SRCS} ${NODE_QOS_SRCS})
+kvcache_add_test(test_identity_gate     security/identity_gate_test.cpp      ${NODE_SECURITY_SRCS} ${NODE_QOS_SRCS})
 kvcache_add_test(test_rbac              security/rbac_test.cpp               ${NODE_SECURITY_SRCS} ${NODE_QOS_SRCS})
 kvcache_add_test(test_audit             security/audit_test.cpp              ${NODE_SECURITY_SRCS} ${NODE_QOS_SRCS})
 # Phase B8 — security TUs include security/mtls.cpp, which needs
@@ -310,6 +312,7 @@ kvcache_add_test(test_audit             security/audit_test.cpp              ${N
 if(OpenSSL_FOUND)
     target_link_libraries(test_mtls  PRIVATE OpenSSL::Crypto)
     target_link_libraries(test_identity_check PRIVATE OpenSSL::Crypto)
+    target_link_libraries(test_identity_gate PRIVATE OpenSSL::Crypto)
     target_link_libraries(test_rbac  PRIVATE OpenSSL::Crypto)
     target_link_libraries(test_audit PRIVATE OpenSSL::Crypto)
 endif()

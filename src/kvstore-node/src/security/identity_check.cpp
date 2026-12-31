@@ -87,33 +87,38 @@ const char* IdentityCheck::Name(Api api) { return kApiNames[static_cast<std::siz
 
 IdentityCheck::Judged IdentityCheck::Judge(const CertInfo& cert, const std::string& named,
                                            const std::optional<std::string>& used, Form form) const {
-    Judged     j;
-    bool       cn_listed = false;
-    const auto id        = list_->ResolveCert(cert, &j.list, &cn_listed);
-    if (j.list.replaced == 0) {
-        j.result = Result::kNotRead;
-    } else if (!id && cn_listed) {
-        j.result = Result::kCnOnly;
-        j.what   = "would be refused: it is not on the list; its CN " + Quoted(cert.cn) +
-                 " is, but counts only without a SPIFFE ID";
-    } else if (!id) {
-        j.result = Result::kRefused;
-        j.what   = "would be refused: it is not on the list";
-    } else if (id->tenant.empty()) {
-        j.result = Result::kRefused;
-        j.what   = "would be refused: it is listed for more than one tenant";
-    } else {
-        const auto formed = [&](const std::string& name) { return form ? form(name) : name; };
-        const std::string data = formed(id->data);
-        if (!named.empty() && named != data && named != formed(id->tenant)) {
+    using Answer = ByList::Answer;
+    Judged       j;
+    const ByList d = DecideByList(*list_, cert, named, form);
+    j.list         = d.list;
+    switch (d.answer) {
+        case Answer::kNotRead:
+            j.result = Result::kNotRead;
+            break;
+        case Answer::kCnOnly:
+            j.result = Result::kCnOnly;
+            j.what   = "would be refused: it is not on the list; its CN " + Quoted(cert.cn) +
+                     " is, but counts only without a SPIFFE ID";
+            break;
+        case Answer::kNotListed:
             j.result = Result::kRefused;
-            j.what   = "would be refused: it is listed for tenant " + Quoted(id->tenant) +
-                     " with the data " + Quoted(id->data) + ", and the request names " + Quoted(named);
-        } else if (used != data) {
+            j.what   = "would be refused: it is not on the list";
+            break;
+        case Answer::kSeveralTenants:
+            j.result = Result::kRefused;
+            j.what   = "would be refused: it is listed for more than one tenant";
+            break;
+        case Answer::kOtherTenant:
+            j.result = Result::kRefused;
+            j.what   = "would be refused: it is listed for tenant " + Quoted(d.tenant) +
+                     " with the data " + Quoted(d.data) + ", and the request names " + Quoted(named);
+            break;
+        case Answer::kAllowed:
+            if (used == (form ? form(d.data) : d.data)) break;
             j.result = used ? Result::kOtherData : Result::kNewAccess;
             j.what   = std::string(used ? "" : "is refused today, and ") + "would get the data " +
-                     Quoted(id->data) + " of tenant " + Quoted(id->tenant);
-        }
+                     Quoted(d.data) + " of tenant " + Quoted(d.tenant);
+            break;
     }
     if (!used && (j.result == Result::kRefused || j.result == Result::kCnOnly)) {
         j.result = Result::kStillRefused;
