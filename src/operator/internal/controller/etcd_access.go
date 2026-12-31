@@ -78,6 +78,7 @@ var etcdUsers = map[string][]etcdGrant{
 		{prefix: "/kvcache/nodes/", write: true},
 		{prefix: "/kvcache/sketches/", write: true},
 		{prefix: "/kvcache/identity-checks/", write: true},
+		{prefix: tenantListQuestionsPrefix, write: true},
 	},
 	"control-plane": {
 		{prefix: "/kvcache/"},

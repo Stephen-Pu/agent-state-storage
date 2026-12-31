@@ -35,6 +35,7 @@
 #include <vector>
 
 #include "cluster/etcd_client.h"
+#include "metrics.h"
 #include "runtime/cache_size.h"
 #include "runtime/node_runtime.h"
 // A10 — Regulated Mode flag plumbing (Task 3).
@@ -84,6 +85,9 @@ void Usage(const char* argv0) {
         "       KVCACHE_CLUSTER_NAME: compare each request with the identities of this\n"
         "       KVCacheCluster in etcd, with mTLS only; nothing is refused without\n"
         "       --only-listed-tenants\n"
+        "       KVCACHE_TENANT_LIST_MAX_AGE_SECONDS: how long the list counts after the\n"
+        "       operator last said that it is the current one (default: no limit, not\n"
+        "       with --only-listed-tenants)\n"
         "       KVCACHE_TIER_DRAM_BYTES: memory for cached KV (default: 64Mi)\n"
         "       KVCACHE_TIER_PINNED_BYTES: memory for cached KV that is being written\n"
         "       (default: 32Mi)\n"
@@ -191,6 +195,16 @@ int Run(int argc, char** argv) {
         }
     }
     const char* cluster_name = std::getenv("KVCACHE_CLUSTER_NAME");
+    std::chrono::seconds list_max_age{0};
+    if (const char* v = std::getenv("KVCACHE_TENANT_LIST_MAX_AGE_SECONDS"); v && *v) {
+        char* end = nullptr;
+        list_max_age = std::chrono::seconds(std::strtol(v, &end, 10));
+        if (*end || list_max_age.count() < 1 || list_max_age > std::chrono::hours(24)) {
+            std::fprintf(stderr, "kvstore-node: KVCACHE_TENANT_LIST_MAX_AGE_SECONDS is '%s', not a number of "
+                                 "seconds from 1 to 86400\n", v);
+            return 2;
+        }
+    }
     std::string trust_domain;  // of the nodes that pass cached KV on to this one
     if (only_listed) {
         std::string missing;
@@ -201,6 +215,8 @@ int Run(int argc, char** argv) {
             missing = "--node-id, --etcd-endpoints and --advertise-host";
         } else if (!cluster_name || !*cluster_name) {
             missing = "KVCACHE_CLUSTER_NAME";
+        } else if (list_max_age.count() == 0) {
+            missing = "KVCACHE_TENANT_LIST_MAX_AGE_SECONDS";
         } else if (const char* v = std::getenv("KVCACHE_NIXL_BACKEND"); v && *v && std::strcmp(v, "loopback") != 0) {
             missing = "KVCACHE_NIXL_BACKEND=loopback: the other memory transports do not ask who "
                       "connects";
@@ -434,8 +450,9 @@ int Run(int argc, char** argv) {
 
     // What would happen if only the list of tenants counted. With only_listed that is
     // what happens; until the list has been read, nobody gets in.
-    kvcache::node::security::MtlsRegistry                     identities;
-    const kvcache::node::security::IdentityGate               gate(&identities);
+    const auto  identities_owner = std::make_shared<kvcache::node::security::MtlsRegistry>();
+    auto&       identities       = *identities_owner;
+    const kvcache::node::security::IdentityGate               gate(&identities, list_max_age);
     std::unique_ptr<kvcache::node::security::IdentityCheck>   identity_check;
     std::unique_ptr<kvcache::node::cluster::IdentityReporter> identity_reporter;
     std::unique_ptr<kvcache::node::cluster::IdentityWatcher>  identity_watcher;
@@ -456,8 +473,24 @@ int Run(int argc, char** argv) {
         identity_reporter = std::make_unique<kvcache::node::cluster::IdentityReporter>(
             *etcd, *identity_check, so);
         kvcache::node::cluster::IdentityWatcher::Options io;
-        io.key     = kvcache::node::cluster::IdentityListKey(cluster_name);
+        io.cluster = cluster_name;
         io.log     = log;
+        io.node_id = node_id;
+        io.max_age = list_max_age;
+        if (list_max_age.count() > 0) {
+            kvcache::metrics::Registry::Default().RegisterScrapeHook([identities_owner](std::string& out) {
+                using kvcache::node::security::BootClock;
+                const auto since = identities_owner->List().confirmed;
+                out += "# HELP kvcache_identity_list_age_seconds Time since the list of tenants of this node was "
+                       "last known to be the current one. +Inf: it never was.\n"
+                       "# TYPE kvcache_identity_list_age_seconds gauge\n"
+                       "kvcache_identity_list_age_seconds ";
+                out += since == BootClock::time_point::min()
+                           ? "+Inf"
+                           : std::to_string(std::chrono::duration<double>(BootClock::now() - since).count());
+                out += '\n';
+            });
+        }
         io.changed = [&check = *identity_check, &reporter = *identity_reporter, &identities] {
             check.ListChanged();
             reporter.Wake();
@@ -471,7 +504,7 @@ int Run(int argc, char** argv) {
         std::fprintf(stderr,
             only_listed ? "kvstore-node: identity check: only whom %s names gets in\n"
                         : "kvstore-node: identity check: comparing requests with %s; nothing is refused\n",
-            io.key.c_str());
+            identity_watcher->ListKey().c_str());
     }
     if (etcd && forward_kv) {
         ring      = std::make_unique<kvcache::node::routing::HrwRing>();

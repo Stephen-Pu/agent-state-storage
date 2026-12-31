@@ -104,6 +104,7 @@ spec:
                       spiffeID:  {type: string, pattern: "^spiffe://.+"}
                       cn:        {type: string, minLength: 1}
                       kind:      {type: string, enum: [tenant, internal, admin]}
+                tenantListMaxAgeSeconds: {type: integer, format: int32, minimum: 10, maximum: 86400}
                 expectedCallsRound:
                   type: object
                   required: [number, reason]

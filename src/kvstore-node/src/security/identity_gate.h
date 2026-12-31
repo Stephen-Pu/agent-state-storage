@@ -5,7 +5,9 @@
 // refuse requests refuses those that it has reported before.
 #pragma once
 
+#include <functional>
 #include <string>
+#include <utility>
 
 #include "security/mtls.h"
 
@@ -36,7 +38,12 @@ ByList DecideByList(const MtlsRegistry& list, const CertInfo& cert, const std::s
 // Lets in only whom the list names.
 class IdentityGate {
    public:
-    explicit IdentityGate(const MtlsRegistry* list) : list_(list) {}
+    // The list counts for `max_age` after it was last known to be the current one, or for
+    // good if that is 0. After that it says nothing: it may lack who was approved since,
+    // and have who was withdrawn.
+    explicit IdentityGate(const MtlsRegistry* list, BootClock::duration max_age = {},
+                          std::function<BootClock::time_point()> now = BootClock::now)
+        : list_(list), max_age_(max_age), now_(std::move(now)) {}
 
     enum class Answer {
         kAllowed,
@@ -51,7 +58,9 @@ class IdentityGate {
     Decision Decide(const CertInfo& cert, const std::string& named, TenantForm form = nullptr) const;
 
    private:
-    const MtlsRegistry* list_;
+    const MtlsRegistry*                    list_;
+    BootClock::duration                    max_age_;
+    std::function<BootClock::time_point()> now_;
 };
 
 }  // namespace kvcache::node::security

@@ -26,6 +26,10 @@ ByList DecideByList(const MtlsRegistry& list, const CertInfo& cert, const std::s
 IdentityGate::Decision IdentityGate::Decide(const CertInfo& cert, const std::string& named,
                                             TenantForm form) const {
     ByList d = DecideByList(*list_, cert, named, form);
+    if (d.list.replaced > 0 && max_age_ > BootClock::duration::zero() &&
+        now_() > d.list.confirmed + max_age_) {
+        return {Answer::kNotNow, {}, "this node has not heard for too long that its list of tenants is the current one"};
+    }
     switch (d.answer) {
         case ByList::Answer::kAllowed:
             return {Answer::kAllowed, std::move(d.data), {}};

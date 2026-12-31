@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"reflect"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -37,6 +38,14 @@ type memListEtcd struct {
 	err  error
 	got  func()
 
+	// What the nodes ask, and what they were answered. `asks` runs after the questions
+	// are read, `put` before a write.
+	asked    map[string]string
+	askedErr error
+	answers  string
+	asks     func()
+	put      func() error
+
 	reports    nodeReports
 	reportsErr error
 }
@@ -55,20 +64,37 @@ func (m *memListEtcd) Open(context.Context, *kvcachev1alpha1.KVCacheCluster) (Te
 	return m, m.err
 }
 func (m *memListEtcd) Close() error { return nil }
-func (m *memListEtcd) Get(context.Context) (string, int64, error) {
-	body, rev := m.body, m.rev
+func (m *memListEtcd) Get(context.Context) (publishedKeys, error) {
+	live := publishedKeys{m.body, m.answers, m.rev}
 	if m.got != nil {
 		m.got()
 	}
-	return body, rev, nil
+	return live, nil
 }
-func (m *memListEtcd) Put(_ context.Context, body string, rev int64) (int64, error) {
-	if rev != m.rev {
-		return 0, errTenantListChanged
+func (m *memListEtcd) Questions(context.Context) (map[string]string, error) {
+	asked := maps.Clone(m.asked)
+	if m.asks != nil {
+		m.asks()
 	}
-	m.body, m.rev = body, m.rev+1
-	m.puts = append(m.puts, show(listOf(body)))
-	return m.rev, nil
+	return asked, m.askedErr
+}
+func (m *memListEtcd) Put(_ context.Context, live publishedKeys, list, answers string) (publishedKeys, error) {
+	if m.put != nil {
+		if err := m.put(); err != nil {
+			return live, err
+		}
+	}
+	if live.revision != m.rev {
+		return live, errTenantListChanged
+	}
+	if list != m.body {
+		m.body, m.rev = list, m.rev+1
+		m.puts = append(m.puts, show(listOf(list)))
+	}
+	if answers != "" {
+		m.answers = answers
+	}
+	return publishedKeys{m.body, m.answers, m.rev}, nil
 }
 
 func listOf(body string) tenantList {

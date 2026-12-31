@@ -24,7 +24,6 @@
 #include "security/mtls.h"
 
 using kvcache::node::cluster::FlakyEtcd;
-using kvcache::node::cluster::IdentityListKey;
 using kvcache::node::cluster::IdentityWatcher;
 using kvcache::node::cluster::InMemoryEtcdClient;
 using kvcache::node::cluster::kNoLease;
@@ -33,6 +32,8 @@ namespace security = kvcache::node::security;
 using kvcache::node::security::MtlsRegistry;
 
 namespace {
+std::string ListKey(const std::string& cluster) { return "/kvcache/identities/" + cluster + "/list"; }
+
 template <typename Pred>
 bool WaitFor(Pred p, std::chrono::milliseconds t = std::chrono::seconds(2)) {
     const auto deadline = std::chrono::steady_clock::now() + t;
@@ -56,7 +57,7 @@ struct IdentityWatcherTest : ::testing::Test {
         }
         return out + "]}";
     }
-    void Put(const std::string& body, const std::string& key = IdentityListKey("one")) {
+    void Put(const std::string& body, const std::string& key = "/kvcache/identities/one/list") {
         std::string err;
         ASSERT_TRUE(etcd.Put(key, body, kNoLease, nullptr, &err)) << err;
     }
@@ -72,7 +73,7 @@ struct IdentityWatcherTest : ::testing::Test {
     std::atomic<int>         news{0};
     std::vector<std::string> log;
     IdentityWatcher          w{etcd, list,
-                      {IdentityListKey("one"), std::chrono::milliseconds(20), [this] { ++news; },
+                      {"one", std::chrono::milliseconds(20), [this] { ++news; },
                        [this](const std::string& line) { log.push_back(line); }}};
 };
 }  // namespace
@@ -223,8 +224,8 @@ TEST_F(IdentityWatcherTest, NoListIsNotAnEmptyOne) {
     Put(List(2, {{"x", "a"}}));
     EXPECT_TRUE(WaitFor([&] { return Version() == 2; }));
     std::string err;
-    ASSERT_TRUE(etcd.Delete(IdentityListKey("one"), &err)) << err;
-    Put("x", IdentityListKey("one") + "-of-another");  // so that the deletion is through
+    ASSERT_TRUE(etcd.Delete(ListKey("one"), &err)) << err;
+    Put("x", ListKey("one") + "-of-another");  // so that the deletion is through
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     EXPECT_EQ(TenantOf("x"), "a");
 }
@@ -279,7 +280,7 @@ TEST_F(IdentityWatcherTest, SeesAChangeRightAfterTheFirstRead) {
     etcd.after_read = [&](const std::string&) {
         std::string err;
         if (std::exchange(first, false)) {
-            etcd.real.Put(IdentityListKey("one"), List(2, {}), kNoLease, nullptr, &err);
+            etcd.real.Put(ListKey("one"), List(2, {}), kNoLease, nullptr, &err);
         }
     };
     ASSERT_TRUE(w.Start());
@@ -306,8 +307,193 @@ TEST_F(IdentityWatcherTest, KeepsTheListWhileEtcdIsAway) {
 }
 
 TEST_F(IdentityWatcherTest, ReadsOnlyItsOwnCluster) {
-    Put(List(1, {{"y", "b"}}), IdentityListKey("one-more"));
-    Put(List(1, {{"z", "c"}}), IdentityListKey("on"));
+    Put(List(1, {{"y", "b"}}), ListKey("one-more"));
+    Put(List(1, {{"z", "c"}}), ListKey("on"));
     EXPECT_TRUE(w.Start());
     EXPECT_EQ(Version(), 0u);
+}
+
+// ---- how old the list is ----------------------------------------------------
+
+namespace {
+
+using security::BootClock;
+using std::chrono::seconds;
+
+// A node that goes by a list for 30 s after it was known to be the current one.
+struct IdentityQuestionTest : IdentityWatcherTest {
+    static constexpr const char* kQuestions = "/kvcache/identity-questions/one/";
+
+    IdentityQuestionTest() {
+        IdentityWatcher::Options o;
+        o.cluster      = "one";
+        o.node_id      = "n1";
+        o.retry_period = std::chrono::milliseconds(5);
+        o.max_age      = seconds(30);
+        o.now          = [this] { return At(at.load()); };
+        o.changed      = [this] {
+            unconfirmed += Since() < 0;
+            ++news;
+        };
+        asking.emplace(etcd, list, o);
+    }
+    ~IdentityQuestionTest() override { asking->Stop(); }  // it calls `now`
+
+    static BootClock::time_point At(int s) { return BootClock::time_point(std::chrono::hours(1)) + seconds(s); }
+
+    struct Question {
+        std::string process, text;
+        bool        operator==(const Question&) const = default;
+    };
+    // The one that etcd has, without waiting for it.
+    std::optional<Question> Asked() {
+        std::string err;
+        const auto  all = etcd.real.GetPrefix(kQuestions, &err);
+        if (all.size() != 1) return std::nullopt;
+        const auto j = nlohmann::json::parse(all[0].value);
+        EXPECT_EQ(j["node"], "n1");
+        EXPECT_NE(all[0].lease, kNoLease);  // it goes away with the process
+        return Question{all[0].key.substr(std::string(kQuestions).size()), j["question"]};
+    }
+    Question Ask() {
+        EXPECT_TRUE(WaitFor([&] { return Asked().has_value(); }));
+        return Asked().value_or(Question{});
+    }
+    Question AskAfter(const Question& before) {
+        EXPECT_TRUE(WaitFor([&] { return Asked() && *Asked() != before; }));
+        return Asked().value_or(Question{});
+    }
+    void Answer(int version, const Question& q) {
+        Put(nlohmann::json{{"schema_version", 1}, {"version", version}, {"answers", {{q.process, q.text}}}}.dump(),
+            "/kvcache/identities/one/answers");
+    }
+    // The second since which the list is known to be the current one, -1 if it is not.
+    int Since() const {
+        const auto c = list.List().confirmed;
+        return c == BootClock::time_point::min() ? -1 : static_cast<int>((c - At(0)) / seconds(1));
+    }
+    // For what must not happen: some rounds of the watcher.
+    void Settle() { std::this_thread::sleep_for(std::chrono::milliseconds(60)); }
+
+    std::atomic<int>               at{0}, unconfirmed{0};
+    std::optional<IdentityWatcher> asking;
+};
+
+}  // namespace
+
+TEST_F(IdentityQuestionTest, AnAnswerCountsFromTheQuestion) {
+    Put(List(1, {{"a", "acme"}}));
+    asking->Start();
+    const auto q = Ask();
+    EXPECT_EQ(Since(), -1);
+    at = 7;
+    Answer(1, q);
+    EXPECT_TRUE(WaitFor([&] { return Since() == 0; })) << Since();
+    EXPECT_EQ(news, 1);  // that is no other list
+    // It asks again in time, and not before.
+    EXPECT_EQ(Asked(), q);
+    EXPECT_EQ(etcd.grants, 1);
+    at           = 10;
+    const auto q2 = AskAfter(q);
+    EXPECT_EQ(q2.process, q.process);
+    EXPECT_NE(q2.text, q.text);
+    at = 12;
+    Answer(1, q2);
+    EXPECT_TRUE(WaitFor([&] { return Since() == 10; })) << Since();
+}
+
+TEST_F(IdentityQuestionTest, ALateAnswerGainsNoTime) {
+    Put(List(1, {{"a", "acme"}}));
+    asking->Start();
+    const security::IdentityGate gate(&list, seconds(30), [this] { return At(at.load()); });
+    const auto                   says = [&] { return gate.Decide({.cn = "a"}, "").answer; };
+    const auto                   q    = Ask();
+    at           = 25;
+    const auto q2 = AskAfter(q);
+    at = 31;
+    Answer(1, q);
+    Settle();
+    EXPECT_EQ(says(), security::IdentityGate::Answer::kNotNow);
+    Answer(1, q2);
+    EXPECT_TRUE(WaitFor([&] { return Since() == 25; })) << Since();
+    EXPECT_EQ(says(), security::IdentityGate::Answer::kAllowed);
+}
+
+TEST_F(IdentityQuestionTest, AnAnswerIsAboutOneListAndOneProcess) {
+    Put(List(1, {{"a", "acme"}}));
+    asking->Start();
+    const auto q = Ask();
+    Answer(2, q);
+    Settle();
+    EXPECT_EQ(Since(), -1);
+    Answer(1, {"another process", q.text});
+    Settle();
+    EXPECT_EQ(Since(), -1);
+    Answer(1, {q.process, "another question"});
+    Settle();
+    EXPECT_EQ(Since(), -1);
+    const std::string mine = R"("answers":{")" + q.process + R"(":")" + q.text + R"("}})";
+    for (const std::string& bad :
+         {std::string(), std::string("[]"), std::string("7"), R"({"schema_version":2,"version":1,)" + mine,
+          R"({"version":1,)" + mine, R"({"schema_version":1,)" + mine, R"({"schema_version":1,"version":"1",)" + mine,
+          std::string(R"({"schema_version":1,"version":1})"), R"({"schema_version":1,"version":1,"answers":[")" + q.text + R"("]})",
+          R"({"schema_version":1,"version":1,"answers":")" + q.text + R"("})"}) {
+        Put(bad, "/kvcache/identities/one/answers");
+        Settle();
+        EXPECT_EQ(Since(), -1) << bad;
+    }
+    Answer(1, q);
+    EXPECT_TRUE(WaitFor([&] { return Since() == 0; }));
+}
+
+// The operator writes both at once. A list without an answer is one that it only
+// brings up to date, or that is on the way to another one.
+TEST_F(IdentityQuestionTest, ANewListNeedsAnAnswerOfItsOwn) {
+    Put(List(1, {{"a", "acme"}}));
+    asking->Start();
+    const auto q = Ask();
+    Answer(1, q);
+    ASSERT_TRUE(WaitFor([&] { return Since() == 0; }));
+    Put(List(2, {{"b", "acme"}}));
+    ASSERT_TRUE(WaitFor([&] { return Version() == 2; }));
+    EXPECT_EQ(Since(), -1);
+    // The last answer may be to a question before the last one.
+    at = 10;
+    AskAfter(q);
+    Answer(2, q);
+    EXPECT_TRUE(WaitFor([&] { return Since() == 0; })) << Since();
+    // A list that this node cannot read is not confirmed by its answer.
+    Answer(3, Ask());
+    Put(List(3, {{"b", "acme"}}, /*schema=*/3));
+    Settle();
+    EXPECT_EQ(Version(), 2u);
+    EXPECT_EQ(Since(), 0);
+}
+
+TEST_F(IdentityQuestionTest, ANewListComesWithItsAnswer) {
+    asking->Start();
+    Answer(5, Ask());
+    Put(List(5, {{"a", "acme"}}));
+    EXPECT_TRUE(WaitFor([&] { return news == 1; }));
+    EXPECT_EQ(unconfirmed, 0);  // a request finds the two together
+    EXPECT_EQ(Since(), 0);
+}
+
+TEST_F(IdentityQuestionTest, AsksWhenEtcdIsBack) {
+    Put(List(1, {{"a", "acme"}}));
+    etcd.refuse_put = true;
+    asking->Start();
+    ASSERT_TRUE(WaitFor([&] { return etcd.refused_puts > 2; }));
+    at              = 5;
+    etcd.refuse_put = false;
+    Answer(1, Ask());
+    EXPECT_TRUE(WaitFor([&] { return Since() == 0; })) << Since();  // since it first tried
+}
+
+TEST_F(IdentityWatcherTest, AsksNothingWithoutALimit) {
+    Put(List(1, {{"a", "acme"}}));
+    w.Start();
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    std::string err;
+    EXPECT_TRUE(etcd.real.GetPrefix("/kvcache/identity-questions/", &err).empty());
 }

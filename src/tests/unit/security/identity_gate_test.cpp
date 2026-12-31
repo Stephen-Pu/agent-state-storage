@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <string>
 
 namespace kvcache::node::security {
@@ -59,6 +60,39 @@ TEST(IdentityGateTest, WhoIsTakenOffTheListIsRefused) {
 }
 
 // The one who asks learns nothing about others, nor under which name its data is.
+// An old list may lack who was approved since, and have who was withdrawn. So it says
+// nothing about either.
+TEST(IdentityGateTest, AnOldListSaysNothing) {
+    using std::chrono::seconds;
+    BootClock::time_point now = BootClock::now();
+    MtlsRegistry          list;
+    IdentityGate          gate(&list, seconds(30), [&] { return now; });
+    const auto            both = [&] {
+        const auto listed = gate.Decide(Cert("acme"), "").answer, other = gate.Decide(Cert("other"), "").answer;
+        EXPECT_EQ(other, listed == Answer::kAllowed ? Answer::kRefused : listed);
+        return listed;
+    };
+    list.Replace({{"acme", Of("0af", "acme-data")}}, {}, 1);
+    EXPECT_EQ(both(), Answer::kNotNow);  // nobody has said that this is the current one
+    list.Confirm(2, now);
+    EXPECT_EQ(both(), Answer::kNotNow);  // nor this one
+    list.Confirm(1, now);
+    EXPECT_EQ(both(), Answer::kAllowed);
+    now += seconds(30);
+    EXPECT_EQ(both(), Answer::kAllowed);
+    now += seconds(1);
+    EXPECT_EQ(both(), Answer::kNotNow);
+    list.Confirm(1, now - seconds(2));
+    EXPECT_EQ(both(), Answer::kAllowed);
+    list.Confirm(1, now - seconds(40));  // an answer that comes late takes nothing back
+    EXPECT_EQ(both(), Answer::kAllowed);
+
+    list.Replace({{"acme", Of("0af", "acme-data")}}, {}, 2);
+    EXPECT_EQ(both(), Answer::kNotNow);
+    list.Replace({{"acme", Of("0af", "acme-data")}}, {}, 3, 0, now);
+    EXPECT_EQ(both(), Answer::kAllowed);
+}
+
 TEST(IdentityGateTest, TheReasonNamesNoOtherTenant) {
     MtlsRegistry list;
     list.Replace({{"acme", Of("0af", "secret-name")}, {"twice", Of("", "")}}, {}, 1);

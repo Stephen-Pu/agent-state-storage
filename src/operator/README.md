@@ -180,8 +180,32 @@ For cached KV only `Lookup` and `Reserve` count, on the node that the client cal
 `Lookup` is compared by its `tenant_id_hash`, if it has one: that decides which data it reads.
 
 `kvstore-node --only-listed-tenants` does what these numbers say. The operator does not set
-it yet. Do not set it by hand either, except to try it out: a node that has lost etcd goes on
-with the last list, so it does not learn who has been withdrawn.
+it yet. Do not set it by hand either, except to try it out.
+
+### How old the list of a node is
+
+A node that has lost etcd does not learn who was withdrawn. Nor does it if etcd answers and
+the operator is gone. With a limit it finds out:
+
+```yaml
+kind: KVCacheCluster
+spec:
+  tenantListMaxAgeSeconds: 300   # 10 to 86400; a change restarts the nodes
+```
+
+Each node then asks the operator, through etcd, whether its list is still the current one,
+three times in this time. The answer counts from the moment of the question. The operator
+gives one only after it has read the cluster, the record and all tenants from the API server.
+
+- **Today the limit is only measured.** `kvcache_identity_list_age_seconds` is the time since
+  the list was last known to be the current one, `+Inf` before the first answer. Look at its
+  highest value during an update of the operator before you choose a limit: up to about half
+  of the limit is normal, and the time without an operator comes on top.
+- With `--only-listed-tenants` a node whose list is older than the limit lets nobody in. It
+  answers `UNAVAILABLE`, also to those who are not on its list, because it does not know any
+  better. The flag needs the limit.
+- The limit is for what a node lets in from then on: new calls, the next part of a download,
+  and the end of an upload. A write that was let in before may still finish later.
 
 ### Calls that you expect
 

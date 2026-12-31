@@ -23,6 +23,8 @@ from conftest import _node_binary
 
 LIST = "/kvcache/identities/demo/list"
 REPORTS = b"/kvcache/identity-checks/demo/n1/"
+ANSWERS = "/kvcache/identities/demo/answers"
+QUESTIONS = b"/kvcache/identity-questions/demo/"
 AGENT = "spiffe://td/agent/1"
 
 
@@ -38,6 +40,11 @@ def etcd():
                 if key.startswith(REPORTS):
                     self.server.reports[key] = json.loads(value)
                     return self.answer({"header": {"revision": "1"}})
+                if key.startswith(QUESTIONS) and body["lease"] == "7":
+                    self.server.questions[key[len(QUESTIONS):].decode()] = json.loads(value)["question"]
+                    return self.answer({"header": {"revision": "1"}})
+            if self.path == "/v3/lease/grant" and self.server.up:
+                return self.answer({"ID": "7", "TTL": body["TTL"]})
             if self.path != "/v3/kv/range" or not self.server.up:
                 return self.send_error(503)
             start, end = base64.b64decode(body["key"]), base64.b64decode(body.get("range_end", ""))
@@ -60,6 +67,7 @@ def etcd():
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     server.up, server.entries, server.reports, revisions = True, {}, {}, itertools.count(1)
+    server.questions = {}
 
     def hold(entries):
         now = next(revisions)
@@ -117,7 +125,7 @@ def _wait(what, seconds=15.0):
 class Node:
     """A node of the cluster "demo" with mTLS."""
 
-    def __init__(self, etcd, certs, *flags):
+    def __init__(self, etcd, certs, *flags, **env):
         binary = _node_binary()
         if binary is None:
             pytest.skip("kvstore-node binary not built (set KVSTORE_NODE_BIN)")
@@ -129,7 +137,7 @@ class Node:
                  "--etcd-endpoints", f"127.0.0.1:{etcd.server_port}", "--tls-ca", str(d / "ca.crt"),
                  "--tls-cert", str(d / "node.crt"), "--tls-key", str(d / "node.key"), *flags],
                 stdout=out, stderr=subprocess.STDOUT,
-                env={**os.environ, "KVCACHE_CLUSTER_NAME": "demo", "KVCACHE_KV_FORWARDING": "off"})
+                env={**os.environ, "KVCACHE_CLUSTER_NAME": "demo", "KVCACHE_KV_FORWARDING": "off", **env})
 
     def __enter__(self):
         try:
@@ -159,6 +167,9 @@ class Node:
     def counts(self):
         found = self.metric(r'^kvcache_identity_check_requests{api="session",result="(\w+)"} (\d+)$')
         return {result: int(n) for result, n in found if n != "0"}
+
+    def age(self):
+        return float(self.metric(r"^kvcache_identity_list_age_seconds (\S+)$")[0])
 
     def version(self):
         return int(self.metric(r"^kvcache_identity_list_version (\d+)$")[0])
@@ -269,13 +280,25 @@ def test_session_calls_get_what_the_operator_says(etcd, certs):
 def test_only_listed_tenants(etcd, certs):
     """The same calls, and each gets what the list says."""
     sample, calls, names = _session_calls(certs)
-    etcd.up = False
-    with Node(etcd, certs, "--only-listed-tenants") as node:
-        with node.connect(names["acme",], timeout=1.0) as client, pytest.raises(AgentStateError, match="has not read the list"):
+
+    def refused_for_now(why):
+        with node.connect(names["acme",], timeout=1.0) as client, pytest.raises(AgentStateError, match=why):
             client.append_items("s", [b"x"])
-        etcd.hold({LIST: {**sample["list"], "round": 7}})
+
+    def answers(version, questions):
+        return {"schema_version": 1, "version": version, "answers": questions}
+
+    etcd.up = False
+    with Node(etcd, certs, "--only-listed-tenants", KVCACHE_TENANT_LIST_MAX_AGE_SECONDS="600") as node:
+        refused_for_now("has not read the list")
+        old = {**sample["list"], "round": 7}
+        etcd.hold({LIST: old, ANSWERS: answers(1, {"another process": "or an earlier one"})})
         etcd.up = True
-        _wait(lambda: node.version() == 1)
+        _wait(lambda: node.version() == 1 and etcd.questions)
+        refused_for_now("is the current one")
+        assert node.age() == float("inf")
+        etcd.hold({LIST: old, ANSWERS: answers(1, dict(etcd.questions))})
+        _wait(lambda: node.age() < 60)
         written = {}
         for n, c in enumerate(calls):
             with node.connect(names[(c["cn"], *c.get("spiffe_ids", []))], tenant=c["tenant"]) as client:
@@ -286,10 +309,46 @@ def test_only_listed_tenants(etcd, certs):
                 except PermissionDenied:
                     assert c["by_list"] is None, c
         assert None not in written and len(written) > 1
-        etcd.hold({LIST: {**sample["list"], "version": 2, "tenants": []}})
+        etcd.hold({LIST: {**sample["list"], "version": 2, "tenants": []}, ANSWERS: answers(2, dict(etcd.questions))})
         _wait(lambda: node.version() == 2)
         with node.connect(names["acme",]) as client, pytest.raises(PermissionDenied):
             client.get_items("s")
+
+
+def test_the_list_counts_for_a_time(etcd, certs):
+    certs.make("acme", "acme")
+    a_list = {"schema_version": 2, "namespace": "ns", "version": 1, "retired": [],
+              "tenants": [{"tenant": "0af", "data": "acme", "uid": "u", "name": "n",
+                           "identities": [{"cn": "acme", "kind": "tenant"}]}]}
+
+    def confirm():
+        etcd.hold({LIST: a_list, ANSWERS: {"schema_version": 1, "version": 1, "answers": dict(etcd.questions)}})
+
+    with Node(etcd, certs, "--only-listed-tenants", KVCACHE_TENANT_LIST_MAX_AGE_SECONDS="3") as node, \
+            node.connect("acme", timeout=1.0) as client:
+        def served():
+            try:
+                client.append_items("s", [b"x"])
+                return True
+            except PermissionDenied:
+                raise
+            except AgentStateError as e:
+                assert "is the current one" in str(e)
+                return False
+
+        _wait(lambda: etcd.questions)
+        confirm()
+        _wait(lambda: node.version() == 1)
+        _wait(served)
+        end = time.monotonic() + 6  # twice the limit, with an operator that answers
+        while time.monotonic() < end:
+            confirm()
+            assert served()
+            time.sleep(0.1)
+        _wait(lambda: not served(), 3.5)  # and without one, although etcd is there
+        assert node.age() > 3
+        confirm()
+        _wait(served)
 
 
 def _cannot_start(flags, **env):
@@ -299,7 +358,7 @@ def _cannot_start(flags, **env):
     return re.search("--only-listed-tenants needs (.*)", done.stderr)[1]
 
 
-def test_only_listed_tenants_needs(certs):
+def test_only_listed_tenants_needs(certs, monkeypatch):
     if _node_binary() is None:
         pytest.skip("kvstore-node binary not built (set KVSTORE_NODE_BIN)")
     p = certs.path
@@ -309,6 +368,8 @@ def test_only_listed_tenants_needs(certs):
     assert "--etcd-endpoints" in _cannot_start(flags)
     flags += ["--node-id", "n1", "--advertise-host", "127.0.0.1", "--etcd-endpoints", "127.0.0.1:1"]
     assert _cannot_start(flags) == "KVCACHE_CLUSTER_NAME"
+    assert _cannot_start(flags, KVCACHE_CLUSTER_NAME="demo") == "KVCACHE_TENANT_LIST_MAX_AGE_SECONDS"
+    monkeypatch.setenv("KVCACHE_TENANT_LIST_MAX_AGE_SECONDS", "60")
     assert "loopback" in _cannot_start(flags, KVCACHE_CLUSTER_NAME="demo", KVCACHE_NIXL_BACKEND="tcp")
     # Other nodes would refuse what this one passes on.
     assert "KVCACHE_KV_FORWARDING=off" in _cannot_start(flags, KVCACHE_CLUSTER_NAME="demo")

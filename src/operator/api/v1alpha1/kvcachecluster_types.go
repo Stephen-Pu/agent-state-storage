@@ -51,6 +51,13 @@ type KVCacheClusterSpec struct {
 	// it is here and in allowedIdentities of the tenant.
 	TenantIdentities []TenantIdentityApproval `json:"tenantIdentities,omitempty"`
 
+	// How long a node goes by its list of tenants after the operator last said that
+	// it is the current one. Default: for good. For now the nodes only measure it
+	// (kvcache_identity_list_age_seconds). A change restarts them.
+	// +kubebuilder:validation:Minimum=10
+	// +kubebuilder:validation:Maximum=86400
+	TenantListMaxAgeSeconds *int32 `json:"tenantListMaxAgeSeconds,omitempty"`
+
 	// The calls that clients of this cluster make. The condition ExpectedCallsKept and
 	// the ConfigMap <cluster>-expected-calls say what would happen to them if only the
 	// list of tenants counted.

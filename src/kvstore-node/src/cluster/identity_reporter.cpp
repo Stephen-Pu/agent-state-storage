@@ -3,9 +3,9 @@
 
 #include <nlohmann/json.hpp>
 
-#include <cstdio>
-#include <random>
 #include <utility>
+
+#include "cluster/random_id.h"
 
 namespace kvcache::node::cluster {
 
@@ -15,20 +15,13 @@ constexpr int                       kSchemaVersion = 1;
 constexpr std::chrono::milliseconds kRetry{200};
 constexpr std::size_t               kMaxBody = 1 << 20;  // etcd takes 1.5 MiB in one request
 
-std::string NewInstance() {
-    std::random_device random;
-    char               out[33];
-    std::snprintf(out, sizeof(out), "%08x%08x%08x%08x", random(), random(), random(), random());
-    return out;
-}
-
 }  // namespace
 
 IdentityReporter::IdentityReporter(IEtcdClient& etcd, const security::IdentityCheck& check, Options opts)
     : etcd_(etcd),
       check_(check),
       opts_(std::move(opts)),
-      instance_(NewInstance()),
+      instance_(RandomId()),
       key_("/kvcache/identity-checks/" + opts_.cluster + "/" + opts_.node_id + "/" + instance_) {}
 
 IdentityReporter::~IdentityReporter() { StopWorker(); }
