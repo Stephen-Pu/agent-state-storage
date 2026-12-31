@@ -616,7 +616,10 @@ or change these objects when they belong to another cluster, or to nobody. Meanw
 
 - `<cluster>-mtls` and `<cluster>-etcd-access`: no pod is started or changed. With the CA of the
   deleted cluster, whoever has a certificate from it would get into the new one under the same name.
-- the StatefulSet `<cluster>-nodes`: no node is started or changed.
+- StatefulSets and pods of the deleted cluster: while one of them mounts these Secrets, the new
+  cluster gets no Secrets and no pods. A pod mounts a Secret by its name, so an old one would have
+  the new certificate and the new password of etcd a minute or so after they are made. A pod of
+  your own that mounts one of them is not waited for, and gets the new one.
 
 So a new cluster has a new CA, and its clients need new certificates. **To go on with a CA on
 purpose,** for example after a restore, make this cluster the controller of the Secret. Then every
@@ -627,6 +630,44 @@ kubectl -n <namespace> patch secret <cluster>-mtls --type merge -p '{"metadata":
   {"apiVersion":"kvcache.io/v1alpha1","kind":"KVCacheCluster","name":"<cluster>",
    "uid":"<metadata.uid of the KVCacheCluster>","controller":true,"blockOwnerDeletion":true}]}}'
 ```
+
+**An earlier operator did not wait.** If it made a cluster again while pods of the deleted one were
+still running, those may have its credentials. A pod that was left behind with `--cascade=orphan`
+may even be one of its nodes now, and an upgrade does not change that. A pod that is older than
+its cluster is from the deleted one. A younger one can be, too, so also think of how the cluster
+was made:
+
+```bash
+kubectl -n <namespace> get kvcachecluster <cluster> -o jsonpath='{.metadata.creationTimestamp}{"\n"}'
+kubectl -n <namespace> get pods -l kvcache.io/cluster=<cluster> -o custom-columns=POD:.metadata.name,CREATED:.metadata.creationTimestamp
+```
+
+**Before you delete a pod of a deleted cluster, find out where its sessions are:**
+
+```bash
+kubectl -n <namespace> get pod <pod> -o jsonpath='{.spec.volumes[?(@.name=="agent-state")].persistentVolumeClaim.claimName}{"\n"}'
+```
+
+- It prints nothing: the sessions are only in the memory of this process, and are lost with it.
+  Stop the clients and read out what you need before. `AgentStatePersistent` does not help here:
+  it is about the StatefulSet, and this pod was not made from it.
+- It prints a claim: the sessions stay on that volume. They are those of the deleted cluster, so
+  [say whose they are](#volumes-of-an-earlier-cluster) before the new one uses them.
+
+To renew the credentials, first delete the pods that are older than the cluster and wait until
+they have ended. Meanwhile the operator makes no new Secret. The next steps interrupt the
+service, and all clients need new certificates after them:
+
+```bash
+kubectl -n <namespace> delete secret <cluster>-mtls <cluster>-etcd-access
+kubectl -n <namespace> delete statefulset <cluster>-etcd
+kubectl -n <namespace> delete pvc etcd-data-tls-<cluster>-etcd-0      # one for each replica of etcd
+kubectl -n <namespace> wait kvcachecluster/<cluster> --for=condition=EtcdAccessControl --timeout=5m
+kubectl -n <namespace> rollout restart statefulset/<cluster>-nodes
+```
+
+The new etcd is empty, and the operator writes the tenants again. Sessions on the volumes of the
+nodes stay. Sessions in memory, the cached KV and the marks of `kvctl drain` are lost.
 
 ### Clusters created by an older operator
 

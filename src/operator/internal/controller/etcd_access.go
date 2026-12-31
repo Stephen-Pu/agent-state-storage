@@ -198,7 +198,9 @@ func (r *KVCacheClusterReconciler) ensureEtcdAccessSecret(ctx context.Context,
 	err := r.Get(ctx, client.ObjectKey{Namespace: cluster.Namespace, Name: EtcdAccessSecretName(cluster.Name)}, live)
 	if apierrors.IsNotFound(err) {
 		live = nil
-	} else if err != nil {
+		err = r.leftover(ctx, cluster)
+	}
+	if err != nil {
 		return nil, err
 	}
 	if live != nil && !metav1.IsControlledBy(live, cluster) {

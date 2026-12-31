@@ -173,6 +173,7 @@ func TestControlPlaneOfAnotherOwnerIsLeftAlone(t *testing.T) {
 			c.UID = "uid-b"
 			c.Spec.ControlPlane = &kvcachev1alpha1.ControlPlaneSpec{Image: tc.image, Replicas: 1}
 			r, cli := newReconciler(t, c)
+			withSecrets(t, r, c)
 			old := DesiredControlPlaneStatefulSet(deleted, "cp:a", false)
 			if !tc.orphan {
 				if err := controllerutil.SetControllerReference(deleted, old, r.Scheme); err != nil {

@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -34,6 +35,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -297,9 +299,74 @@ type notOwned struct {
 }
 
 func (o notOwned) Error() string {
+	loses := ""
+	if o.hasSessionsInMemory() {
+		loses = "It has no volume for sessions, so those that it holds are lost with it. "
+	}
 	return fmt.Sprintf("%s %s does not belong to this cluster, so it is left as it is. "+
-		"Kubernetes removes it if its cluster was deleted. If it stays and nothing else needs it, run: "+
-		"kubectl -n %s delete %s %s", o.kind, o.GetName(), o.GetNamespace(), strings.ToLower(o.kind), o.GetName())
+		"Kubernetes removes it if its cluster was deleted. %sIf it stays and nothing else needs it, run: "+
+		"kubectl -n %s delete %s %s", o.kind, o.GetName(), loses, o.GetNamespace(), strings.ToLower(o.kind), o.GetName())
+}
+
+func (o notOwned) hasSessionsInMemory() bool {
+	component, onVolume := "", false
+	switch x := o.Object.(type) {
+	case *appsv1.StatefulSet:
+		component, onVolume = x.Spec.Template.Labels[componentLabel], hasClaimTemplate(x, agentStateVolume)
+	case *corev1.Pod:
+		component = x.Labels[componentLabel]
+		onVolume = slices.ContainsFunc(x.Spec.Volumes, func(v corev1.Volume) bool {
+			return v.Name == agentStateVolume && v.PersistentVolumeClaim != nil
+		})
+	default:
+		return false
+	}
+	// The nodes of an earlier operator have no component.
+	return !onVolume && component != "etcd" && component != "control-plane"
+}
+
+// leftover returns a notOwned error if something that a deleted cluster of the same name has
+// left still mounts a Secret of this one. A pod mounts it by name, so it would get the new
+// Secret as soon as there is one. Pods that the operator did not make do not count: they may
+// wait for the Secret.
+func (r *KVCacheClusterReconciler) leftover(ctx context.Context, cluster *kvcachev1alpha1.KVCacheCluster) error {
+	mounts := func(pod *corev1.PodSpec) bool {
+		return slices.ContainsFunc(pod.Volumes, func(v corev1.Volume) bool {
+			return v.Secret != nil && (v.Secret.SecretName == MtlsSecretName(cluster.Name) ||
+				v.Secret.SecretName == EtcdAccessSecretName(cluster.Name))
+		})
+	}
+	of := []client.ListOption{client.InNamespace(cluster.Namespace), client.MatchingLabels{"kvcache.io/cluster": cluster.Name}}
+	var sets appsv1.StatefulSetList
+	if err := r.reader().List(ctx, &sets, of...); err != nil {
+		return err
+	}
+	ours := map[types.UID]bool{}
+	for i := range sets.Items {
+		s := &sets.Items[i]
+		if metav1.IsControlledBy(s, cluster) {
+			ours[s.UID] = true
+		} else if mounts(&s.Spec.Template.Spec) {
+			return notOwned{"StatefulSet", s}
+		}
+	}
+	// After the StatefulSets: one of them could make another pod in between.
+	var pods corev1.PodList
+	if err := r.reader().List(ctx, &pods, of...); err != nil {
+		return err
+	}
+	for i := range pods.Items {
+		p := &pods.Items[i]
+		if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed || !mounts(&p.Spec) {
+			continue
+		}
+		// A StatefulSet takes over a pod of nobody. One that is older than this cluster was not
+		// made for it. One that is younger can still be from another cluster.
+		if o := metav1.GetControllerOf(p); o == nil || !ours[o.UID] || p.CreationTimestamp.Before(&cluster.CreationTimestamp) {
+			return notOwned{"Pod", p}
+		}
+	}
+	return nil
 }
 
 // waitIfNotOwned is for a Secret that every pod would start with. Whoever has a certificate or
@@ -364,6 +431,8 @@ func (r *KVCacheClusterReconciler) ensureMtlsSecret(
 			return time.Time{}, notOwned{"Secret", live}
 		}
 	} else if !apierrors.IsNotFound(err) {
+		return time.Time{}, err
+	} else if err := r.leftover(ctx, cluster); err != nil {
 		return time.Time{}, err
 	}
 

@@ -33,6 +33,18 @@ func ownedBy(c *kvcachev1alpha1.KVCacheCluster, sts *appsv1.StatefulSet) *appsv1
 	return sts
 }
 
+// withSecrets is for a cluster that got its Secrets while something of a deleted one was
+// there. An earlier operator did not wait for that.
+func withSecrets(t *testing.T, r *KVCacheClusterReconciler, c *kvcachev1alpha1.KVCacheCluster) {
+	t.Helper()
+	if _, err := r.ensureMtlsSecret(context.Background(), c); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.ensureEtcdAccessSecret(context.Background(), c); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func noMode(s *kvcachev1alpha1.KVCacheClusterSpec) { s.TenantAccess = nil }
 
 // A spec without tenantAccess changes nothing in a cluster that is there. Where nothing is
@@ -251,7 +263,11 @@ func TestTheNodesOfADeletedClusterDoNotOpenTheNextOne(t *testing.T) {
 		before.UID = "uid-before"
 		left := ownedBy(before, DesiredStatefulSet(before, x.onVolume, true))
 		left.Status = appsv1.StatefulSetStatus{Replicas: 2, ReadyReplicas: 2, UpdatedReplicas: 2}
-		r, cli := newReconciler(t, c, left)
+		r, cli := newReconciler(t, c)
+		withSecrets(t, r, c)
+		if err := cli.Create(context.Background(), left); err != nil {
+			t.Fatal(err)
+		}
 		opened := func(o client.Object) {
 			if cm, ok := o.(*corev1.ConfigMap); ok && strings.HasPrefix(cm.Data[modeKey], "AnyCertificate") {
 				t.Errorf("%s: %q is written", name, cm.Data[modeKey])
