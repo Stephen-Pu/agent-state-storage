@@ -144,6 +144,30 @@ TEST(NodeRuntimeTest, HealthzEndpointReturnsOk) {
     EXPECT_EQ(body, "ok\n");
 }
 
+// Kubernetes restarts the next node of a cluster only when this one is ready.
+TEST(NodeRuntimeTest, IsReadyWhenTheNodeSaysSo) {
+    NodeRuntime rt(EphemeralOpts());
+    ASSERT_TRUE(rt.Ok());
+    std::atomic<bool> ready{false};
+    rt.SetReady([&ready] { return ready.load(); });
+    rt.Start();
+
+    EXPECT_NE(HttpExchange(rt.MetricsPort(), "/readyz").find("HTTP/1.1 503"), std::string::npos);
+    EXPECT_NE(HttpExchange(rt.MetricsPort(), "/healthz").find("200 OK"), std::string::npos);
+    ready = true;
+    EXPECT_NE(HttpExchange(rt.MetricsPort(), "/readyz").find("200 OK"), std::string::npos);
+    ready = false;
+    EXPECT_NE(HttpExchange(rt.MetricsPort(), "/readyz").find("HTTP/1.1 503"), std::string::npos);
+    rt.Stop();
+}
+
+TEST(NodeRuntimeTest, IsReadyAtOnceIfNobodySaysOtherwise) {
+    NodeRuntime rt(EphemeralOpts());
+    ASSERT_TRUE(rt.Ok());
+    rt.Start();
+    EXPECT_NE(HttpExchange(rt.MetricsPort(), "/readyz").find("200 OK"), std::string::npos);
+}
+
 // Writing to a connection that the client has reset raises SIGPIPE, which ends
 // the process unless it is suppressed.
 TEST(NodeRuntimeTest, ClientThatHangsUpDoesNotEndTheProcess) {

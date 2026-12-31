@@ -221,20 +221,25 @@ func TestHowOftenTheQuestionsAreRead(t *testing.T) {
 }
 
 func TestTheNodesKnowTheLimit(t *testing.T) {
-	limit := func(c *kvcachev1alpha1.KVCacheCluster) (string, bool) {
-		for _, e := range DesiredStatefulSet(c, true, false).Spec.Template.Spec.Containers[0].Env {
+	for _, x := range []struct {
+		limit      *int32
+		onlyListed bool
+		want       string
+	}{{nil, false, ""}, {seconds(90), false, "90"}, {nil, true, "900"}, {seconds(90), true, "90"}} {
+		c := sampleCluster()
+		c.Spec.TenantListMaxAgeSeconds = x.limit
+		sts := DesiredStatefulSet(c, true, false)
+		if x.onlyListed {
+			setOnlyListed(sts)
+		}
+		var got []string
+		for _, e := range sts.Spec.Template.Spec.Containers[0].Env {
 			if e.Name == "KVCACHE_TENANT_LIST_MAX_AGE_SECONDS" {
-				return e.Value, true
+				got = append(got, e.Value)
 			}
 		}
-		return "", false
-	}
-	c := sampleCluster()
-	if v, there := limit(c); there {
-		t.Errorf("without a limit: %q", v)
-	}
-	c.Spec.TenantListMaxAgeSeconds = seconds(90)
-	if v, _ := limit(c); v != "90" {
-		t.Errorf("%q, want 90", v)
+		if strings.Join(got, ",") != x.want {
+			t.Errorf("limit %v, only listed %v: %q, want %q", x.limit, x.onlyListed, got, x.want)
+		}
 	}
 }

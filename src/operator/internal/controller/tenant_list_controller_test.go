@@ -665,11 +665,12 @@ type staleCache struct {
 }
 
 func (s staleCache) List(context.Context, client.ObjectList, ...client.ListOption) error { return nil }
-func (s staleCache) Get(_ context.Context, _ client.ObjectKey, o client.Object, _ ...client.GetOption) error {
+func (s staleCache) Get(ctx context.Context, key client.ObjectKey, o client.Object, opts ...client.GetOption) error {
 	if c, ok := o.(*kvcachev1alpha1.KVCacheCluster); ok {
 		s.cluster.DeepCopyInto(c)
+		return nil
 	}
-	return nil
+	return s.Client.Get(ctx, key, o, opts...)
 }
 
 func TestTenantListDoesNotTrustTheCache(t *testing.T) {

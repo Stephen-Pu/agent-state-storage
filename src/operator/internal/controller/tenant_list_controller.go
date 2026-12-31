@@ -110,12 +110,18 @@ func (r *TenantListReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		return ctrl.Result{}, nil
 	}
 
+	live, err := nodesOfCluster(ctx, r.Client, &cluster)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	limit := listMaxAge(&cluster, wantsOnlyListed(&cluster) || isOnlyListed(live)) // also on the way back
+
 	// The questions before all that the list is made of, the approvals included.
 	var asked askingNodes
 	etcd, etcdErr := r.Etcd.Open(ctx, &cluster)
 	if etcdErr == nil {
 		defer etcd.Close()
-		if cluster.Spec.TenantListMaxAgeSeconds != nil {
+		if limit != nil {
 			asked, etcdErr = etcd.Questions(ctx)
 			was := cluster.DeepCopy()
 			if err := r.reader().Get(ctx, req.NamespacedName, &cluster); err != nil {
@@ -173,7 +179,7 @@ func (r *TenantListReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		if wantsOnlyListed(&cluster) && (after == 0 || after > tenantListRetryTime) { // nor when the last thing is there
 			after = tenantListRetryTime
 		}
-		if limit := cluster.Spec.TenantListMaxAgeSeconds; limit != nil && (after == 0 || after > questionsReadTime(*limit)) {
+		if limit != nil && (after == 0 || after > questionsReadTime(*limit)) {
 			after = questionsReadTime(*limit)
 		}
 		return ctrl.Result{RequeueAfter: after}

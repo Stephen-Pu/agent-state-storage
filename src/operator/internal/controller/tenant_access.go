@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -11,6 +12,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kvcachev1alpha1 "github.com/Stephen-Pu/kvcache/operator/api/v1alpha1"
@@ -32,6 +34,13 @@ const (
 	// The nodes would change, but something is missing. That stays so if they are
 	// deleted: their clients are still there.
 	reasonNotReady = "NotReady"
+	// The operator leaves the nodes as they are.
+	reasonHeld = "Held"
+
+	listMaxAgeEnv = "KVCACHE_TENANT_LIST_MAX_AGE_SECONDS"
+	// Longer than the time without an operator after its machine is lost: by default,
+	// Kubernetes only starts another one after about 6 minutes.
+	defaultListMaxAge int32 = 900
 )
 
 func wantsOnlyListed(cluster *kvcachev1alpha1.KVCacheCluster) bool {
@@ -46,7 +55,24 @@ func isOnlyListed(sts *appsv1.StatefulSet) bool {
 func setOnlyListed(sts *appsv1.StatefulSet) {
 	c := &sts.Spec.Template.Spec.Containers[0]
 	c.Args = append(c.Args, onlyListedFlag)
+	if !slices.ContainsFunc(c.Env, func(e corev1.EnvVar) bool { return e.Name == listMaxAgeEnv }) {
+		c.Env = append(c.Env, corev1.EnvVar{Name: listMaxAgeEnv, Value: strconv.Itoa(int(defaultListMaxAge))})
+	}
+	// A node that has just started has no list yet and lets nobody in. If it counted as
+	// ready, Kubernetes would restart the next one already, and without an operator all.
+	c.ReadinessProbe.ProbeHandler = corev1.ProbeHandler{
+		HTTPGet: &corev1.HTTPGetAction{Path: "/readyz", Port: intstr.FromString(metricsPortName)},
+	}
 	metav1.SetMetaDataAnnotation(&sts.ObjectMeta, onlyListedAnnotation, "true")
+}
+
+// listMaxAge is how long a list counts, in seconds, or nil if for good.
+func listMaxAge(cluster *kvcachev1alpha1.KVCacheCluster, onlyListed bool) *int32 {
+	if v := cluster.Spec.TenantListMaxAgeSeconds; v != nil || !onlyListed {
+		return v
+	}
+	v := defaultListMaxAge
+	return &v
 }
 
 // nodesOfCluster is nil if there are none.
@@ -73,9 +99,6 @@ func planTenantAccess(cluster *kvcachev1alpha1.KVCacheCluster, live *appsv1.Stat
 		return tenantAccessPlan{}
 	}
 	var missing []string // without which such a node does not start
-	if cluster.Spec.TenantListMaxAgeSeconds == nil {
-		missing = append(missing, "spec.tenantListMaxAgeSeconds")
-	}
 	if b := cluster.Spec.NixlBackend; b != "" && b != "loopback" {
 		missing = append(missing, fmt.Sprintf("spec.nixlBackend: loopback (%s does not ask who connects)", b))
 	}
@@ -241,18 +264,18 @@ func allUpdated(sts *appsv1.StatefulSet, replicas int32) bool {
 func (r *TenantListReconciler) reportAccess(ctx context.Context, cluster *kvcachev1alpha1.KVCacheCluster,
 	tenants []kvcachev1alpha1.KVCacheTenant, unapproved []string, asked askingNodes, listErr error) error {
 	before := cluster.Status.DeepCopy()
+	live, err := nodesOfCluster(ctx, r.Client, cluster)
+	if err != nil {
+		return err
+	}
 	if wantsOnlyListed(cluster) {
-		live, err := nodesOfCluster(ctx, r.Client, cluster)
-		if err != nil {
-			return err
-		}
 		plan := planTenantAccess(cluster, live, tenants, unapproved)
 		meta.SetStatusCondition(&cluster.Status.Conditions, onlyListedCondition(cluster, live, plan, asked, listErr))
 	} else {
 		meta.RemoveStatusCondition(&cluster.Status.Conditions, conditionOnlyListed)
 	}
-	if cluster.Spec.TenantListMaxAgeSeconds != nil {
-		meta.SetStatusCondition(&cluster.Status.Conditions, listCurrentCondition(cluster, asked, listErr))
+	if limit := listMaxAge(cluster, isOnlyListed(live)); limit != nil {
+		meta.SetStatusCondition(&cluster.Status.Conditions, listCurrentCondition(cluster, *limit, asked, listErr))
 	} else {
 		meta.RemoveStatusCondition(&cluster.Status.Conditions, conditionListCurrent)
 	}
@@ -267,7 +290,7 @@ func onlyListedCondition(cluster *kvcachev1alpha1.KVCacheCluster, live *appsv1.S
 	c := metav1.Condition{Type: conditionOnlyListed, ObservedGeneration: cluster.Generation, Status: metav1.ConditionFalse}
 	switch {
 	case plan.hold:
-		c.Reason, c.Message = "Held", "the nodes are not started without "+strings.Join(shorten(plan.missing), ", ")
+		c.Reason, c.Message = reasonHeld, "the nodes are not started without "+strings.Join(shorten(plan.missing), ", ")
 		if live != nil {
 			c.Message = "the nodes keep their old settings, because they would not start without " + strings.Join(shorten(plan.missing), ", ")
 		}
@@ -291,7 +314,12 @@ func onlyListedCondition(cluster *kvcachev1alpha1.KVCacheCluster, live *appsv1.S
 	restarted := isOnlyListed(live) && allUpdated(live, replicas)
 	if len(not) > 0 || !restarted {
 		c.Reason = "Switching"
-		c.Message = fmt.Sprintf("%d of %d nodes say that they let in only whom the list names", int(replicas)-len(not), replicas)
+		owned := meta.FindStatusCondition(cluster.Status.Conditions, conditionVolumesOwned)
+		if owned != nil && owned.Status != metav1.ConditionTrue {
+			c.Reason = reasonHeld
+			c.Message = "no node is started, added or updated while " + conditionVolumesOwned + " is not True. "
+		}
+		c.Message += fmt.Sprintf("%d of %d nodes say that they let in only whom the list names", int(replicas)-len(not), replicas)
 		if len(not) > 0 {
 			c.Message += "; not yet: " + strings.Join(shorten(not), ", ")
 		} else {
@@ -306,7 +334,7 @@ func onlyListedCondition(cluster *kvcachev1alpha1.KVCacheCluster, live *appsv1.S
 	return c
 }
 
-func listCurrentCondition(cluster *kvcachev1alpha1.KVCacheCluster, asked askingNodes, listErr error) metav1.Condition {
+func listCurrentCondition(cluster *kvcachev1alpha1.KVCacheCluster, limit int32, asked askingNodes, listErr error) metav1.Condition {
 	c := metav1.Condition{Type: conditionListCurrent, ObservedGeneration: cluster.Generation, Status: metav1.ConditionFalse}
 	if listErr != nil {
 		c.Status, c.Reason, c.Message = metav1.ConditionUnknown, "NotKnown", fmt.Sprintf("%.1000s", listErr.Error())
@@ -330,7 +358,7 @@ func listCurrentCondition(cluster *kvcachev1alpha1.KVCacheCluster, asked askingN
 	}
 	c.Status, c.Reason = metav1.ConditionTrue, "Confirmed"
 	c.Message = fmt.Sprintf("%d nodes have a list that was the current one within the last %d seconds",
-		cluster.Spec.NodeReplicas, *cluster.Spec.TenantListMaxAgeSeconds)
+		cluster.Spec.NodeReplicas, limit)
 	return c
 }
 

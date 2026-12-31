@@ -130,7 +130,6 @@ func TestTheNodesOfAClusterChangeWhenNothingIsMissing(t *testing.T) {
 
 	// Without these the nodes would not start. So they stay as they are.
 	for name, breaks := range map[string]func(*kvcachev1alpha1.KVCacheClusterSpec){
-		"no limit":        func(s *kvcachev1alpha1.KVCacheClusterSpec) { s.TenantListMaxAgeSeconds = nil },
 		"other transport": func(s *kvcachev1alpha1.KVCacheClusterSpec) { s.NixlBackend = "tcp" },
 	} {
 		change(t, cli, c, func(s *kvcachev1alpha1.KVCacheClusterSpec) { breaks(s); s.Image, s.NodeReplicas = "broken", 1 })
@@ -139,7 +138,7 @@ func TestTheNodesOfAClusterChangeWhenNothingIsMissing(t *testing.T) {
 			t.Errorf("%s: %s, %d replicas; want next, 1", name, got, *sts.Spec.Replicas)
 		}
 		change(t, cli, c, func(s *kvcachev1alpha1.KVCacheClusterSpec) {
-			s.TenantListMaxAgeSeconds, s.NixlBackend, s.Image = seconds(60), "loopback", "next"
+			s.NixlBackend, s.Image = "loopback", "next"
 		})
 		step(name+": repaired", true)
 	}
@@ -186,7 +185,8 @@ func TestWhatIsMissingForOnlyListed(t *testing.T) {
 		"new, others have been there":       {unapproved: []string{"a", "b"}, want: tenantAccessPlan{onlyListed: true, hold: true, missing: []string{"DataBound of KVCacheTenant a", "DataBound of KVCacheTenant b"}}},
 		"old nodes, others have been there": {live: old, unapproved: []string{"a"}, tenants: tenant(1, "False"), want: tenantAccessPlan{missing: append([]string{"DataBound of KVCacheTenant a", "IdentitiesPublished of KVCacheTenant a"}, calls...)}},
 		"they go by the list already":       {live: is, unapproved: []string{"a"}, want: tenantAccessPlan{onlyListed: true}},
-		"new, no limit":                     {change: func(c *kvcachev1alpha1.KVCacheCluster) { c.Spec.TenantListMaxAgeSeconds = nil }, want: tenantAccessPlan{onlyListed: true, hold: true, missing: []string{"spec.tenantListMaxAgeSeconds"}}},
+		"new, another transport":            {change: func(c *kvcachev1alpha1.KVCacheCluster) { c.Spec.NixlBackend = "tcp" }, want: tenantAccessPlan{onlyListed: true, hold: true, missing: []string{"spec.nixlBackend: loopback (tcp does not ask who connects)"}}},
+		"new, no limit":                     {change: func(c *kvcachev1alpha1.KVCacheCluster) { c.Spec.TenantListMaxAgeSeconds = nil }, want: tenantAccessPlan{onlyListed: true}},
 		"deleted while it waited": {change: func(c *kvcachev1alpha1.KVCacheCluster) {
 			c.Status.Conditions = []metav1.Condition{{Type: "OnlyListedTenants", Status: "False", Reason: "NotReady"}}
 		}, want: tenantAccessPlan{missing: calls}},
@@ -225,16 +225,30 @@ func TestWhatIsMissingForOnlyListed(t *testing.T) {
 
 func TestNewNodesDoNotStartWithTheOldRule(t *testing.T) {
 	c := onlyListedCluster()
-	c.Spec.TenantListMaxAgeSeconds = nil
+	c.Spec.NixlBackend = "tcp"
 	r, cli := newReconciler(t, c)
 	reconcileOnce(t, r, c)
 	if sts := nodesOf(t, cli); sts != nil {
 		t.Fatalf("made with %q", sts.Spec.Template.Spec.Containers[0].Args)
 	}
-	change(t, cli, c, func(s *kvcachev1alpha1.KVCacheClusterSpec) { s.TenantListMaxAgeSeconds = seconds(60) })
+	change(t, cli, c, func(s *kvcachev1alpha1.KVCacheClusterSpec) { s.NixlBackend = "" })
 	reconcileOnce(t, r, c)
 	if !hasFlag(nodesOf(t, cli)) {
 		t.Error("not made with the flag")
+	}
+}
+
+// Kubernetes restarts the next node once this one is ready. One that has the new rule and no
+// list yet lets nobody in, so its open port does not say enough.
+func TestNodesWithTheNewRuleAreReadyWhenTheyLetSomebodyIn(t *testing.T) {
+	sts := DesiredStatefulSet(sampleCluster(), true, true)
+	if p := sts.Spec.Template.Spec.Containers[0].ReadinessProbe; p.TCPSocket == nil || p.HTTPGet != nil {
+		t.Errorf("the old rule: %+v; a change would restart the nodes of all clusters", p)
+	}
+	setOnlyListed(sts)
+	p := sts.Spec.Template.Spec.Containers[0].ReadinessProbe
+	if p.TCPSocket != nil || p.HTTPGet == nil || p.HTTPGet.Path != "/readyz" || p.HTTPGet.Port.String() != "metrics" {
+		t.Errorf("the new rule: %+v", p)
 	}
 }
 
@@ -327,7 +341,8 @@ func TestOnlyListedTenantsIsAboutAllNodes(t *testing.T) {
 		t.Fatal(err)
 	}
 	pass()
-	expect("no limit", only, "False", "NotReady", "missing: spec.tenantListMaxAgeSeconds, EtcdAccessControl")
+	expect("etcd is open", only, "False", "NotReady", "missing: EtcdAccessControl")
+	expect("the nodes have no limit yet", current, "", "", "")
 
 	setConditions(t, l.cli, l.cluster, "True", "SetUp", "EtcdAccessControl")
 	l.editCluster(func(s *kvcachev1alpha1.KVCacheClusterSpec) { s.TenantListMaxAgeSeconds = seconds(60) })
@@ -403,12 +418,58 @@ func TestOnlyListedTenantsIsAboutAllNodes(t *testing.T) {
 	l.editCluster(func(s *kvcachev1alpha1.KVCacheClusterSpec) { s.NixlBackend = "tcp" })
 	pass()
 	expect("would not start", only, "False", "Held", "spec.nixlBackend: loopback (tcp")
-	l.editCluster(func(s *kvcachev1alpha1.KVCacheClusterSpec) {
-		s.NixlBackend, s.TenantAccess, s.TenantListMaxAgeSeconds = "", nil, nil
-	})
+	l.editCluster(func(s *kvcachev1alpha1.KVCacheClusterSpec) { s.NixlBackend, s.TenantListMaxAgeSeconds = "", nil })
+	l.etcd.asked.Registered = both
+	pass()
+	expect("the limit is the default", current, "True", "Confirmed", "last 900 seconds")
+
+	// Nodes with the new rule let nobody in without an answer, also on the way back.
+	l.editCluster(func(s *kvcachev1alpha1.KVCacheClusterSpec) { s.TenantAccess = nil })
+	for i := range l.etcd.asked.Processes {
+		l.etcd.asked.Processes[i].Question = "on the way back"
+	}
 	pass()
 	expect("not wanted any more", only, "", "", "")
+	expect("the nodes still have the rule", current, "True", "Confirmed", "last 900 seconds")
+	if !strings.Contains(l.etcd.answers, "on the way back") {
+		t.Errorf("the nodes got no answer: %s", l.etcd.answers)
+	}
+	nodes(func(s *appsv1.StatefulSet) { s.Spec = DesiredStatefulSet(l.cluster, true, true).Spec })
+	pass()
 	expect("no limit any more", current, "", "", "")
+}
+
+// The operator leaves the nodes alone while a volume may be of another cluster.
+func TestNodesThatWaitForTheirVolumesAreNotOnTheirWay(t *testing.T) {
+	c := onlyListedCluster()
+	plan := tenantAccessPlan{onlyListed: true}
+	is, was := DesiredStatefulSet(c, true, true), DesiredStatefulSet(c, true, true)
+	setOnlyListed(is)
+	is.Status = appsv1.StatefulSetStatus{Replicas: 2, UpdatedReplicas: 2}
+	asked := askingNodes{Processes: []askingProcess{{Node: "demo-nodes-0", OnlyListed: true, created: 1}, {Node: "demo-nodes-1", OnlyListed: true, created: 1}}}
+	for _, x := range []struct {
+		name   string
+		owned  metav1.ConditionStatus
+		live   *appsv1.StatefulSet
+		asked  askingNodes
+		reason string
+	}{
+		{"new", "False", nil, askingNodes{}, "Held"},
+		{"new, not known", "Unknown", nil, askingNodes{}, "Held"},
+		{"new, all are its own", "True", nil, askingNodes{}, "Switching"},
+		{"new, nobody has looked", "", nil, askingNodes{}, "Switching"},
+		{"with the old rule", "False", was, askingNodes{}, "Held"},
+		{"they have the rule", "False", is, asked, "AllNodes"},
+	} {
+		c.Status.Conditions = nil
+		if x.owned != "" {
+			c.Status.Conditions = []metav1.Condition{{Type: "AgentStateVolumesOwned", Status: x.owned}}
+		}
+		got := onlyListedCondition(c, x.live, plan, x.asked, nil)
+		if got.Reason != x.reason || (x.reason == "Held") != strings.Contains(got.Message, "AgentStateVolumesOwned") {
+			t.Errorf("%s: %s, %q; want %s", x.name, got.Reason, got.Message, x.reason)
+		}
+	}
 }
 
 // The whole way: x and the data go from a to b in a cluster where only the list counts.
@@ -506,7 +567,7 @@ func TestWhatIsNotInEtcdYetDoesNotCountForTheNextNodes(t *testing.T) {
 	pass := func() {
 		t.Helper()
 		// Nobody tells the operator when something else is there that was missing.
-		if res, err := l.reconcile(); err != nil || res.RequeueAfter != tenantListRetryTime {
+		if res, err := l.reconcile(); err != nil || res.RequeueAfter == 0 || res.RequeueAfter > tenantListRetryTime {
 			t.Fatalf("%+v, %v", res, err)
 		}
 	}

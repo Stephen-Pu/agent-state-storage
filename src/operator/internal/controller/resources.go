@@ -245,7 +245,7 @@ func DesiredStatefulSet(cluster *kvcachev1alpha1.KVCacheCluster, agentStateOnVol
 	}
 	if v := cluster.Spec.TenantListMaxAgeSeconds; v != nil {
 		container.Env = append(container.Env,
-			corev1.EnvVar{Name: "KVCACHE_TENANT_LIST_MAX_AGE_SECONDS", Value: strconv.Itoa(int(*v))})
+			corev1.EnvVar{Name: listMaxAgeEnv, Value: strconv.Itoa(int(*v))})
 	}
 	mtlsVol, mtlsMount := MtlsVolume(cluster)
 	container.VolumeMounts = append(container.VolumeMounts, mtlsMount)

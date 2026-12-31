@@ -28,12 +28,16 @@ bool IdentityGate::Takes(std::uint64_t version) const {
     return own.replaced > 0 && version >= own.version;
 }
 
+bool IdentityGate::Counts(const MtlsRegistry::ListVersion& list) const {
+    return list.replaced > 0 &&
+           (max_age_ <= BootClock::duration::zero() || now_() <= list.confirmed + max_age_);
+}
+
 IdentityGate::Decision IdentityGate::Decide(const CertInfo& cert, const std::string& named,
                                             TenantForm form) const {
     ByList     d   = DecideByList(*list_, cert, named, form);
     const auto say = [&](Answer answer, const char* why) { return Decision{answer, {}, why, d.list.version}; };
-    if (d.list.replaced > 0 && max_age_ > BootClock::duration::zero() &&
-        now_() > d.list.confirmed + max_age_) {
+    if (d.list.replaced > 0 && !Counts(d.list)) {
         return say(Answer::kNotNow, "this node has not heard for too long that its list of tenants is the current one");
     }
     switch (d.answer) {

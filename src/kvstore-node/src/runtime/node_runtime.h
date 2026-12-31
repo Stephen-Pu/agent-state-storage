@@ -14,10 +14,12 @@
 //     each connection; real gRPC handlers land in a follow-up.
 //
 //   * A tiny HTTP server on the `metrics` port (default 9090) exposing
-//     two endpoints:
+//     three endpoints:
 //       GET /metrics  → Prometheus exposition text from
 //                       kvcache::metrics::Registry::Default().Scrape().
 //       GET /healthz  → 200 OK + "ok\n", for liveness if K8s adds one.
+//       GET /readyz   → the same, or 503 while the node would let nobody in
+//                       (SetReady).
 //
 //   * A blocking `Wait()` that returns on SIGTERM / SIGINT or on an
 //     explicit `Stop()` call. The latter is what unit tests drive.
@@ -31,9 +33,11 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 
 #include "security/regulated_mode.h"
 
@@ -77,6 +81,10 @@ class NodeRuntime {
     uint16_t GrpcPort()    const noexcept { return grpc_port_resolved_; }
     uint16_t MetricsPort() const noexcept { return metrics_port_resolved_; }
 
+    // What /readyz answers; without it, always yes. Called by the thread of the
+    // metrics port. Set it before Start().
+    void SetReady(std::function<bool()> ready) { ready_ = std::move(ready); }
+
     // Start the accept loops. Returns immediately; the threads run until
     // Stop() / dtor.
     void Start();
@@ -94,6 +102,7 @@ class NodeRuntime {
     void HandleMetricsConnection(int fd);
 
     Options              opts_;
+    std::function<bool()> ready_;
     bool                 ok_ = false;
     std::string          error_;
 

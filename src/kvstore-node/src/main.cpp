@@ -459,6 +459,10 @@ int Run(int argc, char** argv) {
     if (only_listed) {
         agent_state.SetIdentityGate(&gate);
         svc.SetIdentityGate(&gate, trust_domain);
+        // Until then this node lets nobody in, so the next one should not restart yet.
+        rt.SetReady([identities_owner, list_max_age] {
+            return kvcache::node::security::IdentityGate(identities_owner.get(), list_max_age).HasCurrentList();
+        });
     }
     if (etcd && cluster_name && *cluster_name &&
         !tls_ca.empty() && !tls_cert.empty() && !tls_key.empty()) {

@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import threading
 import time
+import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -164,6 +165,14 @@ class Node:
         text = urllib.request.urlopen(f"http://127.0.0.1:{self.metrics}/metrics").read().decode()
         return re.findall(pattern, text, re.M)
 
+    def ready(self):
+        """What Kubernetes asks before it sends clients here or restarts the next node."""
+        try:
+            return urllib.request.urlopen(f"http://127.0.0.1:{self.metrics}/readyz").status == 200
+        except urllib.error.HTTPError as e:
+            assert e.code == 503
+            return False
+
     def counts(self):
         found = self.metric(r'^kvcache_identity_check_requests{api="session",result="(\w+)"} (\d+)$')
         return {result: int(n) for result, n in found if n != "0"}
@@ -201,7 +210,7 @@ def test_compares_and_refuses_nothing(etcd, certs):
             etcd.hold({**other_cluster, LIST: a_list(*args, **more)})
             _wait(lambda: node.version() == args[0])
 
-        assert node.version() == 0
+        assert node.version() == 0 and node.ready()
         two_requests_are("not_read")
         etcd.up = True
         time.sleep(1.5)  # the list of another cluster is not ours
@@ -291,14 +300,16 @@ def test_only_listed_tenants(etcd, certs):
     etcd.up = False
     with Node(etcd, certs, "--only-listed-tenants", KVCACHE_TENANT_LIST_MAX_AGE_SECONDS="600") as node:
         refused_for_now("has not read the list")
+        assert not node.ready()
         old = {**sample["list"], "round": 7}
         etcd.hold({LIST: old, ANSWERS: answers(1, {"another process": "or an earlier one"})})
         etcd.up = True
         _wait(lambda: node.version() == 1 and etcd.questions)
         refused_for_now("is the current one")
-        assert node.age() == float("inf")
+        assert node.age() == float("inf") and not node.ready()
         etcd.hold({LIST: old, ANSWERS: answers(1, dict(etcd.questions))})
         _wait(lambda: node.age() < 60)
+        assert node.ready()
         written = {}
         for n, c in enumerate(calls):
             with node.connect(names[(c["cn"], *c.get("spiffe_ids", []))], tenant=c["tenant"]) as client:
@@ -346,9 +357,10 @@ def test_the_list_counts_for_a_time(etcd, certs):
             assert served()
             time.sleep(0.1)
         _wait(lambda: not served(), 3.5)  # and without one, although etcd is there
-        assert node.age() > 3
+        assert node.age() > 3 and not node.ready()
         confirm()
         _wait(served)
+        assert node.ready()
 
 
 def _cannot_start(flags, **env):

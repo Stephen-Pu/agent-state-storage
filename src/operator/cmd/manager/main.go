@@ -49,6 +49,9 @@ func main() {
 		HealthProbeBindAddress: probeAddr,
 		LeaderElection:         enableLeaderElec,
 		LeaderElectionID:       "kvcache-operator.kvcache.io",
+		// The next one does not have to wait until the lease runs out: this process
+		// ends as soon as Start returns.
+		LeaderElectionReleaseOnCancel: true,
 	})
 	if err != nil {
 		setupExit("unable to start manager", err)

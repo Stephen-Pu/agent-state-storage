@@ -55,8 +55,9 @@ type KVCacheClusterSpec struct {
 	TenantAccess *TenantAccessSpec `json:"tenantAccess,omitempty"`
 
 	// How long a node goes by its list of tenants after the operator last said that
-	// it is the current one. Default: for good. OnlyListed needs it. Otherwise the nodes
-	// only measure the age (kvcache_identity_list_age_seconds). A change restarts them.
+	// it is the current one. Default: 900 with OnlyListed, otherwise for good. Without
+	// OnlyListed the nodes only measure the age (kvcache_identity_list_age_seconds). A
+	// change restarts them.
 	// +kubebuilder:validation:Minimum=10
 	// +kubebuilder:validation:Maximum=86400
 	TenantListMaxAgeSeconds *int32 `json:"tenantListMaxAgeSeconds,omitempty"`

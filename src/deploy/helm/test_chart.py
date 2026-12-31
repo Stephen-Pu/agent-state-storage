@@ -262,6 +262,11 @@ class Monitoring(unittest.TestCase):
 
 
 class Operator(unittest.TestCase):
+    def test_may_say_which_replica_has_taken_over(self):
+        [role] = rendered("ClusterRole")
+        verbs = {v for r in role["rules"] if r["apiGroups"] == [""] and "events" in r["resources"] for v in r["verbs"]}
+        self.assertEqual(verbs, {"create", "patch"})
+
     def test_its_types_come_with_the_chart(self):
         """Without them the operator exits every two minutes."""
         source = CHART.parents[2] / "operator" / "config" / "crd"

@@ -29,6 +29,9 @@ TEST(IdentityGateTest, NobodyGetsInBeforeTheListIsRead) {
     const auto   d = gate.Decide(Cert("acme"), "");
     EXPECT_EQ(d.answer, Answer::kNotNow);
     EXPECT_EQ(d.data, "");
+    EXPECT_FALSE(gate.HasCurrentList());
+    list.Replace({}, {}, 1);
+    EXPECT_TRUE(gate.HasCurrentList());  // without a limit it counts for good
 }
 
 TEST(IdentityGateTest, AnEmptyListRefusesEverybody) {
@@ -70,6 +73,7 @@ TEST(IdentityGateTest, AnOldListSaysNothing) {
     const auto            both = [&] {
         const auto listed = gate.Decide(Cert("acme"), "").answer, other = gate.Decide(Cert("other"), "").answer;
         EXPECT_EQ(other, listed == Answer::kAllowed ? Answer::kRefused : listed);
+        EXPECT_EQ(gate.HasCurrentList(), listed != Answer::kNotNow);
         return listed;
     };
     list.Replace({{"acme", Of("0af", "acme-data")}}, {}, 1);
