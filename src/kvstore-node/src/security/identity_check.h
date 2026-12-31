@@ -33,6 +33,7 @@ class IdentityCheck {
         kRefused,    // not listed, or listed for another tenant than the request names
         kOtherData,  // served, but with the data that has another name
         kNotRead,    // the list has not been read yet
+        kCnOnly,     // refused: the CN is listed, but the certificate has a SPIFFE ID that is not
     };
     static constexpr std::size_t kMaxLogged = 1000;
 
@@ -53,7 +54,7 @@ class IdentityCheck {
     void ListChanged();
 
    private:
-    static constexpr std::size_t kApis = 2, kResults = 4;
+    static constexpr std::size_t kApis = 2, kResults = 5;
 
     void StartAgain(const MtlsRegistry::ListVersion& list);  // with mu_ held
     void Publish(std::size_t api, std::size_t result);       // with mu_ held

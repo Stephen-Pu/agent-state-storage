@@ -71,12 +71,16 @@ TEST_F(IdentityCheckTest, ComparesTheDataThatIsReadInTheEnd) {
         {Cert("acme"), "", "acme", Result::kSame, ""},
         {Cert("acme"), "acme", "acme", Result::kSame, ""},
         {Cert("other", "spiffe://td/tenant/acme"), "", "acme", Result::kSame, ""},
+        {Cert("acme", "spiffe://td/tenant/acme"), "", "acme", Result::kSame, ""},
         {Cert("0b1"), "", "0b1", Result::kSame, ""},
         // The certificate alone is not enough any more.
         {Cert("nobody"), "", "nobody", Result::kRefused, "not on the list"},
         {Cert("", "spiffe://td/tenant/nobody"), "", "nobody", Result::kRefused, "not on the list"},
         {Cert(""), "acme", "acme", Result::kRefused, "not on the list"},
         {Cert("both"), "", "both", Result::kRefused, "more than one tenant"},
+        // Its CN is listed, but that is only for certificates without a SPIFFE ID.
+        {Cert("acme", "spiffe://td/tenant/nobody"), "acme", "acme", Result::kCnOnly, "its CN 'acme' is, "},
+        {Cert("acme", "spiffe://td/tenant/nobody"), "beta", "beta", Result::kCnOnly, "its CN 'acme' is, "},
         {Cert("acme"), "beta", "beta", Result::kRefused, "listed for tenant '0af' with the data 'acme'"},
         // Listed for a tenant whose data has another name.
         {Cert("beta"), "", "beta", Result::kOtherData, "the data '0c2' of tenant '0c2'"},
@@ -104,7 +108,7 @@ TEST_F(IdentityCheckTest, ComparesTheDataThatIsReadInTheEnd) {
 TEST_F(IdentityCheckTest, SaysNothingAboutAListThatWasNotRead) {
     MtlsRegistry  unread;
     IdentityCheck c(&unread, [this](const std::string& line) { log.push_back(line); });
-    EXPECT_EQ(c.Record(IdentityCheck::Api::kSession, Cert("nobody"), "", "nobody"), Result::kNotRead);
+    EXPECT_EQ(c.Record(IdentityCheck::Api::kSession, Cert("nobody", "spiffe://td/x"), "", "nobody"), Result::kNotRead);
     EXPECT_TRUE(log.empty());
     EXPECT_EQ(Count("session", "not_read"), 1);
     EXPECT_EQ(Metric("kvcache_identity_list_version"), 0);
@@ -121,10 +125,12 @@ TEST_F(IdentityCheckTest, CountsEveryRequestAndLogsEachDifferenceOnce) {
         check.Record(IdentityCheck::Api::kKv, Cert("acme"), "acme", "acme");
     }
     check.Record(IdentityCheck::Api::kKv, Cert("nobody"), "y", "y");  // another difference
+    check.Record(IdentityCheck::Api::kSession, Cert("acme", "spiffe://td/x"), "", "acme");
+    EXPECT_EQ(Count("session", "cn_only"), 1);
     EXPECT_EQ(Count("kv", "refused"), 4);
     EXPECT_EQ(Count("kv", "same"), 3);
     EXPECT_EQ(Count("session", "refused"), 0);
-    EXPECT_EQ(log.size(), 2u);
+    EXPECT_EQ(log.size(), 3u);
 }
 
 // Numbers that were counted with an older list say nothing about this one.

@@ -175,16 +175,42 @@ TEST(SpiffeAuthzTest, ResolveCertPrefersSpiffeOverCn) {
     EXPECT_EQ(got->display_name, "via-SPIFFE") << "SPIFFE must win over CN";
 }
 
-TEST(SpiffeAuthzTest, ResolveCertFallsBackToCnWhenSpiffeUnmapped) {
-    MtlsRegistry r;
-    Identity cnId; cnId.display_name = "via-CN";
-    r.UpsertMapping("kvagent-node-1", cnId);
-    CertInfo cert;
-    cert.cn = "kvagent-node-1";
-    cert.spiffe_id = "spiffe://kvcache.example/node/unmapped";  // valid, not in map
-    auto got = r.ResolveCert(cert);
-    ASSERT_TRUE(got.has_value());
-    EXPECT_EQ(got->display_name, "via-CN");
+// Or a certificate would still be let in by its CN after its SPIFFE ID was withdrawn.
+TEST(SpiffeAuthzTest, ACertificateWithASpiffeIdCountsOnlyByThat) {
+    const std::string id = "spiffe://td/a", other = "spiffe://td/b";
+    MtlsRegistry      r;
+    r.UpsertMapping("listed", {});
+    r.UpsertSpiffeMapping(id, {});
+    const auto resolve = [&](const std::string& cn, const std::vector<std::string>& uris, bool* cn_listed) {
+        CertInfo cert;
+        cert.cn       = cn;
+        cert.uri_sans = uris;
+        if (!uris.empty()) cert.spiffe_id = uris[0];
+        return r.ResolveCert(cert, nullptr, cn_listed).has_value();
+    };
+    const struct {
+        std::string              cn;
+        std::vector<std::string> uris;
+        bool                     found, cn_listed;
+    } rows[] = {
+        {"listed", {}, true, false},
+        {"listed", {id}, true, true},
+        {"other", {id}, true, false},
+        {"other", {other}, false, false},
+        {"", {other}, false, false},
+        {"listed", {other}, false, true},
+        {"listed", {"spiffe://"}, false, true},  // not a SPIFFE ID, but meant to be one
+        {"other", {id, other}, false, false},    // which one is it?
+        {"other", {other, id}, false, false},
+        {"listed", {id, other}, false, true},
+    };
+    for (const auto& row : rows) {
+        SCOPED_TRACE(row.cn + " " + ::testing::PrintToString(row.uris));
+        bool cn_listed = !row.cn_listed;
+        EXPECT_EQ(resolve(row.cn, row.uris, &cn_listed), row.found);
+        EXPECT_EQ(cn_listed, row.cn_listed);
+        EXPECT_EQ(resolve(row.cn, row.uris, nullptr), row.found);
+    }
 }
 
 TEST(SpiffeAuthzTest, ResolveCertCnOnlyWhenNoSpiffe) {
@@ -207,6 +233,7 @@ TEST(SpiffeAuthzTest, TrustDomainMismatchRefusesAndDoesNotFallBack) {
     CertInfo cert;
     cert.cn = "kvagent-node-1";
     cert.spiffe_id = "spiffe://rogue.evil/node/node-1";  // foreign trust domain
+    r.UpsertSpiffeMapping(*cert.spiffe_id, {});          // not even if it is listed
     auto got = r.ResolveCert(cert);
     EXPECT_FALSE(got.has_value())
         << "foreign trust domain must refuse, not fall back to a CN match";
@@ -222,18 +249,6 @@ TEST(SpiffeAuthzTest, TrustDomainMatchResolves) {
     auto got = r.ResolveCert(cert);
     ASSERT_TRUE(got.has_value());
     EXPECT_EQ(got->display_name, "via-SPIFFE");
-}
-
-TEST(SpiffeAuthzTest, MalformedSpiffeIgnoredFallsBackToCn) {
-    MtlsRegistry r;
-    Identity cnId; cnId.display_name = "via-CN";
-    r.UpsertMapping("kvagent-node-1", cnId);
-    CertInfo cert;
-    cert.cn = "kvagent-node-1";
-    cert.spiffe_id = "not-a-spiffe-uri";  // malformed → ignored
-    auto got = r.ResolveCert(cert);
-    ASSERT_TRUE(got.has_value());
-    EXPECT_EQ(got->display_name, "via-CN");
 }
 
 // ===== Phase B8.2 — ResolveTenant (binding decision) =======================

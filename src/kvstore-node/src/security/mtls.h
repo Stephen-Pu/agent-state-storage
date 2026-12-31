@@ -75,7 +75,7 @@ class MtlsRegistry {
     // modern, SAN-bound identity. The CP publishes a spiffe_id → Tenant
     // mapping the same way it publishes the CN table; the runtime
     // authenticates on the SPIFFE ID when the peer cert carries one,
-    // falling back to CN only when it doesn't. SPIFFE-first because the
+    // and on the CN only when it doesn't. SPIFFE-first because the
     // ID is bound into the cert's SAN extension (can't be spoofed by a
     // misissued CN) and carries the trust domain explicitly.
 
@@ -91,17 +91,17 @@ class MtlsRegistry {
     // trust domain present in the map.
     void SetRequiredTrustDomain(std::string trust_domain);
 
-    // SPIFFE-first authz entry point. Given a parsed CertInfo:
-    //   1. if it carries a spiffe_id that (a) parses, (b) passes the
-    //      trust-domain check, and (c) is in the SPIFFE map → that Identity.
-    //   2. else fall back to the CN table.
-    //   3. else nullopt (unauthenticated).
-    // `from`, if given, is set to the list that the answer comes from.
+    // Who a certificate belongs to, or nullopt. One with a SPIFFE ID counts only by
+    // that: it must be the only one, parse, pass the trust-domain check and be in the
+    // SPIFFE map. The CN table is for certificates without a SPIFFE ID.
+    // `from`, if given, is set to the list that the answer comes from, and `cn_listed`
+    // to whether the CN is in its table but does not count because of a SPIFFE ID.
     struct ListVersion {
         std::uint64_t replaced = 0;  // how often Replace was called; 0: there is no list
         std::uint64_t version  = 0;  // the one that the operator gave it
     };
-    std::optional<Identity> ResolveCert(const CertInfo& cert, ListVersion* from = nullptr) const;
+    std::optional<Identity> ResolveCert(const CertInfo& cert, ListVersion* from = nullptr,
+                                        bool* cn_listed = nullptr) const;
 
     // Puts other tables in the place of both, in one step.
     void Replace(std::unordered_map<std::string, Identity> by_cn,
