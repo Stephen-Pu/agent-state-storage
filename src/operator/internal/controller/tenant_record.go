@@ -34,6 +34,10 @@ import (
 // finds that and has to be confirmed again.
 
 const (
+	// The mode that the nodes have or get next, and the UID of the cluster: another one of
+	// the same name finds this record too.
+	modeKey = "nodesLetIn"
+
 	fromStartKey = "onlyListedFromStart"
 	notStarted   = "no"
 
@@ -86,6 +90,51 @@ func otherVolumes(ctx context.Context, c client.Client, record *corev1.ConfigMap
 	return changeRecord(ctx, c, record, values)
 }
 
+func modeOf(cluster *kvcachev1alpha1.KVCacheCluster, mode string) string {
+	return mode + " " + string(cluster.UID)
+}
+
+// writeMode comes before the change of the nodes: a spec without a mode means this one.
+func writeMode(ctx context.Context, c client.Client, record *corev1.ConfigMap, cluster *kvcachev1alpha1.KVCacheCluster,
+	onlyListed bool) (*corev1.ConfigMap, error) {
+	mode := modeOf(cluster, kvcachev1alpha1.AnyCertificate)
+	if onlyListed {
+		mode = modeOf(cluster, kvcachev1alpha1.OnlyListed)
+	}
+	if record.Data[modeKey] == mode {
+		return record, nil
+	}
+	return changeRecord(ctx, c, record, map[string]string{modeKey: mode})
+}
+
+// currentMode is the mode of the nodes, as modeKey has it. Where the record does not know
+// it, the nodes that are there keep theirs. Without any, only who is listed gets in, unless
+// the spec says otherwise. The record alone does not let everybody in where there are nodes
+// that do not: it can be from a backup. One from an operator that did not write the mode
+// does not say of which cluster it is.
+func currentMode(ctx context.Context, reader client.Reader, cluster *kvcachev1alpha1.KVCacheCluster,
+	record *corev1.ConfigMap) (string, error) {
+	onlyListed, anybody := modeOf(cluster, kvcachev1alpha1.OnlyListed), modeOf(cluster, kvcachev1alpha1.AnyCertificate)
+	was := record.Data[modeKey]
+	asked := cluster.Spec.TenantAccess
+	if was == onlyListed || was == anybody && asked != nil {
+		return was, nil
+	}
+	live, err := nodesOfCluster(ctx, reader, cluster)
+	if err != nil {
+		return "", err
+	}
+	switch {
+	case live != nil && (isOnlyListed(live) || live.Annotations[onlyListedAnnotation] != ""):
+		return onlyListed, nil
+	case live != nil || was == anybody:
+		return anybody, nil
+	case asked != nil:
+		return modeOf(cluster, asked.Mode), nil
+	}
+	return onlyListed, nil
+}
+
 func isFromStart(record *corev1.ConfigMap, cluster *kvcachev1alpha1.KVCacheCluster) bool {
 	return record.UID != "" && cluster.UID != "" && record.Data[fromStartKey] == fromStart(record, cluster)
 }
@@ -108,20 +157,32 @@ func ensureTenantRecord(ctx context.Context, c client.Client, reader client.Read
 			"Keep it for as long as the volumes with the sessions."}
 		err = c.Create(ctx, record)
 	}
-	if err != nil || record.Data[fromStartKey] != "" {
+	if err != nil {
 		return record, err
 	}
-	is := notStarted
-	if record.Data[tenantListKey] == "" && wantsOnlyListed(cluster) && !takesVolumesOver(cluster) {
-		there, err := hasNodesOrVolumes(ctx, reader, cluster)
-		if err != nil {
-			return record, err
-		}
-		if !there {
-			is = fromStart(record, cluster)
+	next := record.DeepCopy()
+	if next.Data == nil {
+		next.Data = map[string]string{}
+	}
+	if next.Data[modeKey], err = currentMode(ctx, reader, cluster, record); err != nil {
+		return record, err
+	}
+	if record.Data[fromStartKey] == "" {
+		next.Data[fromStartKey] = notStarted
+		if record.Data[tenantListKey] == "" && wantsOnlyListed(cluster, next) && !takesVolumesOver(cluster) {
+			there, err := hasNodesOrVolumes(ctx, reader, cluster)
+			if err != nil {
+				return record, err
+			}
+			if !there {
+				next.Data[fromStartKey] = fromStart(record, cluster)
+			}
 		}
 	}
-	return changeRecord(ctx, c, record, map[string]string{fromStartKey: is})
+	if maps.Equal(next.Data, record.Data) {
+		return record, nil
+	}
+	return next, c.Update(ctx, next) // fails if it was changed since it was read
 }
 
 func takesVolumesOver(cluster *kvcachev1alpha1.KVCacheCluster) bool {
@@ -129,8 +190,8 @@ func takesVolumesOver(cluster *kvcachev1alpha1.KVCacheCluster) bool {
 }
 
 func hasNodesOrVolumes(ctx context.Context, reader client.Reader, cluster *kvcachev1alpha1.KVCacheCluster) (bool, error) {
-	live, err := nodesOfCluster(ctx, reader, cluster)
-	if err != nil || live != nil {
+	err := reader.Get(ctx, types.NamespacedName{Namespace: cluster.Namespace, Name: childName(cluster.Name, "nodes")}, &appsv1.StatefulSet{})
+	if !apierrors.IsNotFound(err) { // also those of another cluster
 		return true, err
 	}
 	var claims corev1.PersistentVolumeClaimList
@@ -196,7 +257,7 @@ func (r *KVCacheClusterReconciler) notCompared(ctx context.Context, cluster *kvc
 	now.RecordID = string(record.UID)
 	body := record.Data[tenantListKey]
 	if body == "" {
-		if wantsOnlyListed(cluster) || isOnlyListed(live) {
+		if wantsOnlyListed(cluster, record) || isOnlyListed(live) {
 			return record, now, fmt.Sprintf("the ConfigMap %s does not have the list of tenants yet", record.Name), nil
 		}
 		return record, now, "", nil

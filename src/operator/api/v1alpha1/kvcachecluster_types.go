@@ -51,7 +51,8 @@ type KVCacheClusterSpec struct {
 	// it is here and in allowedIdentities of the tenant.
 	TenantIdentities []TenantIdentityApproval `json:"tenantIdentities,omitempty"`
 
-	// Whom the nodes let in.
+	// Whom the nodes let in. Default: OnlyListed in a new cluster; the nodes of any
+	// other keep the mode that they have.
 	TenantAccess *TenantAccessSpec `json:"tenantAccess,omitempty"`
 
 	// How long a node goes by its list of tenants after the operator last said that
@@ -83,9 +84,9 @@ const (
 
 // TenantAccessSpec says whom the nodes let in. A change restarts them one by one.
 type TenantAccessSpec struct {
-	// AnyCertificate, the default: whoever has a certificate from the CA of the
-	// cluster, for the tenant that the certificate names. OnlyListed: only whom the
-	// list of tenants names. The condition OnlyListedTenants says how far that is.
+	// AnyCertificate: whoever has a certificate from the CA of the cluster, for the
+	// tenant that the certificate names. OnlyListed: only whom the list of tenants
+	// names. The condition OnlyListedTenants says how far that is.
 	// +kubebuilder:validation:Enum=AnyCertificate;OnlyListed
 	Mode string `json:"mode"`
 	// The nodes of a cluster that has run without OnlyListed change to it when

@@ -122,7 +122,7 @@ The [operator](src/operator/README.md) manages Kubernetes resources and certific
 | [Session service](src/sdk/python/README.md) | Python sync and async clients, gRPC, local recovery | One process per state directory, one disk copy |
 | [KV cache](src/kvstore-node/README.md) | Configurable DRAM cache and streamed KV bytes | Cached KV lives in DRAM. The node does not yet use the NVMe or object storage tiers, or live cost measurements to decide what to cache. |
 | [Inference adapters](src/adapters) | [vLLM interface tests](src/adapters/vllm/README.md) and in-process prefix reuse | Experimental. No verified model run with separate scheduler and worker. SGLang is a shim. |
-| [Tenant controls](SECURITY.md) | With mTLS, the session API takes identity from the client certificate | KV certificate binding is off. Nodes do not enforce published tenant allowlists, quotas or priorities. |
+| [Tenant controls](SECURITY.md) | With mTLS, the session API takes identity from the client certificate | New clusters of the operator let in only listed identities. Elsewhere KV certificate binding is off. Nodes do not enforce quotas or priorities. |
 
 **Deployment limits.** Use trusted clients only. The operator enables mTLS by default; the Helm chart requires explicit plaintext opt-in. The optional TCP memory transport is unauthenticated and off by default. The node does not encrypt stored data at rest. See [SECURITY.md](SECURITY.md) for deployment constraints and private reporting.
 

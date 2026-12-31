@@ -43,8 +43,10 @@ func TestOnlyAClusterWithNothingInItStartsWithTheList(t *testing.T) {
 	volume := func(name string) client.Object {
 		return &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "kvcache"}}
 	}
-	strict := DesiredStatefulSet(onlyListedCluster(), true, true)
+	strict := ownedBy(onlyListedCluster(), DesiredStatefulSet(onlyListedCluster(), true, true))
 	setOnlyListed(strict)
+	left := strict.DeepCopy()
+	left.OwnerReferences[0].UID = "uid-before"
 	list := `{"schema_version":2,"namespace":"kvcache","version":1,"tenants":[]}`
 	for name, x := range map[string]struct {
 		there  []client.Object
@@ -54,9 +56,10 @@ func TestOnlyAClusterWithNothingInItStartsWithTheList(t *testing.T) {
 		"new":                         {want: yes},
 		"the record is there already": {there: []client.Object{record(nil)}, want: yes},
 		"volumes of others":           {there: []client.Object{volume("agent-state-demo-2-nodes-0"), volume("data-demo-etcd-0")}, want: yes},
-		"the other mode":              {change: func(s *kvcachev1alpha1.KVCacheClusterSpec) { s.TenantAccess = nil }, want: "no"},
+		"the other mode":              {change: anybodyGetsIn, want: "no"},
 		"volumes to take over":        {change: takeover, want: "no"},
 		"it has nodes":                {there: []client.Object{strict}, want: "no"},
+		"nodes of another cluster":    {there: []client.Object{left}, want: "no"},
 		"it has a volume":             {there: []client.Object{volume("agent-state-demo-nodes-7")}, want: "no"},
 		"the record has a list":       {there: []client.Object{record(map[string]string{tenantListKey: list})}, want: "no"},
 		"it was settled":              {there: []client.Object{record(map[string]string{fromStartKey: "no"})}, want: "no"},
@@ -264,7 +267,7 @@ func TestAVolumeOfAnotherClusterIsComparedWithTheTenants(t *testing.T) {
 		}
 	}
 	anybody := c.DeepCopy()
-	anybody.Spec.TenantAccess = nil
+	anybodyGetsIn(&anybody.Spec)
 	for _, x := range []struct {
 		when, list string
 		cluster    *kvcachev1alpha1.KVCacheCluster
@@ -611,7 +614,6 @@ func TestAnInterruptedTakeoverIsComparedAgain(t *testing.T) {
 func TestTheRecordKnowsBeforeANodeHasTheOldRule(t *testing.T) {
 	for name, spec := range map[string]func(*kvcachev1alpha1.KVCacheClusterSpec){
 		"the other mode": func(s *kvcachev1alpha1.KVCacheClusterSpec) { s.TenantAccess.Mode = "AnyCertificate" },
-		"no mode":        func(s *kvcachev1alpha1.KVCacheClusterSpec) { s.TenantAccess = nil },
 	} {
 		for _, started := range []bool{false, true} {
 			c := onlyListedCluster()
@@ -778,7 +780,7 @@ func TestNodesComeBackWhenTheNamesAreApproved(t *testing.T) {
 	if !hasFlag(nodesOf(t, l.cli)) {
 		t.Fatal("the nodes do not come back")
 	}
-	l.editCluster(func(s *kvcachev1alpha1.KVCacheClusterSpec) { s.TenantAccess = nil })
+	l.editCluster(anybodyGetsIn)
 	both(t, r, l)
 	if sts := nodesOf(t, l.cli); sts == nil || hasFlag(sts) || sts.Annotations[onlyListedAnnotation] != "" {
 		t.Fatalf("the mode is not gone: %+v", sts)

@@ -56,6 +56,7 @@ func sampleCluster() *kvcachev1alpha1.KVCacheCluster {
 			NodeReplicas: 3,
 			Image:        "ghcr.io/stephen-pu/kvcache:dev",
 			NixlBackend:  "tcp",
+			TenantAccess: &kvcachev1alpha1.TenantAccessSpec{Mode: "AnyCertificate"},
 			Tier: kvcachev1alpha1.TierSpec{
 				PinnedBytes: "32Gi",
 				DramBytes:   "128Gi",

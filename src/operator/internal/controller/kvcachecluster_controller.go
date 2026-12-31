@@ -129,18 +129,25 @@ func (r *KVCacheClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	nodes, others := live, live != nil && !metav1.IsControlledBy(live, &cluster)
+	if others {
+		nodes = nil
+	}
 	tenants, err := ensureTenantRecord(ctx, r.Client, r.reader(), &cluster)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	access, err := r.planTenantAccess(ctx, &cluster, live, tenants)
+	access, err := r.planTenantAccess(ctx, &cluster, nodes, tenants)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	if !access.onlyListed || live != nil && !isOnlyListed(live) {
+	if !access.onlyListed || nodes != nil && !isOnlyListed(nodes) {
 		if tenants, err = notFromStart(ctx, r.Client, tenants); err != nil {
 			return ctrl.Result{}, err
 		}
+	}
+	if tenants, err = writeMode(ctx, r.Client, tenants, &cluster, access.onlyListed); err != nil {
+		return ctrl.Result{}, err
 	}
 	agentState := []metav1.Condition{planAgentState(&cluster, live)}
 	onVolume := agentState[0].Status == metav1.ConditionTrue
@@ -161,8 +168,8 @@ func (r *KVCacheClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	if access.onlyListed {
 		setOnlyListed(sts)
 	}
-	if held || access.hold {
-		err = r.shrinkNodes(ctx, &cluster, live)
+	if held || access.hold || others {
+		err = r.shrinkNodes(ctx, &cluster, nodes)
 	} else {
 		err = r.ensureOwned(ctx, &cluster, sts, mergeStatefulSet)
 	}
@@ -205,7 +212,7 @@ func (r *KVCacheClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	if etcd.replace || etcdAccess.Status == metav1.ConditionUnknown {
 		return ctrl.Result{RequeueAfter: etcdRetryInterval}, nil
 	}
-	if held || notOurs || etcdAccess.Reason == "NotOwned" || len(access.missing) > 0 {
+	if held || others || notOurs || etcdAccess.Reason == "NotOwned" || len(access.missing) > 0 {
 		return ctrl.Result{RequeueAfter: heldRequeueInterval}, nil
 	}
 	return ctrl.Result{RequeueAfter: mtlsRotationCheckInterval}, nil
@@ -260,9 +267,7 @@ func controlPlaneCondition(cluster *kvcachev1alpha1.KVCacheCluster, live *appsv1
 	c := metav1.Condition{Type: conditionControlPlane, Status: metav1.ConditionFalse}
 	if live.Name != "" && !metav1.IsControlledBy(live, cluster) {
 		c.Reason = "NotOwned"
-		c.Message = fmt.Sprintf("StatefulSet %s does not belong to this cluster, so it is left as it is. "+
-			"Kubernetes removes it if its cluster was deleted. If it stays and nothing else needs it, run: "+
-			"kubectl -n %s delete statefulset %s", live.Name, cluster.Namespace, live.Name)
+		c.Message = notOwnedMessage(live)
 		return c
 	}
 	image := controlPlaneImage(cluster, live)
@@ -280,6 +285,12 @@ func controlPlaneCondition(cluster *kvcachev1alpha1.KVCacheCluster, live *appsv1
 		c.Message = "spec.controlPlane.image is not set. The control plane keeps the image " + image + "."
 	}
 	return c
+}
+
+func notOwnedMessage(live *appsv1.StatefulSet) string {
+	return fmt.Sprintf("StatefulSet %s does not belong to this cluster, so it is left as it is. "+
+		"Kubernetes removes it if its cluster was deleted. If it stays and nothing else needs it, run: "+
+		"kubectl -n %s delete statefulset %s", live.Name, live.Namespace, live.Name)
 }
 
 // planAgentState decides whether the nodes keep agent session state on a
@@ -480,6 +491,13 @@ func (r *KVCacheClusterReconciler) updateStatus(
 	if err := r.Get(ctx, client.ObjectKeyFromObject(sts), &live); client.IgnoreNotFound(err) != nil {
 		return err
 	}
+	others := live.Name != "" && !metav1.IsControlledBy(&live, cluster)
+	message := "kvstore-node StatefulSet has fewer Ready replicas than desired"
+	reason := "BelowReplicaTarget"
+	if others {
+		reason, message = "NotOwned", notOwnedMessage(&live)
+		live.Status = appsv1.StatefulSetStatus{}
+	}
 
 	newStatus := kvcachev1alpha1.KVCacheClusterStatus{
 		NodesActive:  live.Status.ReadyReplicas,
@@ -501,8 +519,8 @@ func (r *KVCacheClusterReconciler) updateStatus(
 	readyCondition := metav1.Condition{
 		Type:    "Ready",
 		Status:  metav1.ConditionFalse,
-		Reason:  "BelowReplicaTarget",
-		Message: "kvstore-node StatefulSet has fewer Ready replicas than desired",
+		Reason:  reason,
+		Message: message,
 	}
 	if live.Status.ReadyReplicas == cluster.Spec.NodeReplicas &&
 		cluster.Spec.NodeReplicas > 0 {
