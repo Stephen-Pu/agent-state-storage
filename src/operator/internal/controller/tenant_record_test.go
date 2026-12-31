@@ -276,11 +276,180 @@ func TestAVolumeOfAnotherClusterIsComparedWithTheTenants(t *testing.T) {
 		{"a broken list where anybody gets in", "{", anybody, "cannot be read"},
 	} {
 		setList(x.list)
-		_, why, err := r.notCompared(context.Background(), x.cluster, nil, recordOf(t, cli), map[string]*kvcachev1alpha1.TenantListVersion{"x": nil})
+		_, _, why, err := r.notCompared(context.Background(), x.cluster, nil, recordOf(t, cli), map[string]*kvcachev1alpha1.TenantListVersion{"x": nil})
 		if err != nil || (why == "") != (x.want == "") || !strings.Contains(why, x.want) {
 			t.Errorf("%s: %q, %v; want %q", x.when, why, err, x.want)
 		}
 	}
+}
+
+// Somebody approved that a gets "acme" before a volume came where "acme" is of somebody
+// else, and whoever took the volume over saw a list without "acme". Both were right.
+func TestAnApprovalAndATakeoverDoNotMeet(t *testing.T) {
+	const theirs = "acme"
+	type hooks struct {
+		beforeRecord func(*corev1.ConfigMap) // before the record is written
+		claimErr     error                   // for a write of the claim
+	}
+	start := func(t *testing.T) (*KVCacheClusterReconciler, *listTest, *hooks) {
+		r, l := newClusterTest(t, listedAs("a", "1", ""), listedAs("b", "2", ""))
+		h := &hooks{}
+		cli := interceptor.NewClient(l.cli.(client.WithWatch), interceptor.Funcs{
+			Update: func(ctx context.Context, w client.WithWatch, o client.Object, opts ...client.UpdateOption) error {
+				if cm, ok := o.(*corev1.ConfigMap); ok && cm.Name == "demo-tenants" && h.beforeRecord != nil {
+					f := h.beforeRecord
+					h.beforeRecord = nil // what it does itself is not held up
+					f(cm)
+				}
+				if _, ok := o.(*corev1.PersistentVolumeClaim); ok && h.claimErr != nil {
+					return h.claimErr
+				}
+				return w.Update(ctx, o, opts...)
+			}})
+		r.Client, l.cli, l.r.Client = cli, cli, cli
+		both(t, r, l)
+		if err := cli.Create(context.Background(), claim(2, "uid-other")); err != nil {
+			t.Fatal(err)
+		}
+		return r, l, h
+	}
+	ask := func(l *listTest) { l.edit("a", func(s *kvcachev1alpha1.KVCacheTenantSpec) { s.DataName = theirs }) }
+	take := func(l *listTest) { // with the list of now
+		record := recordOf(l.T, l.cli)
+		l.editCluster(func(s *kvcachev1alpha1.KVCacheClusterSpec) {
+			s.NodeReplicas = 3
+			s.AgentState = &kvcachev1alpha1.AgentStateSpec{Takeover: &kvcachev1alpha1.AgentStateTakeover{ClusterUID: "uid-demo",
+				Volumes: []kvcachev1alpha1.AgentStateVolume{{ClaimUID: "claim-2", FromClusterUID: "uid-other",
+					ComparedWith: &kvcachev1alpha1.TenantListVersion{RecordID: string(record.UID), ListVersion: listOf(record.Data[tenantListKey]).Version}}}}}
+		})
+	}
+	try := func(r *KVCacheClusterReconciler, l *listTest) error {
+		_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(l.cluster)})
+		return err
+	}
+	state := func(l *listTest) string {
+		has := "own data"
+		for _, x := range listOf(recordOf(l.T, l.cli).Data[tenantListKey]).Tenants {
+			if x.Data == theirs {
+				has = "acme"
+			}
+		}
+		return fmt.Sprintf("%d nodes, volume of %s, a has %s", *nodesOf(l.T, l.cli).Spec.Replicas, ownerOf(l.T, l.cli, 2), has)
+	}
+	const taken, given = "3 nodes, volume of uid-demo, a has own data", "2 nodes, volume of uid-other, a has acme"
+	expect := func(t *testing.T, l *listTest, when, want string) {
+		t.Helper()
+		if got := state(l); got != want {
+			t.Fatalf("%s: %s; want %s", when, got, want)
+		}
+	}
+	approve := func(l *listTest, volumes int64) {
+		a := approval(theirs, "uid-a", "", string(recordOf(l.T, l.cli).UID))
+		a.VolumesVersion = volumes
+		l.approve(a)
+	}
+
+	t.Run("approved long before it is asked for", func(t *testing.T) {
+		r, l, _ := start(t)
+		approve(l, 0)
+		both(t, r, l)
+		take(l)
+		both(t, r, l)
+		expect(t, l, "taken over", taken)
+		ask(l)
+		both(t, r, l)
+		expect(t, l, "asked for", taken)
+		l.expect("asked for", "a", "DataBound", "False", 2, "volumesVersion: 1}")
+		approve(l, 1)
+		both(t, r, l)
+		expect(t, l, "approved again", "3 nodes, volume of uid-demo, a has acme")
+	})
+	t.Run("the list is first", func(t *testing.T) {
+		r, l, h := start(t)
+		// The check has passed when this runs: the next write is that of the takeover.
+		both(t, r, l)
+		if err := l.cli.Update(context.Background(), func() client.Object {
+			record := recordOf(t, l.cli)
+			record.Data[fromStartKey] = "no"
+			return record
+		}()); err != nil {
+			t.Fatal(err)
+		}
+		approve(l, 0)
+		take(l)
+		ask(l)
+		h.beforeRecord = func(cm *corev1.ConfigMap) {
+			if cm.Data["volumesVersion"] != "1" {
+				t.Errorf("the first write is %+v", cm.Data)
+			}
+			if _, err := l.reconcile(); err != nil {
+				t.Error(err)
+			}
+		}
+		if err := try(r, l); err == nil {
+			t.Error("the record was written although the list had changed")
+		}
+		expect(t, l, "interrupted", given)
+		both(t, r, l)
+		expect(t, l, "again", given)
+		if c := l.condition(conditionVolumesOwned); c.Reason != "TenantsNotCompared" {
+			t.Errorf("%s: %s", c.Reason, c.Message)
+		}
+	})
+	t.Run("the takeover is first", func(t *testing.T) {
+		r, l, h := start(t)
+		approve(l, 0)
+		take(l)
+		ask(l)
+		h.beforeRecord = func(cm *corev1.ConfigMap) { // the list with "acme" is worked out
+			if !strings.Contains(cm.Data[tenantListKey], theirs) {
+				t.Errorf("the first write is %+v", cm.Data)
+			}
+			if err := try(r, l); err != nil {
+				t.Error(err)
+			}
+		}
+		if _, err := l.reconcile(); err == nil {
+			t.Error("the list was written although there was a takeover")
+		}
+		expect(t, l, "interrupted", taken)
+		both(t, r, l)
+		expect(t, l, "again", taken)
+		l.expect("again", "a", "DataBound", "False", 2, "volumesVersion: 1}")
+	})
+	t.Run("interrupted before the claim is ours", func(t *testing.T) {
+		r, l, h := start(t)
+		approve(l, 0)
+		take(l)
+		h.claimErr = errors.New("operator interrupted")
+		if err := try(r, l); err == nil {
+			t.Fatal("the failure was swallowed")
+		}
+		h.claimErr = nil
+		ask(l)
+		if _, err := l.reconcile(); err != nil {
+			t.Fatal(err)
+		}
+		expect(t, l, "interrupted", "2 nodes, volume of uid-other, a has own data")
+		both(t, r, l)
+		expect(t, l, "again", taken)
+		l.expect("again", "a", "DataBound", "False", 2, "volumesVersion: 2}")
+	})
+	t.Run("a tenant comes back to its name", func(t *testing.T) {
+		r, l, _ := start(t)
+		approve(l, 0)
+		ask(l)
+		both(t, r, l)
+		l.edit("a", func(s *kvcachev1alpha1.KVCacheTenantSpec) { s.DataName = id1 }) // back, as it was never away
+		both(t, r, l)
+		take(l)
+		both(t, r, l)
+		expect(t, l, "taken over", taken)
+		ask(l)
+		both(t, r, l)
+		expect(t, l, "back", taken)
+		l.expect("back", "a", "DataBound", "False", 4, "fromTenantUID: uid-a, freeSince: 3")
+	})
 }
 
 // The claim has the UID of this cluster, but no node uses it yet, and the operator stops
@@ -307,6 +476,7 @@ func TestAnInterruptedTakeoverIsComparedAgain(t *testing.T) {
 		"the list has changed, the entry is gone":   {list(7), entry{version: 7}, list(8), entry{none: true}, true},
 		"it is the first tenant":                    {none, entry{}, list(8), entry{}, true},
 		"there are still no tenants":                {none, entry{}, none, entry{}, false},
+		"it is the first tenant, no entry":          {none, entry{}, list(8), entry{none: true}, true},
 		"somebody has compared it again in between": {list(7), entry{version: 7}, list(8), entry{version: 8}, false},
 	} {
 		t.Run(name, func(t *testing.T) {

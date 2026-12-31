@@ -134,7 +134,7 @@ func (r *KVCacheClusterReconciler) ownAgentStateVolumes(
 	if len(compared) > 0 {
 		var why string
 		var err error
-		now, why, err = r.notCompared(ctx, cluster, live, tenants, compared)
+		tenants, now, why, err = r.notCompared(ctx, cluster, live, tenants, compared)
 		if err != nil {
 			return c, err
 		}
@@ -147,7 +147,7 @@ func (r *KVCacheClusterReconciler) ownAgentStateVolumes(
 	// Record them only once every volume is clear. If this is interrupted, the
 	// next reconcile finds some recorded and goes on with the rest. The update
 	// fails if the claim was changed or replaced since it was read.
-	for _, claim := range confirmed {
+	for i, claim := range confirmed {
 		// Pod and claim reads bypass the cache, but the takeover request
 		// may be stale. Check again before each write: the request can
 		// also be withdrawn partway through a batch.
@@ -158,6 +158,11 @@ func (r *KVCacheClusterReconciler) ownAgentStateVolumes(
 		if current.UID != cluster.UID || current.ResourceVersion != cluster.ResourceVersion ||
 			!current.DeletionTimestamp.IsZero() {
 			return c, errTakeoverChanged
+		}
+		if i == 0 {
+			if _, err := otherVolumes(ctx, r.Client, tenants, 0); err != nil {
+				return c, err
+			}
 		}
 		if claim.Annotations == nil {
 			claim.Annotations = map[string]string{}

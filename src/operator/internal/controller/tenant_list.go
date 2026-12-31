@@ -18,6 +18,8 @@
 //     under any name, so there may be some already. The same goes for identities, or
 //     a tenant could list one of somebody else. What is not approved has no effect
 //     on other tenants.
+//   - An approval of data from before a takeover of volumes does not count: they can have
+//     data with that name. Going back to a name from before needs one then, too.
 //   - An approval of data is used up when the tenant gets it. One of an identity
 //     counts for as long as it is there, also if the spec of the tenant is not valid.
 //   - The data of a deleted tenant stays reserved. A KVCacheTenant is known by its
@@ -91,6 +93,8 @@ type retiredData struct {
 	Since int64     `json:"since"` // the version of the list
 
 	Unapproved bool `json:"unapproved,omitempty"` // as in listedTenant
+	// tenantRules.volumes when it was given up.
+	Volumes int64 `json:"volumes,omitempty"`
 }
 
 type freedIdentity struct {
@@ -139,7 +143,8 @@ type tenantRules struct {
 
 	nodes *nodeLists // nil if they do not go by the list
 
-	fromStart bool // no node has ever let in anybody else (tenant_record.go)
+	fromStart bool  // no node has ever let in anybody else (tenant_record.go)
+	volumes   int64 // goes up with each takeover of volumes from other clusters
 }
 
 // approvedIdentity is false for an entry with two names. A node lets in a certificate
@@ -166,7 +171,7 @@ func (r tenantRules) free(data, tenantID string, old retiredData) bool {
 func (r tenantRules) approved(data string, who types.UID, old retiredData) bool {
 	for _, a := range r.approvals {
 		if a.DataName == data && a.TenantUID == who && a.FromTenantUID == old.UID && a.FreeSince == old.Since &&
-			a.RecordID == r.record && r.record != "" {
+			a.RecordID == r.record && r.record != "" && a.VolumesVersion == r.volumes {
 			return true
 		}
 	}
@@ -279,7 +284,7 @@ func nextTenantList(prev tenantList, claims []tenantClaim, rules tenantRules) (t
 			continue
 		}
 		old := retired[w.data]
-		w.mayHave = old.UID == w.who.UID && (rules.fromStart || !old.Unapproved) || // back to a name that it had
+		w.mayHave = old.UID == w.who.UID && old.Volumes == rules.volumes && (rules.fromStart || !old.Unapproved) || // back to a name that it had
 			rules.approved(w.data, w.who.UID, old) || rules.free(w.data, w.id, old)
 		wishes = append(wishes, w)
 
@@ -313,7 +318,7 @@ func nextTenantList(prev tenantList, claims []tenantClaim, rules tenantRules) (t
 		}
 		reason, why := "DataTaken", wantData.refusal(w.data, w.who, ownsData)
 		if _, owned := ownsData[w.data]; !owned && !w.mayHave {
-			reason, why = "NeedsApproval", needsApproval(w.data, w.who, retired[w.data], rules.record)
+			reason, why = "NeedsApproval", rules.needsApproval(w.data, w.who, retired[w.data])
 		}
 		if old := retired[w.data]; why == "" && old.UID != "" && old.UID != w.who.UID {
 			if r := rules.nodes.notRestarted(old.Since); r != "" {
@@ -353,7 +358,7 @@ func nextTenantList(prev tenantList, claims []tenantClaim, rules tenantRules) (t
 			}
 			out.reason = "NeedsApproval"
 			out.why += fmt.Sprintf("the data %q was free when the cluster was new, so it got it without an approval. "+
-				"Now it %s", t.Data, needsApproval(t.Data, w.who, old, rules.record))
+				"Now it %s", t.Data, rules.needsApproval(t.Data, w.who, old))
 		}
 		for _, i := range w.identities {
 			why, keys := "", i.keys()
@@ -407,7 +412,7 @@ func nextTenantList(prev tenantList, claims []tenantClaim, rules tenantRules) (t
 	}
 	sort.Slice(next.Freed, func(i, j int) bool { return next.Freed[i].Identity < next.Freed[j].Identity })
 	for _, t := range prev.Tenants {
-		retired[t.Data] = retiredData{t.Data, t.UID, t.Name, next.Version, t.Unapproved}
+		retired[t.Data] = retiredData{t.Data, t.UID, t.Name, next.Version, t.Unapproved, rules.volumes}
 	}
 	for _, t := range next.Tenants {
 		delete(retired, t.Data)
@@ -420,14 +425,18 @@ func nextTenantList(prev tenantList, claims []tenantClaim, rules tenantRules) (t
 }
 
 // needsApproval tells what to write into the KVCacheCluster.
-func needsApproval(data string, who tenantRef, old retiredData, record string) string {
-	from, note := "", ""
+func (r tenantRules) needsApproval(data string, who tenantRef, old retiredData) string {
+	from, note, volumes := "", "", ""
 	if old.UID != "" {
 		from = fmt.Sprintf("fromTenantUID: %s, freeSince: %d, ", old.UID, old.Since)
 		note = fmt.Sprintf(". It was stored by %s, which is gone or uses another name now", tenantRef{old.UID, old.Name})
 	}
+	if r.volumes != 0 {
+		volumes = fmt.Sprintf(", volumesVersion: %d", r.volumes)
+		note += ". Volumes of another cluster were taken over: see whose data has this name there"
+	}
 	return fmt.Sprintf("needs an approval in spec.tenantData.approvals of the KVCacheCluster: "+
-		"{dataName: %q, tenantUID: %s, %srecordID: %s}%s", data, who.UID, from, record, note)
+		"{dataName: %q, tenantUID: %s, %srecordID: %s%s}%s", data, who.UID, from, r.record, volumes, note)
 }
 
 // sortedByName makes the list and the messages the same each time.

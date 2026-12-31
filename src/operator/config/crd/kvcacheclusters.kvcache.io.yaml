@@ -97,6 +97,7 @@ spec:
                           fromTenantUID: {type: string}
                           freeSince:     {type: integer, format: int64, minimum: 0}
                           recordID:      {type: string, minLength: 1}
+                          volumesVersion: {type: integer, format: int64, minimum: 0}
                 tenantIdentities:
                   type: array
                   items:

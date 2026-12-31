@@ -89,6 +89,7 @@ spec:
         fromTenantUID: 93c1…    # the earlier owner, if the operator knows one,
         freeSince: 12           # and the version of the list since which it does not have the data
         recordID: 7ad2…         # metadata.uid of the ConfigMap <cluster>-tenants
+        volumesVersion: 1       # only once volumes of another cluster were taken over
   tenantIdentities:
     - tenantUID: 0f6b…
       cn: acme                  # the entry of allowedIdentities, all of it
@@ -104,8 +105,11 @@ spec:
   its record, not who has stored something on the nodes. Unless they
   [let in only whom the list names](#let-in-only-whom-the-list-names), they take data under
   any name, so this is also needed for data that is called like a `tenantID`.
-  Look at [volumes that were taken over](#volumes-of-an-earlier-cluster) as well: a name that
-  nobody had here can be on them.
+- **After a [takeover of volumes](#volumes-of-an-earlier-cluster), approvals of data from
+  before do not count any more,** unless the tenant has the data already: the name can be on
+  the volumes, with data of somebody else. The number `volumesVersion` in the ConfigMap goes
+  up, and the message says which one an approval needs now. A tenant that goes back to a name
+  that it gave up before the takeover needs one as well.
 - **All values must match, and an entry has one name:** a `spiffeID` or a `cn`. An entry
   of `allowedIdentities` with both is left out until you write two, and each needs its own
   approval.
@@ -150,11 +154,13 @@ operator changes nothing and `IdentitiesPublished` says why.
 first. When all is back, and before you start the operator again, run
 
 ```bash
-kubectl patch configmap <cluster>-tenants --namespace <namespace> --type merge -p '{"data":{"onlyListedFromStart":"no"}}'
+kubectl patch configmap <cluster>-tenants --namespace <namespace> --type merge \
+  -p '{"data":{"onlyListedFromStart":"no","volumesVersion":"'$(date +%s)'"}}'
 ```
 
-Then every name needs an approval again. The operator cannot see that old content came back
-into an object that kept its `uid`, and a copy of the ConfigMap brings back the old value.
+Then every name that a tenant does not have at that moment needs a new approval. The operator
+cannot see that old content came back into an object that kept its `uid`, and a copy of the
+ConfigMap brings back the old values. `volumesVersion` only has to be higher than ever before.
 
 **If the ConfigMap gets lost,** approvals for the old one do not count any more.
 
@@ -544,6 +550,10 @@ own, also one that you add later, and a new one if the list has changed before a
 volume. Until then the claim has the annotation `kvcache.io/compared-with`, also if it already
 records this cluster. If a name there is of somebody else, do not take the volume over: neither an approval
 nor `comparedWith` keeps the two apart.
+
+The operator writes to the ConfigMap `<cluster>-tenants` before it takes a volume over. If the
+list has changed since it was compared, that fails and you are asked again. If not, approvals of
+data that have had no effect until then [do not count any more](#whose-data-it-is).
 
 The confirmation covers only these claims. It does not cover others of the same
 source, a claim that replaces one of them, or a later cluster made from the same

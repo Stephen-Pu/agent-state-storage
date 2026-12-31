@@ -162,6 +162,10 @@ type TenantDataApproval struct {
 	// metadata.uid of the ConfigMap <cluster>-tenants, the record of who owns
 	// what. If it gets lost, the approvals do not count for the next one.
 	RecordID string `json:"recordID"`
+	// Goes up when volumes of another cluster are taken over: they can have data with
+	// this name. So an approval from before that does not count any more, unless the
+	// tenant has the data already.
+	VolumesVersion int64 `json:"volumesVersion,omitempty"`
 }
 
 // TenantIdentityApproval is an entry of allowedIdentities, all of it, with the

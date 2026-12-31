@@ -26,10 +26,43 @@ import (
 // same object, so one that was worked out before does not get in any more. Who already has
 // such a name keeps it, but nodes do not change back to OnlyListed until it is approved.
 
+//
+// It also counts the takeovers of volumes from other clusters. An approval of data and a
+// takeover can each be right and still not fit together: the volume can have that data, of
+// somebody else. Both go through this object, so one of them is first, and the other one
+// finds that and has to be confirmed again.
+
 const (
 	fromStartKey = "onlyListedFromStart"
 	notStarted   = "no"
+
+	volumesVersionKey = "volumesVersion"
 )
+
+// volumesVersion is 0 as long as nothing was taken over.
+func volumesVersion(record *corev1.ConfigMap) (int64, error) {
+	s := record.Data[volumesVersionKey]
+	if s == "" {
+		return 0, nil
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("ConfigMap %s: %s is %q, not a number", record.Name, volumesVersionKey, s)
+	}
+	return n, nil
+}
+
+// otherVolumes writes down that there can be data now that no approval knew, before that is
+// so. The version is higher than `least`. It fails if the record, like the list in it, was
+// changed since it was read.
+func otherVolumes(ctx context.Context, c client.Client, record *corev1.ConfigMap, least int64) (*corev1.ConfigMap, error) {
+	version, err := volumesVersion(record)
+	if err != nil {
+		return record, err
+	}
+	return changeRecord(ctx, c, record, map[string]string{
+		fromStartKey: notStarted, volumesVersionKey: strconv.FormatInt(max(version, least)+1, 10)})
+}
 
 func isFromStart(record *corev1.ConfigMap, cluster *kvcachev1alpha1.KVCacheCluster) bool {
 	return record.UID != "" && cluster.UID != "" && record.Data[fromStartKey] == fromStart(record, cluster)
@@ -66,7 +99,7 @@ func ensureTenantRecord(ctx context.Context, c client.Client, reader client.Read
 			is = fromStart(record, cluster)
 		}
 	}
-	return setFromStart(ctx, c, record, is)
+	return changeRecord(ctx, c, record, map[string]string{fromStartKey: is})
 }
 
 func takesVolumesOver(cluster *kvcachev1alpha1.KVCacheCluster) bool {
@@ -90,13 +123,13 @@ func hasNodesOrVolumes(ctx context.Context, reader client.Reader, cluster *kvcac
 	return false, nil
 }
 
-func setFromStart(ctx context.Context, c client.Client, record *corev1.ConfigMap, is string) (*corev1.ConfigMap, error) {
+// changeRecord keeps all other keys.
+func changeRecord(ctx context.Context, c client.Client, record *corev1.ConfigMap, values map[string]string) (*corev1.ConfigMap, error) {
 	record = record.DeepCopy()
-	record.Data = maps.Clone(record.Data)
 	if record.Data == nil {
 		record.Data = map[string]string{}
 	}
-	record.Data[fromStartKey] = is
+	maps.Copy(record.Data, values)
 	return record, c.Update(ctx, record) // fails if it was changed since it was read
 }
 
@@ -104,7 +137,7 @@ func notFromStart(ctx context.Context, c client.Client, record *corev1.ConfigMap
 	if record.Data[fromStartKey] == notStarted {
 		return record, nil
 	}
-	return setFromStart(ctx, c, record, notStarted)
+	return changeRecord(ctx, c, record, map[string]string{fromStartKey: notStarted})
 }
 
 // unapproved returns the tenants that have a name because it was free.
@@ -127,32 +160,32 @@ func parseListVersion(s string) *kvcachev1alpha1.TenantListVersion {
 	return &kvcachev1alpha1.TenantListVersion{RecordID: record, ListVersion: n}
 }
 
-// notCompared returns the version of the list that counts now, and why the volumes of
-// another cluster must wait, or "". A tenant reads what is stored on them under the name of
+// notCompared returns the record with the list that counts now, the version of that, and why
+// the volumes of another cluster must wait, or "". A tenant reads what is stored on them under the name of
 // its data, and that can be from somebody else. So whoever takes them over says for each one
 // with which version of the list they have compared the names. `compared` has that by the
 // name of the claim.
 func (r *KVCacheClusterReconciler) notCompared(ctx context.Context, cluster *kvcachev1alpha1.KVCacheCluster, live *appsv1.StatefulSet,
-	record *corev1.ConfigMap, compared map[string]*kvcachev1alpha1.TenantListVersion) (now kvcachev1alpha1.TenantListVersion, why string, err error) {
+	record *corev1.ConfigMap, compared map[string]*kvcachev1alpha1.TenantListVersion) (_ *corev1.ConfigMap, now kvcachev1alpha1.TenantListVersion, why string, err error) {
 	record, err = notFromStart(ctx, r.Client, record) // from here on nobody gets a name without an approval
 	if err != nil {
-		return now, "", err
+		return record, now, "", err
 	}
 	now.RecordID = string(record.UID)
 	body := record.Data[tenantListKey]
 	if body == "" {
 		if wantsOnlyListed(cluster) || isOnlyListed(live) {
-			return now, fmt.Sprintf("the ConfigMap %s does not have the list of tenants yet", record.Name), nil
+			return record, now, fmt.Sprintf("the ConfigMap %s does not have the list of tenants yet", record.Name), nil
 		}
-		return now, "", nil
+		return record, now, "", nil
 	}
 	list, err := parseTenantList(body)
 	if err != nil {
-		return now, fmt.Sprintf("the list of tenants in the ConfigMap %s cannot be read: %v", record.Name, err), nil
+		return record, now, fmt.Sprintf("the list of tenants in the ConfigMap %s cannot be read: %v", record.Name, err), nil
 	}
 	now.ListVersion = list.Version
 	if len(list.Tenants) == 0 {
-		return now, "", nil
+		return record, now, "", nil
 	}
 	var not []string
 	for claim, with := range compared {
@@ -161,10 +194,10 @@ func (r *KVCacheClusterReconciler) notCompared(ctx context.Context, cluster *kvc
 		}
 	}
 	if len(not) == 0 {
-		return now, "", nil
+		return record, now, "", nil
 	}
 	slices.Sort(not)
-	return now, fmt.Sprintf("a tenant of this cluster gets what is on %s under the name of its data. Compare the names there with "+
+	return record, now, fmt.Sprintf("a tenant of this cluster gets what is on %s under the name of its data. Compare the names there with "+
 		"the list in the ConfigMap %s. If they are of the same tenants, add this to each of these volumes in "+
 		"spec.agentState.takeover: comparedWith: {recordID: %s, listVersion: %d}",
 		strings.Join(shorten(not), ", "), record.Name, now.RecordID, now.ListVersion), nil

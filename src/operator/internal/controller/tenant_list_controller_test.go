@@ -412,11 +412,50 @@ func TestTheRecordOfTheListCanBeLost(t *testing.T) {
 	}
 	l.must()
 	l.holds("the record is old", "| acme<uid-a/2", 2)
+	volumes := func(when, want string) { // nobody knows whether there was a takeover meanwhile
+		t.Helper()
+		if got := l.record().Data[volumesVersionKey]; got != want {
+			t.Errorf("%s: the version of the volumes is %q, want %q", when, got, want)
+		}
+	}
+	volumes("the record is old", "1")
 
 	// etcd still knows the owners.
 	l.remove(l.record())
 	l.must()
 	l.holds("the record is gone", "| acme<uid-a/2", 2)
+	volumes("the record is gone", "1")
+
+	// So a tenant does not get back what it gave up before the last takeover.
+	record := l.record()
+	record.Data[volumesVersionKey] = "7"
+	if err := l.cli.Update(context.Background(), record); err != nil {
+		t.Fatal(err)
+	}
+	l.create(listedAs("b", "2", "beta"))
+	approved := approval("beta", "uid-b", "", string(record.UID))
+	approved.VolumesVersion = 7
+	l.approve(approved)
+	l.must()
+	l.edit("b", func(s *kvcachev1alpha1.KVCacheTenantSpec) { s.DataName = "gamma" })
+	approved.DataName = "gamma"
+	l.approve(approved)
+	l.must()
+	l.edit("b", func(s *kvcachev1alpha1.KVCacheTenantSpec) { s.DataName = "beta" })
+	l.remove(l.record())
+	l.must()
+	volumes("the record is gone again", "8")
+	l.expect("it goes back", "b", "DataBound", "False", 3, "fromTenantUID: uid-b")
+
+	record = l.record()
+	record.Data[volumesVersionKey] = "x"
+	if err := l.cli.Update(context.Background(), record); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.reconcile(); err != nil {
+		t.Fatal(err)
+	}
+	l.expect("a version that is no number", "b", "IdentitiesPublished", "False", 3, `volumesVersion is "x"`)
 }
 
 // After that nobody knows whose data the volumes hold. The approvals that are still

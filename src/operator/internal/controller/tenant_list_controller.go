@@ -263,7 +263,11 @@ func (r *TenantListReconciler) write(ctx context.Context, etcd TenantListKey, cl
 		}
 		if there.Version > list.Version { // the record is lost, or an old one was restored
 			list = there
-			if record, err = notFromStart(ctx, r.Client, record); err != nil {
+			var least int64
+			for _, old := range list.Retired {
+				least = max(least, old.Volumes)
+			}
+			if record, err = otherVolumes(ctx, r.Client, record, least); err != nil { // nobody knows what there was
 				return tenantList{}, nil, err
 			}
 		}
@@ -273,8 +277,12 @@ func (r *TenantListReconciler) write(ctx context.Context, etcd TenantListKey, cl
 	if err != nil {
 		return tenantList{}, nil, err
 	}
+	volumes, err := volumesVersion(record)
+	if err != nil {
+		return tenantList{}, nil, err
+	}
 	rules := tenantRules{record: string(record.UID), identities: cluster.Spec.TenantIdentities, nodes: nodes,
-		fromStart: isFromStart(record, cluster)}
+		fromStart: isFromStart(record, cluster), volumes: volumes}
 	if cluster.Spec.TenantData != nil {
 		rules.approvals = cluster.Spec.TenantData.Approvals
 	}
@@ -292,9 +300,7 @@ func (r *TenantListReconciler) write(ctx context.Context, etcd TenantListKey, cl
 				if err := r.checkApprovals(ctx, cluster); err != nil {
 					return tenantList{}, nil, err
 				}
-				record = record.DeepCopy()
-				record.Data = map[string]string{tenantListKey: string(body), fromStartKey: record.Data[fromStartKey]}
-				if err := r.Update(ctx, record); err != nil { // fails if it was changed since it was read
+				if record, err = changeRecord(ctx, r.Client, record, map[string]string{tenantListKey: string(body)}); err != nil {
 					return tenantList{}, nil, err
 				}
 			}
