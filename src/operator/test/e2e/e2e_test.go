@@ -610,7 +610,7 @@ func (f forwardedLists) Open(ctx context.Context, c *kvcachev1alpha1.KVCacheClus
 //
 // What this proves that the tests with a fake client cannot: the apiserver accepts
 // and keeps a KVCacheTenant with allowedIdentities and dataName and a
-// KVCacheCluster with an approval, and the list in etcd follows them.
+// KVCacheCluster with approvals, and the list in etcd follows them.
 //
 // The operator runs outside of the cluster here, so it cannot dial the etcd
 // Service. A `kubectl port-forward` to the etcd pod takes its place.
@@ -711,6 +711,11 @@ func TestTenantListRoundTrip(t *testing.T) {
 		}
 		got.Spec.TenantData = &kvcachev1alpha1.TenantDataSpec{Approvals: []kvcachev1alpha1.TenantDataApproval{
 			{DataName: "acme", TenantUID: tenant.UID, RecordID: string(record.UID)}}}
+		got.Spec.TenantIdentities = nil
+		for _, id := range tenant.Spec.AllowedIdentities {
+			got.Spec.TenantIdentities = append(got.Spec.TenantIdentities,
+				kvcachev1alpha1.TenantIdentityApproval{TenantUID: tenant.UID, TenantIdentity: id})
+		}
 		return c.Update(ctx, &got)
 	}); err != nil {
 		t.Fatal(err)

@@ -4,6 +4,7 @@ package controller
 import (
 	"fmt"
 	"math/rand"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -23,17 +24,41 @@ func wants(uid, id, data string, identities ...string) tenantClaim {
 		Spec:       kvcachev1alpha1.KVCacheTenantSpec{TenantID: id, DataName: data},
 	}
 	for _, s := range identities {
-		var i kvcachev1alpha1.TenantIdentity
-		for _, part := range strings.Split(s, "+") {
-			if strings.Contains(part, "/") {
-				i.SpiffeID = part
-			} else {
-				i.CN = part
-			}
-		}
-		t.Spec.AllowedIdentities = append(t.Spec.AllowedIdentities, i)
+		t.Spec.AllowedIdentities = append(t.Spec.AllowedIdentities, identity(s))
 	}
 	return tenantClaim{tenant: t, valid: true}
+}
+
+func identity(s string) (i kvcachev1alpha1.TenantIdentity) {
+	for _, part := range strings.Split(s, "+") {
+		if strings.Contains(part, "/") {
+			i.SpiffeID = part
+		} else {
+			i.CN = part
+		}
+	}
+	return i
+}
+
+// letting reads approvals of identities like "x@A s://d/y+y@B".
+func (r tenantRules) letting(s string) tenantRules {
+	r.identities = append([]kvcachev1alpha1.TenantIdentityApproval{}, r.identities...)
+	for _, a := range strings.Fields(s) {
+		name, uid, _ := strings.Cut(a, "@")
+		r.identities = append(r.identities, kvcachev1alpha1.TenantIdentityApproval{
+			TenantUID: types.UID(uid), TenantIdentity: identity(name)})
+	}
+	return r
+}
+
+// lettingAll approves every identity that the claims ask for.
+func (r tenantRules) lettingAll(claims ...tenantClaim) tenantRules {
+	for _, c := range claims {
+		for _, i := range c.tenant.Spec.AllowedIdentities {
+			r.identities = append(r.identities, kvcachev1alpha1.TenantIdentityApproval{TenantUID: c.tenant.UID, TenantIdentity: i})
+		}
+	}
+	return r
 }
 
 func (c tenantClaim) with(change func(*tenantClaim)) tenantClaim {
@@ -44,8 +69,8 @@ func (c tenantClaim) with(change func(*tenantClaim)) tenantClaim {
 
 // approving reads approvals like "acme:B<A/3 beta:C": B may have acme, which A had
 // until version 3, and C may have beta. They are for the record "R".
-func approving(s string) tenantDataRules {
-	rules := tenantDataRules{record: "R"}
+func approving(s string) tenantRules {
+	rules := tenantRules{record: "R"}
 	for _, a := range strings.Fields(s) {
 		data, to, _ := strings.Cut(a, ":")
 		to, from, _ := strings.Cut(to, "<")
@@ -77,7 +102,7 @@ func show(l tenantList) string {
 }
 
 // settle goes on until the list stays as it is, and returns every version of it.
-func settle(t *testing.T, list tenantList, rules tenantDataRules, claims ...tenantClaim) ([]tenantList, map[types.UID]tenantOutcome) {
+func settle(t *testing.T, list tenantList, rules tenantRules, claims ...tenantClaim) ([]tenantList, map[types.UID]tenantOutcome) {
 	t.Helper()
 	all := []tenantList{list}
 	for range [maxListSteps]int{} {
@@ -92,19 +117,21 @@ func settle(t *testing.T, list tenantList, rules tenantDataRules, claims ...tena
 }
 
 type listStep struct {
-	approvals string
+	approvals string // of data
 	claims    []tenantClaim
 	want      string            // the last list
 	says      map[string]string // by uid: a part of what its conditions say; "" for no problem
 }
 
-// checkListSteps approves `always` in every step.
+// checkListSteps approves the data `always` in every step, and all identities.
 func checkListSteps(t *testing.T, always string, cases map[string][]listStep) {
 	for name, steps := range cases {
 		t.Run(name, func(t *testing.T) {
 			var list tenantList
+			var had []tenantClaim // an identity stays approved
 			for i, s := range steps {
-				versions, outcome := settle(t, list, approving(always+" "+s.approvals), s.claims...)
+				versions, outcome := settle(t, list, approving(always+" "+s.approvals).lettingAll(append(s.claims, had...)...), s.claims...)
+				had = append(had, s.claims...)
 				if list = last(list, versions); show(list) != s.want {
 					t.Errorf("step %d: %q, want %q", i, show(list), s.want)
 				}
@@ -163,6 +190,79 @@ func TestTenantListIdentities(t *testing.T) {
 		},
 		"no tenants": {{"", nil, "", nil}},
 	})
+}
+
+func TestTenantListIdentityApprovals(t *testing.T) {
+	A, B := wants("A", "1", "", "x"), wants("B", "2", "", "x")
+	broken := func(c *tenantClaim) { c.valid = false }
+	admin := func(c *tenantClaim) { c.tenant.Spec.AllowedIdentities[0].Kind = "admin" }
+	type step struct {
+		approved string
+		claims   []tenantClaim
+		want     string
+		says     map[string]string
+	}
+	for name, steps := range map[string][]step{
+		"none is listed without one": {
+			{"x@A", []tenantClaim{wants("A", "1", "", "x", "y")}, "1=1[x]", map[string]string{"A": `CN "y" is not approved`}},
+			{"x@A y@A", []tenantClaim{wants("A", "1", "", "x", "y")}, "1=1[x y]", map[string]string{"A": ""}},
+		},
+		"one that nobody asks for gives nothing": {
+			{"y@A x@B x@C", []tenantClaim{A}, "1=1[]", map[string]string{"A": `CN "x" is not approved`}},
+		},
+		"who has none does not stand in the way": {
+			{"x@B", []tenantClaim{A, B}, "1=1[] 2=2[x]", map[string]string{"A": `CN "x" belongs to KVCacheTenant "B"`, "B": ""}},
+		},
+		"one that is withdrawn ends, and the data stays": {
+			{"x@A", []tenantClaim{A}, "1=1[x]", nil},
+			{"", []tenantClaim{A}, "1=1[]", map[string]string{"A": `CN "x" is not approved`}},
+		},
+		// Or a tenant could keep an identity by breaking its own spec.
+		"also from a tenant whose spec is not valid": {
+			{"x@A", []tenantClaim{A}, "1=1[x]", nil},
+			{"x@A", []tenantClaim{A.with(broken)}, "1=1[x]", nil},
+			{"", []tenantClaim{A.with(broken)}, "1=1[]", nil},
+		},
+		"the owner keeps it when another one is approved as well": {
+			{"x@A", []tenantClaim{A, B}, "1=1[x] 2=2[]", nil},
+			{"x@A x@B", []tenantClaim{A, B}, "1=1[x] 2=2[]", map[string]string{"A": "", "B": `belongs to KVCacheTenant "A"`}},
+			{"x@B", []tenantClaim{A, B}, "1=1[] 2=2[x]", map[string]string{"A": `belongs to KVCacheTenant "B"`, "B": ""}},
+		},
+		"two at once": {
+			{"x@A x@B", []tenantClaim{A, B}, "1=1[] 2=2[]", map[string]string{"A": `is also claimed by KVCacheTenant "B"`, "B": `"A"`}},
+		},
+		"it is for all of the entry": {
+			{"s://d/x@A x@A s://d/x+y@A", []tenantClaim{wants("A", "1", "", "s://d/x+x")}, "1=1[]", map[string]string{"A": "is not approved"}},
+			{"s://d/x+x@A", []tenantClaim{wants("A", "1", "", "s://d/x")}, "1=1[]", map[string]string{"A": "is not approved"}},
+			{"x@A", []tenantClaim{A.with(admin)}, "1=1[]", map[string]string{"A": "is not approved"}},
+		},
+		"a new tenant of the same name is another one": {
+			{"x@A", []tenantClaim{A}, "1=1[x]", nil},
+			{"x@A", []tenantClaim{wants("A2", "4", "", "x")}, "4=4[] | 1<A/2", map[string]string{"A2": "is not approved"}},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var list tenantList
+			for i, s := range steps {
+				versions, outcome := settle(t, list, approving("1:A 2:B 4:A2").letting(s.approved), s.claims...)
+				if list = last(list, versions); show(list) != s.want {
+					t.Errorf("step %d: %q, want %q", i, show(list), s.want)
+				}
+				for uid, says := range s.says {
+					got := outcome[types.UID(uid)].problems()
+					if (says == "") != (got == "") || !strings.Contains(got, says) {
+						t.Errorf("step %d: %s is told %q, want %q", i, uid, got, says)
+					}
+				}
+			}
+		})
+	}
+	// "tenant" is what an entry without a kind means.
+	rules := approving("1:A").letting("x@A")
+	rules.identities[0].Kind = "tenant"
+	if versions, _ := settle(t, tenantList{}, rules, A); show(last(tenantList{}, versions)) != "1=1[x]" {
+		t.Errorf("%v", versions)
+	}
 }
 
 func TestTenantListData(t *testing.T) {
@@ -263,7 +363,7 @@ func TestTenantListData(t *testing.T) {
 func TestApprovalsAreForOneRecord(t *testing.T) {
 	A := wants("A", "1", "acme", "x")
 	for record, want := range map[string]string{"R": "1=acme[x]", "R2": "", "": ""} {
-		rules := approving("acme:A")
+		rules := approving("acme:A").letting("x@A")
 		rules.record = record
 		versions, outcome := settle(t, tenantList{}, rules, A)
 		if got := show(last(tenantList{}, versions)); got != want {
@@ -274,7 +374,7 @@ func TestApprovalsAreForOneRecord(t *testing.T) {
 		}
 	}
 	// Not even two empty ones.
-	rules := tenantDataRules{approvals: []kvcachev1alpha1.TenantDataApproval{{DataName: "acme", TenantUID: "A"}}}
+	rules := tenantRules{approvals: []kvcachev1alpha1.TenantDataApproval{{DataName: "acme", TenantUID: "A"}}}
 	if versions, _ := settle(t, tenantList{}, rules, A); show(last(tenantList{}, versions)) != "" {
 		t.Errorf("%v", versions)
 	}
@@ -290,10 +390,22 @@ func last(list tenantList, versions []tenantList) tenantList {
 // Nodes learn of a list at different times. If an identity went from one tenant
 // to another in a single step, it would stand for both.
 func TestAnIdentityMovesThroughAListWithoutIt(t *testing.T) {
-	versions, _ := settle(t, tenantList{}, approving("1:A 2:B"), wants("A", "1", "", "x"), wants("B", "2", "", "y"))
-	versions, _ = settle(t, versions[0], approving(""), wants("A", "1", ""), wants("B", "2", "", "y", "x"))
-	if len(versions) != 2 || show(versions[0]) != "1=1[] 2=2[y]" || show(versions[1]) != "1=1[] 2=2[x y]" {
-		t.Errorf("versions %v", versions)
+	A, B := wants("A", "1", "", "x"), wants("B", "2", "", "y", "x")
+	first, _ := settle(t, tenantList{}, approving("1:A 2:B").letting("x@A y@B"), A, B)
+	for name, then := range map[string]func() []tenantList{
+		"given up": func() []tenantList {
+			versions, _ := settle(t, first[0], approving("").letting("x@A x@B y@B"), wants("A", "1", ""), B)
+			return versions
+		},
+		"withdrawn and approved for the other one at once": func() []tenantList {
+			versions, _ := settle(t, first[0], approving("").letting("x@B y@B"), A, B)
+			return versions
+		},
+	} {
+		v := then()
+		if show(first[0]) != "1=1[x] 2=2[y]" || len(v) != 2 || show(v[0]) != "1=1[] 2=2[y]" || show(v[1]) != "1=1[] 2=2[x y]" {
+			t.Errorf("%s: %v, then %v", name, first, v)
+		}
 	}
 }
 
@@ -325,7 +437,11 @@ func TestTenantListAlwaysHolds(t *testing.T) {
 					approvals = append(approvals, fmt.Sprintf("%s:u%d<%s/%d", x.Data, 1+rnd.Intn(born), x.UID, x.Since-int64(rnd.Intn(4)/3)))
 				}
 			}
-			rules := approving(strings.Join(approvals, " "))
+			var identities []string
+			for n := rnd.Intn(20); n > 0; n-- {
+				identities = append(identities, fmt.Sprintf("%s@u%d", pick("x", "y", "z"), 1+rnd.Intn(born)))
+			}
+			rules := approving(strings.Join(approvals, " ")).letting(strings.Join(identities, " "))
 			for range [maxListSteps]int{} {
 				shuffled := append([]tenantClaim{}, claims...)
 				rnd.Shuffle(len(shuffled), func(i, j int) { shuffled[i], shuffled[j] = shuffled[j], shuffled[i] })
@@ -334,11 +450,15 @@ func TestTenantListAlwaysHolds(t *testing.T) {
 					t.Fatalf("seed %d: the order decides: %q or %q", seed, show(again), show(next))
 				}
 				checkStep(t, seed, list, next, claims, rules)
-				var others []tenantClaim // without the ones that wait for an approval
+				var others []tenantClaim // without what waits for an approval
 				for _, c := range claims {
-					if o := outcomes[c.tenant.UID]; o.data != "" || o.reason != "NeedsApproval" {
-						others = append(others, c)
+					if o := outcomes[c.tenant.UID]; o.data == "" && o.reason == "NeedsApproval" {
+						continue
 					}
+					others = append(others, c.with(func(c *tenantClaim) {
+						c.tenant.Spec.AllowedIdentities = slices.DeleteFunc(c.tenant.Spec.AllowedIdentities,
+							func(i kvcachev1alpha1.TenantIdentity) bool { return !isApproved(rules, c.tenant.UID, i.CN) })
+					}))
 				}
 				if without, _ := nextTenantList(list, others, rules); show(without) != show(next) {
 					t.Fatalf("seed %d: without an approval, but not without effect: %q or %q", seed, show(without), show(next))
@@ -353,7 +473,13 @@ func TestTenantListAlwaysHolds(t *testing.T) {
 	}
 }
 
-func checkStep(t *testing.T, seed int64, before, after tenantList, claims []tenantClaim, rules tenantDataRules) {
+func isApproved(rules tenantRules, uid types.UID, cn string) bool {
+	return slices.ContainsFunc(rules.identities, func(a kvcachev1alpha1.TenantIdentityApproval) bool {
+		return a.TenantUID == uid && a.CN == cn
+	})
+}
+
+func checkStep(t *testing.T, seed int64, before, after tenantList, claims []tenantClaim, rules tenantRules) {
 	t.Helper()
 	type owners struct {
 		ids, data, keys, retired map[string]types.UID
@@ -392,6 +518,9 @@ func checkStep(t *testing.T, seed int64, before, after tenantList, claims []tena
 			sortedClaims(claims), rules)
 	}
 	for k, uid := range a.keys {
+		if !isApproved(rules, uid, strings.TrimPrefix(k, "CN ")) {
+			fail(k + " is listed without an approval")
+		}
 		if was, ok := b.keys[k]; ok && was != uid {
 			fail(k + " moved in one step")
 		}
@@ -438,6 +567,7 @@ func checkStep(t *testing.T, seed int64, before, after tenantList, claims []tena
 			for _, w := range c.tenant.Spec.AllowedIdentities {
 				keep = keep || w.CN == i.CN
 			}
+			keep = keep && isApproved(rules, x.UID, i.CN)
 			if keep != (a.keys["CN "+i.CN] == x.UID) {
 				fail(string(x.UID) + " and " + i.CN)
 			}

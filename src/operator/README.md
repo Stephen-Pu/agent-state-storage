@@ -73,9 +73,9 @@ spec:
 Without `dataName`, a new tenant asks for data with its `tenantID` as the name.
 Taking the field out again changes nothing.
 
-**A tenant asks for data. Whoever manages the `KVCacheCluster` approves it there.**
-Until then `DataBound` is `False` with the reason `NeedsApproval`, and its message has
-the entry to add:
+**A tenant asks. Whoever manages the `KVCacheCluster` approves it there.** Until then
+`DataBound` or `IdentitiesPublished` is `False` with the reason `NeedsApproval`, and the
+message has what to add:
 
 ```yaml
 kind: KVCacheCluster
@@ -87,34 +87,39 @@ spec:
         fromTenantUID: 93c1…    # the earlier owner, if the operator knows one,
         freeSince: 12           # and the version of the list since which it does not have the data
         recordID: 7ad2…         # metadata.uid of the ConfigMap <cluster>-tenants
+  tenantIdentities:
+    - tenantUID: 0f6b…
+      cn: acme                  # the entry of allowedIdentities, all of it
 ```
+
+| | `tenantData.approvals` | `tenantIdentities` |
+|---|---|---|
+| Says | who gets this data | who may act for this tenant |
+| Counts | once, when the ConfigMap gets the new owner | for as long as it is there |
+| Taking it out later | takes nothing away; change the `dataName` of the tenant or delete it | takes the identity off the list, also if the spec of the tenant is not valid |
 
 - **Find out whose data it is before you approve.** The operator knows the tenants of
   its record, not who has stored something on the nodes. They take data under any name,
   so this is also needed in a new cluster and for data that is called like a `tenantID`.
-- **All values must match, and an approval counts once,** when the ConfigMap gets the
-  new owner. The operator reads the approvals again right before it writes. Taking one
-  out does not stop a write that is already under way, so look at `DataBound` afterwards.
-  Later it takes nothing away; to do that, change the `dataName` of the tenant or delete it.
-- **An approval takes no data from a tenant that has it.** A tenant that waits for one
-  does not stand in the way of others.
+- **All values must match.** An identity with a `spiffeID` and a `cn` lets in a
+  certificate that has either of them. One with a `cn` also lets in a certificate with
+  that name and a SPIFFE ID that is not listed.
+- **The operator reads the approvals again right before it writes.** Taking one out does
+  not stop a write that is already under way, so look at the conditions afterwards.
+- **An approval takes nothing from the tenant that has it,** data or identity. What is
+  not approved does not stand in the way of others.
 - **Keep the two roles apart.** Someone who can change the `KVCacheCluster` or the
   ConfigMap `<cluster>-tenants` can give data to anybody. A right to create
   `KVCacheTenant`s is not enough for that.
-
-**An identity needs no approval yet.** A tenant with data can list one of somebody
-else, and then the tenant that it belongs to cannot list it any more. The list has no
-effect today. If it counted, a client with that identity that names no tenant, which is
-the default of the SDK with mTLS, would read and store in the data of the wrong tenant.
-So the list must not count before identities are approved too.
 
 - **A tenant ID, a name of data and an identity each belong to one tenant.** A later
   `KVCacheTenant` that asks for one of them does not get it, and the first one keeps
   it. If two new ones ask for the same, neither gets it. `DataBound` and
   `IdentitiesPublished` turn `False` and name the other tenant. For an identity, only
   that entry is left out.
-- **To move an identity**, take it out of one tenant and add it to the other. The
-  list passes through a version in which nobody has it.
+- **To move an identity**, add it to the `allowedIdentities` of the other tenant and
+  approve it for that one in place of the first. The list passes through a version in
+  which nobody has it.
 - **A deleted tenant leaves the list at once; its data stays reserved.** A new
   `KVCacheTenant` with the same name, or the same one from a backup, has another
   `metadata.uid` and needs an approval that names the deleted one.

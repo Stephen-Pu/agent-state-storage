@@ -165,6 +165,11 @@ func tenantListConditions(t *kvcachev1alpha1.KVCacheTenant, o tenantOutcome, err
 		}
 		ids.Reason = "IdentityTaken"
 		ids.Message = fmt.Sprintf("%d of %d identities; left out: %s", o.listed, total, strings.Join(left, "; "))
+		if o.unapproved {
+			ids.Reason = "NeedsApproval"
+			ids.Message += fmt.Sprintf(". To approve one, copy its entry of allowedIdentities to spec.tenantIdentities "+
+				"of the KVCacheCluster and add tenantUID: %s", t.UID)
+		}
 	default:
 		ids.Status, ids.Reason, ids.Message = metav1.ConditionTrue, "Published", fmt.Sprintf("%d identities", o.listed)
 	}
@@ -201,7 +206,7 @@ func (r *TenantListReconciler) write(ctx context.Context, cluster *kvcachev1alph
 		}
 	}
 
-	rules := tenantDataRules{record: string(record.UID)}
+	rules := tenantRules{record: string(record.UID), identities: cluster.Spec.TenantIdentities}
 	if cluster.Spec.TenantData != nil {
 		rules.approvals = cluster.Spec.TenantData.Approvals
 	}
@@ -273,7 +278,8 @@ func (r *TenantListReconciler) checkApprovals(ctx context.Context, cluster *kvca
 		return err
 	}
 	if now.UID != cluster.UID || !now.DeletionTimestamp.IsZero() ||
-		!equality.Semantic.DeepEqual(now.Spec.TenantData, cluster.Spec.TenantData) {
+		!equality.Semantic.DeepEqual(now.Spec.TenantData, cluster.Spec.TenantData) ||
+		!equality.Semantic.DeepEqual(now.Spec.TenantIdentities, cluster.Spec.TenantIdentities) {
 		return errTenantListChanged
 	}
 	return nil
