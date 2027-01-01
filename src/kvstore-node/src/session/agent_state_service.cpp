@@ -57,7 +57,7 @@ Status Internal(const std::string& what, const std::string& err) {
 
 }  // namespace
 
-AgentStateServiceImpl::AgentStateServiceImpl(OrderedLogStore* store, BlobStore* blobs)
+AgentStateServiceImpl::AgentStateServiceImpl(StateStore* store, BlobStore* blobs)
     : store_(store), blobs_(blobs) {}
 
 void AgentStateServiceImpl::EnableCertTenant(const security::MtlsRegistry* registry) {

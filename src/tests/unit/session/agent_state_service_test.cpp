@@ -1,5 +1,6 @@
 // M1 — agentstate.v1 service over a real in-process gRPC server.
 #include "session/agent_state_service.h"
+#include "session/ordered_log_store.h"
 
 #include <sys/stat.h>
 #include <unistd.h>

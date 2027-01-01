@@ -23,6 +23,7 @@
 
 #include "persist/state_wal.h"
 #include "prefix/art_wal.h"
+#include "session/log_format.h"
 #include "session/ordered_log_store.h"
 #include "state_identity.h"
 #include "tier/dram_tier.h"
@@ -73,6 +74,9 @@ namespace {
 
 using kvcache::common::StateIdentity;
 using kvcache::node::persist::StateWal;
+using kvcache::node::session::Check;
+using kvcache::node::session::CommitResult;
+using kvcache::node::session::LogFormat;
 using kvcache::node::session::Mutation;
 using kvcache::node::session::OrderedLogStore;
 using kvcache::node::tier::DramKey;
@@ -136,6 +140,7 @@ struct IndexLog : Log {
 struct Kind {
     const char*                                            name;
     std::function<std::unique_ptr<Log>(const std::string&)> open;
+    long                                                    header = 0;  // bytes before the first record
 };
 
 void PrintTo(const Kind& k, std::ostream* os) { *os << k.name; }
@@ -153,6 +158,13 @@ const Kind kKinds[] = {
          l->s   = OrderedLogStore::Open(p, &l->err);
          return l->s ? std::move(l) : nullptr;
      }},
+    {"OrderedLogStoreV2",
+     [](const std::string& p) -> std::unique_ptr<Log> {
+         auto l = std::make_unique<SessionLog>();
+         l->s   = OrderedLogStore::Open(p, LogFormat::kV2, &l->err);
+         return l->s ? std::move(l) : nullptr;
+     },
+     64},
     {"ArtWal",
      [](const std::string& p) -> std::unique_ptr<Log> {
          auto l = std::make_unique<IndexLog>();
@@ -183,7 +195,7 @@ class LogAppendError : public ::testing::TestWithParam<Kind> {
         std::remove(path_.c_str());
         ASSERT_TRUE(Reopen());
         ASSERT_TRUE(log_->Put(1));
-        record_ = FileSize();
+        record_ = FileSize() - GetParam().header;
     }
     bool Reopen() {
         log_.reset();
@@ -222,7 +234,7 @@ TEST_P(LogAppendError, LaterRecordsSurviveAPartialAppend) {
         EXPECT_TRUE(log_->Has(1));
         EXPECT_FALSE(log_->Has(2));
         EXPECT_TRUE(log_->Has(3));
-        EXPECT_EQ(FileSize(), 2 * record_);
+        EXPECT_EQ(FileSize(), GetParam().header + 2 * record_);
     }
 }
 
@@ -250,6 +262,61 @@ TEST_P(LogAppendError, RefusesAppendsWhenTheRemainsCannotBeCutOff) {
     ASSERT_TRUE(Reopen());
     EXPECT_TRUE(log_->Has(1));
     EXPECT_TRUE(log_->Has(3));
+}
+
+// The caller cannot know whether the change is on the disk, so it must not hear
+// "conflict", which means no. Sent again, the change is made once.
+TEST(OrderedLogAppendError, AfterAFailedWriteTheResultIsUnknown) {
+    const std::string path = "log_append_error_test_unknown.log";
+    Faults full, no_sync;
+    full.space         = 10;
+    no_sync.sync_fails = true;
+    for (const LogFormat format : {LogFormat::kV1, LogFormat::kV2}) {
+        for (const Faults& f : {full, no_sync}) {
+            std::remove(path.c_str());
+            std::string err;
+            auto s = OrderedLogStore::Open(path, format, &err);
+            ASSERT_NE(s, nullptr) << err;
+            const std::vector<Check>    absent{{Check::kAbsent, "a", ""}};
+            const std::vector<Mutation> put{{Mutation::kPut, "a", "1"}};
+            g_faults     = f;
+            const auto r = s->Commit(absent, put, &err);
+            g_faults     = {};
+            EXPECT_EQ(r, CommitResult::kUnknown);
+            EXPECT_FALSE(err.empty());
+            EXPECT_FALSE(s->Get("a").has_value());
+            EXPECT_EQ(s->Commit(absent, put, &err), CommitResult::kDone) << err;
+            EXPECT_EQ(s->Commit(absent, put, &err), CommitResult::kConflict);
+            s.reset();
+            s = OrderedLogStore::Open(path, format, &err);
+            ASSERT_NE(s, nullptr) << err;
+            EXPECT_EQ(s->Get("a").value_or("?"), "1");
+        }
+    }
+    std::remove(path.c_str());
+}
+
+// The header is written before the log gets its name. So what a failure leaves is no log
+// that the next start would take for a damaged one.
+TEST(OrderedLogAppendError, ANewLogThatCannotBeWrittenIsNoLog) {
+    const std::string path = "log_append_error_test_new.log";
+    Faults full, no_sync;
+    full.space         = 10;
+    no_sync.sync_fails = true;
+    for (const Faults& f : {full, no_sync}) {
+        std::remove(path.c_str());
+        std::string err;
+        g_faults     = f;
+        const auto s = OrderedLogStore::Open(path, LogFormat::kV2, &err);
+        g_faults     = {};
+        EXPECT_EQ(s, nullptr);
+        EXPECT_FALSE(err.empty());
+        struct stat st {};
+        EXPECT_NE(::stat(path.c_str(), &st), 0);
+        EXPECT_NE(::stat((path + ".compact").c_str(), &st), 0) << "a file is left";
+        EXPECT_NE(OrderedLogStore::Open(path, LogFormat::kV2, &err), nullptr) << err;
+    }
+    std::remove(path.c_str());
 }
 
 // A checkpoint empties the index log, damaged record included, so the log

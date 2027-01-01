@@ -21,6 +21,8 @@ namespace kvcache::node::session {
 
 namespace {
 
+constexpr char kNewSuffix[] = ".compact";
+
 bool WriteAll(int fd, const char* p, std::size_t n, std::string* err) {
     while (n > 0) {
         const ssize_t w = ::write(fd, p, n);
@@ -41,15 +43,79 @@ bool IsFileAt(int fd, const std::string& path) {
            a.st_ino == b.st_ino;
 }
 
+// Opens the file that is to take the place of the log at `path`, empty and locked, so that no
+// other process can claim it in between. -1 with *err set if that fails.
+int OpenNewFile(const std::string& path, std::string* err) {
+    const std::string tmp = path + kNewSuffix;
+    const int fd = ::open(tmp.c_str(), O_RDWR | O_CREAT, 0600);
+    if (fd < 0) {
+        if (err) *err = "open " + tmp + ": " + std::strerror(errno);
+        return -1;
+    }
+    if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        if (err) {
+            *err = errno == EWOULDBLOCK ? path + " is in use by another process"
+                                        : "flock " + tmp + ": " + std::strerror(errno);
+        }
+        ::close(fd);
+        return -1;
+    }
+    if (IsFileAt(fd, tmp) && ::ftruncate(fd, 0) != 0) {
+        if (err) *err = "ftruncate " + tmp + ": " + std::strerror(errno);
+        ::close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+// Makes the file of OpenNewFile durable and gives it the name of the log.
+bool PutInPlace(int fd, const std::string& path, std::string* err) {
+    if (::fsync(fd) != 0) {
+        if (err) *err = std::string("fsync: ") + std::strerror(errno);
+        return false;
+    }
+    if (::rename((path + kNewSuffix).c_str(), path.c_str()) != 0) {
+        if (err) *err = std::string("rename: ") + std::strerror(errno);
+        return false;
+    }
+    return true;
+}
+
+// Creates a log with a header and nothing else, unless another process is faster. It gets
+// its name when the header is on the disk, so a log without one is always damage.
+bool CreateV2(const std::string& path, std::string* err) {
+    const int fd = OpenNewFile(path, err);
+    if (fd < 0) return false;
+    // If the other one had this same file, it is the log by now. If it had an earlier one, that
+    // is the log, and ours must not replace it. We have the lock of the file with the
+    // temporary name, so no one else can make a log from here on.
+    struct stat st {};
+    const bool ours = IsFileAt(fd, path + kNewSuffix);
+    bool ok = true;
+    if (ours && ::stat(path.c_str(), &st) != 0) {
+        const std::string header = EncodeFileHeader(LogHeader{});
+        ok = WriteAll(fd, header.data(), header.size(), err) && PutInPlace(fd, path, err);
+        if (ok) {
+            ::close(fd);
+            return true;
+        }
+    }
+    if (ours) ::unlink((path + kNewSuffix).c_str());
+    ::close(fd);
+    return ok;
+}
+
 bool PrefixMatches(const std::string& key, const std::string& prefix) {
     return key.size() >= prefix.size() && key.compare(0, prefix.size(), prefix) == 0;
 }
 
 }  // namespace
 
-std::unique_ptr<OrderedLogStore> OrderedLogStore::Open(const std::string& path, std::string* err,
+std::unique_ptr<OrderedLogStore> OrderedLogStore::Open(const std::string& path, LogFormat format,
+                                                       std::string* err,
                                                        std::size_t compact_min_bytes) {
     std::unique_ptr<OrderedLogStore> s(new OrderedLogStore());
+    s->format_            = format;
     s->compact_min_bytes_ = compact_min_bytes;
     if (path.empty()) return s;
 
@@ -65,7 +131,11 @@ std::unique_ptr<OrderedLogStore> OrderedLogStore::Open(const std::string& path, 
             if (err) *err = path + " was replaced each time it was opened";
             return nullptr;
         }
-        s->fd_ = ::open(path.c_str(), O_RDWR | O_CREAT, 0600);
+        s->fd_ = ::open(path.c_str(), O_RDWR | (format == LogFormat::kV1 ? O_CREAT : 0), 0600);
+        if (s->fd_ < 0 && format != LogFormat::kV1 && errno == ENOENT) {
+            if (!CreateV2(path, err)) return nullptr;
+            continue;
+        }
         if (s->fd_ < 0) {
             if (err) *err = "open " + path + ": " + std::strerror(errno);
             return nullptr;
@@ -87,7 +157,7 @@ std::unique_ptr<OrderedLogStore> OrderedLogStore::Open(const std::string& path, 
     std::vector<uint8_t> buf;
     if (!persist::ReadWholeFile(s->fd_, path, &buf, err)) return nullptr;
 
-    auto log = LogReader::Open(LogFormat::kV1, path, buf, err);
+    auto log = LogReader::Open(format, path, buf, err);
     if (!log) return nullptr;
     std::vector<Mutation> batch;
     LogReader::Next next;
@@ -105,7 +175,9 @@ std::unique_ptr<OrderedLogStore> OrderedLogStore::Open(const std::string& path, 
         }
         ::fsync(s->fd_);
     }
-    s->log_bytes_ = off;
+    s->log_bytes_   = off;
+    s->header_      = log->header();
+    s->next_number_ = log->next_number();
     if (::lseek(s->fd_, static_cast<off_t>(off), SEEK_SET) < 0) {
         if (err) *err = std::string("lseek: ") + std::strerror(errno);
         return nullptr;
@@ -137,9 +209,10 @@ void OrderedLogStore::ApplyToMapLocked(const std::vector<Mutation>& batch) {
 
 bool OrderedLogStore::AppendLocked(const std::vector<Mutation>& batch, std::string* err) {
     if (fd_ < 0) return true;
-    const std::string rec = EncodeBatch(LogFormat::kV1, 0, batch, log_bytes_);
+    const std::string rec = EncodeBatch(format_, next_number_, batch, log_bytes_);
     if (!persist::AppendRecord(fd_, rec.data(), rec.size(), ::fsync, &broken_, err)) return false;
     log_bytes_ += rec.size();
+    ++next_number_;
     return true;
 }
 
@@ -149,28 +222,22 @@ bool OrderedLogStore::MaybeCompactLocked(std::string* err) {
 
     const auto dir = persist::Directory::Of(path_);
     if (!dir.IsOpen(err)) return false;
-    const std::string tmp = path_ + ".compact";
-    const int tfd = ::open(tmp.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
-    if (tfd < 0) {
-        if (err) *err = "open " + tmp + ": " + std::strerror(errno);
-        return false;
-    }
-    // Lock the new file before it takes the log's name, so no other process
-    // can claim it between the rename and our switch to it.
-    if (::flock(tfd, LOCK_EX | LOCK_NB) != 0) {
-        if (err) *err = std::string("flock: ") + std::strerror(errno);
-        ::close(tfd);
-        ::unlink(tmp.c_str());
-        return false;
-    }
+    const int tfd = OpenNewFile(path_, err);
+    if (tfd < 0) return false;
     std::size_t written = 0;
     bool ok = true;
+    const auto write = [&](const std::string& bytes) {
+        ok = ok && WriteAll(tfd, bytes.data(), bytes.size(), err);
+        written += bytes.size();
+    };
+    LogHeader header = header_;
+    ++header.epoch;
+    uint64_t number = 1;
+    if (format_ == LogFormat::kV2) write(EncodeFileHeader(header));
     std::vector<Mutation> chunk;
     std::size_t chunk_bytes = 0;
     auto flush = [&]() {
-        const std::string rec = EncodeBatch(LogFormat::kV1, 0, chunk, written);
-        ok = ok && WriteAll(tfd, rec.data(), rec.size(), err);
-        written += rec.size();
+        write(EncodeBatch(format_, number++, chunk, written));
         chunk.clear();
         chunk_bytes = 0;
     };
@@ -183,24 +250,18 @@ bool OrderedLogStore::MaybeCompactLocked(std::string* err) {
     // An empty record at the end. A bad last record can be an append that did
     // not finish; this way none of the records above is ever the last.
     flush();
-    if (ok && ::fsync(tfd) != 0) {
-        if (err) *err = std::string("fsync: ") + std::strerror(errno);
-        ok = false;
-    }
-    if (ok && ::rename(tmp.c_str(), path_.c_str()) != 0) {
-        if (err) *err = std::string("rename: ") + std::strerror(errno);
-        ok = false;
-    }
-    if (!ok) {
+    if (!ok || !PutInPlace(tfd, path_, err)) {
+        ::unlink((path_ + kNewSuffix).c_str());
         ::close(tfd);
-        ::unlink(tmp.c_str());
         return false;
     }
     // Keep appending through the compacted file's own descriptor: no reopen
     // that could fail and leave us writing to the unlinked old log.
     ::close(fd_);
-    fd_        = tfd;
-    log_bytes_ = written;
+    fd_          = tfd;
+    log_bytes_   = written;
+    header_      = header;
+    next_number_ = number;
     ::lseek(fd_, static_cast<off_t>(log_bytes_), SEEK_SET);
     // A crash may now bring the old log back. It has everything acknowledged so
     // far, but would not have what we append from here on.
@@ -214,15 +275,42 @@ bool OrderedLogStore::MaybeCompactLocked(std::string* err) {
     return true;
 }
 
-bool OrderedLogStore::Apply(const std::vector<Mutation>& batch, std::string* err) {
+// Where the keys with this prefix end. A walk over them would take longer for each one.
+OrderedLogStore::Map::const_iterator OrderedLogStore::EndOfPrefix(const std::string& prefix) const {
+    std::string after = prefix;
+    while (!after.empty() && after.back() == '\xff') after.pop_back();
+    if (after.empty()) return map_.end();
+    after.back() = static_cast<char>(static_cast<unsigned char>(after.back()) + 1);
+    return map_.lower_bound(after);
+}
+
+bool OrderedLogStore::HoldsLocked(const Check& c) const {
+    const auto it = map_.lower_bound(c.key);
+    switch (c.kind) {
+        case Check::kAbsent: return it == map_.end() || it->first != c.key;
+        case Check::kEquals: return it != map_.end() && it->first == c.key && it->second == c.value;
+        case Check::kNoneUnder: return it == map_.end() || !PrefixMatches(it->first, c.key);
+    }
+    return false;
+}
+
+bool OrderedLogStore::CommitLocked(const std::vector<Mutation>& batch, std::string* err) {
     if (batch.empty()) return true;
-    std::lock_guard<std::mutex> lk(mu_);
     if (!AppendLocked(batch, err)) return false;
     ApplyToMapLocked(batch);
     // A failed compaction leaves the longer but valid log in place.
     std::string cerr;
     MaybeCompactLocked(&cerr);
     return true;
+}
+
+CommitResult OrderedLogStore::Commit(const std::vector<Check>& checks, const std::vector<Mutation>& batch,
+                                     std::string* err) {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& c : checks) {
+        if (!HoldsLocked(c)) return CommitResult::kConflict;
+    }
+    return CommitLocked(batch, err) ? CommitResult::kDone : CommitResult::kUnknown;
 }
 
 std::optional<std::string> OrderedLogStore::Get(const std::string& key) const {
@@ -237,7 +325,7 @@ std::vector<KV> OrderedLogStore::Scan(const ScanOptions& o, bool* has_more) cons
     std::vector<KV> out;
     bool more         = false;
     std::size_t bytes = 0;
-    auto take = [&](const std::map<std::string, std::string>::const_iterator& it) {
+    auto take = [&](const Map::const_iterator& it) {
         const std::size_t n = it->first.size() + it->second.size();
         if ((o.limit != 0 && out.size() >= o.limit) ||
             (o.max_bytes != 0 && !out.empty() && bytes + n > o.max_bytes)) {
@@ -258,8 +346,7 @@ std::vector<KV> OrderedLogStore::Scan(const ScanOptions& o, bool* has_more) cons
         }
     } else {
         // Position just past the last candidate, then walk down.
-        auto it = map_.lower_bound(o.prefix);
-        while (it != map_.end() && PrefixMatches(it->first, o.prefix)) ++it;
+        auto it = EndOfPrefix(o.prefix);
         if (!o.end_before.empty()) {
             // Use whichever bound is lower in key order (end() is highest).
             auto eb = map_.lower_bound(o.end_before);
@@ -283,12 +370,7 @@ std::size_t OrderedLogStore::DeletePrefix(const std::string& prefix, std::string
          ++it) {
         batch.push_back({Mutation::kDel, it->first, {}});
     }
-    if (batch.empty()) return 0;
-    if (!AppendLocked(batch, err)) return 0;
-    ApplyToMapLocked(batch);
-    std::string cerr;
-    MaybeCompactLocked(&cerr);
-    return batch.size();
+    return CommitLocked(batch, err) ? batch.size() : 0;
 }
 
 std::size_t OrderedLogStore::LiveBytes() const {

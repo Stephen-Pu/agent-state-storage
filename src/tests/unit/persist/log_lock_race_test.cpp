@@ -5,8 +5,10 @@
 //
 // This binary replaces flock() to act at that moment.
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <gtest/gtest.h>
 #include <cstdio>
@@ -15,6 +17,7 @@
 #include <string>
 #include <utility>
 
+#include "session/log_format.h"
 #include "session/ordered_log_store.h"
 
 namespace {
@@ -29,10 +32,11 @@ extern "C" int flock(int fd, int op) {
 
 namespace {
 
+using kvcache::node::session::LogFormat;
 using kvcache::node::session::Mutation;
 using kvcache::node::session::OrderedLogStore;
 
-class LogLockRace : public ::testing::Test {
+class LogLockRace : public ::testing::TestWithParam<LogFormat> {
    protected:
     void SetUp() override {
         std::remove(path_.c_str());
@@ -46,7 +50,7 @@ class LogLockRace : public ::testing::Test {
     }
     std::unique_ptr<OrderedLogStore> Open(std::size_t compact_min_bytes = 1u << 20) {
         err_.clear();
-        return OrderedLogStore::Open(path_, &err_, compact_min_bytes);
+        return OrderedLogStore::Open(path_, GetParam(), &err_, compact_min_bytes);
     }
     ino_t File() {
         struct stat st {};
@@ -68,19 +72,19 @@ class LogLockRace : public ::testing::Test {
 
     // Tests run at the same time, each in its own process.
     const std::string path_ =
-        std::string("log_lock_race_test_") +
-        ::testing::UnitTest::GetInstance()->current_test_info()->name() + ".log";
+        std::string("log_lock_race_test_") + (GetParam() == LogFormat::kV2 ? "v2_" : "v1_") +
+        std::to_string(::getpid()) + ".log";
     std::unique_ptr<OrderedLogStore> first_;
     std::string                      err_, last_;
 };
 
-TEST_F(LogLockRace, CompactedLogStaysWithItsOwner) {
+TEST_P(LogLockRace, CompactedLogStaysWithItsOwner) {
     g_before_lock = [&] { Compact(); };
     EXPECT_EQ(Open(), nullptr);
     EXPECT_NE(err_.find("in use by another process"), std::string::npos) << err_;
 }
 
-TEST_F(LogLockRace, NewFileIsReadAfterTheOwnerHasLeft) {
+TEST_P(LogLockRace, NewFileIsReadAfterTheOwnerHasLeft) {
     g_before_lock = [&] {
         Compact();
         first_.reset();
@@ -95,7 +99,7 @@ TEST_F(LogLockRace, NewFileIsReadAfterTheOwnerHasLeft) {
     EXPECT_EQ(third->Get("n").value_or("?"), "second");
 }
 
-TEST_F(LogLockRace, DeletedLogIsNotUsed) {
+TEST_P(LogLockRace, DeletedLogIsNotUsed) {
     g_before_lock = [&] {
         first_.reset();
         std::remove(path_.c_str());
@@ -109,7 +113,7 @@ TEST_F(LogLockRace, DeletedLogIsNotUsed) {
     EXPECT_EQ(third->Get("n").value_or("?"), "second");
 }
 
-TEST_F(LogLockRace, LogThatIsReplacedEveryTimeIsNotOpened) {
+TEST_P(LogLockRace, LogThatIsReplacedEveryTimeIsNotOpened) {
     first_.reset();
     int tries = 0;
     std::function<void()> replace = [&] {
@@ -122,5 +126,53 @@ TEST_F(LogLockRace, LogThatIsReplacedEveryTimeIsNotOpened) {
     EXPECT_EQ(Open(), nullptr);
     EXPECT_NE(err_.find("replaced"), std::string::npos) << err_;
 }
+
+// Two nodes start with an empty directory. Neither may take the place of what the other
+// has acknowledged.
+TEST_P(LogLockRace, ANewLogIsNotPutInPlaceOfAnother) {
+    for (const bool first_leaves : {false, true}) {
+        SCOPED_TRACE(first_leaves);
+        first_.reset();
+        std::remove(path_.c_str());
+        g_before_lock = [&] {
+            first_ = Open();
+            ASSERT_NE(first_, nullptr) << err_;
+            ASSERT_TRUE(first_->Apply({{Mutation::kPut, "n", "first"}}, &err_)) << err_;
+            if (first_leaves) first_.reset();
+        };
+        auto second = Open();
+        if (!first_leaves) {
+            EXPECT_EQ(second, nullptr);
+            EXPECT_NE(err_.find("in use by another process"), std::string::npos) << err_;
+            first_.reset();
+            second = Open();
+        }
+        ASSERT_NE(second, nullptr) << err_;
+        EXPECT_EQ(second->Get("n").value_or("?"), "first");
+        struct stat st {};
+        EXPECT_NE(::stat((path_ + ".compact").c_str(), &st), 0) << "a file is left";
+    }
+}
+
+// The same, but the other node is not done yet.
+TEST_P(LogLockRace, ALogThatIsBeingCreatedIsLeftAlone) {
+    if (GetParam() == LogFormat::kV1) GTEST_SKIP() << "has no header to write first";
+    first_.reset();
+    std::remove(path_.c_str());
+    const std::string tmp = path_ + ".compact";
+    const int fd = ::open(tmp.c_str(), O_RDWR | O_CREAT, 0600);
+    ASSERT_EQ(::flock(fd, LOCK_EX | LOCK_NB), 0);
+    ASSERT_EQ(::write(fd, "half", 4), 4);
+    EXPECT_EQ(Open(), nullptr);
+    EXPECT_NE(err_.find("in use by another process"), std::string::npos) << err_;
+    struct stat st {};
+    ASSERT_EQ(::stat(tmp.c_str(), &st), 0);
+    EXPECT_EQ(st.st_size, 4);
+    ::close(fd);  // it crashed, so the next one starts again
+    EXPECT_NE(Open(), nullptr) << err_;
+}
+
+INSTANTIATE_TEST_SUITE_P(Formats, LogLockRace, ::testing::Values(LogFormat::kV1, LogFormat::kV2),
+                         [](const auto& i) { return std::string(i.param == LogFormat::kV1 ? "V1" : "V2"); });
 
 }  // namespace
