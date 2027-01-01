@@ -33,6 +33,8 @@ namespace asv1 = ::agentstate::v1;
 using kvcache::node::grpc_server::GrpcServer;
 using kvcache::node::session::AgentStateServiceImpl;
 using kvcache::node::session::BlobStore;
+using kvcache::node::session::CommitResult;
+using kvcache::node::session::LogFormat;
 using kvcache::node::session::OrderedLogStore;
 
 namespace {
@@ -42,7 +44,7 @@ class AgentStateServiceTest : public ::testing::Test {
     void SetUp() override {
         std::string err;
         store_ = OrderedLogStore::Open("", &err);
-        blobs_ = BlobStore::Open("", &err);
+        blobs_ = BlobStore::Open("", LogFormat::kV1, &err);
         ASSERT_TRUE(store_ && blobs_) << err;
         svc_ = std::make_unique<AgentStateServiceImpl>(store_.get(), blobs_.get());
         ::grpc::ServerBuilder b;
@@ -451,7 +453,7 @@ TEST(AgentStateServiceDisk, FailedBlobDeleteOrStatIsAnError) {
                              ("agent_state_disk_" + std::to_string(::getpid()))).string();
     std::string err;
     auto store = OrderedLogStore::Open("", &err);
-    auto blobs = BlobStore::Open(dir, &err);
+    auto blobs = BlobStore::Open(dir, LogFormat::kV1, &err);
     ASSERT_NE(blobs, nullptr) << err;
     AgentStateServiceImpl svc(store.get(), blobs.get());
     ::grpc::ServerBuilder b;
@@ -484,14 +486,14 @@ TEST(AgentStateServiceDisk, FailedBlobDeleteOrStatIsAnError) {
         return st;
     };
 
-    auto w = blobs->Create("t", "n", &err);
-    ASSERT_TRUE(w && w->Write("x", 1, &err) && w->Commit(&err)) << err;
+    auto w = blobs->Create("t", "n", "", {}, &err);
+    ASSERT_TRUE(w && w->Write("x", 1, &err) && w->Commit(&err) == CommitResult::kDone) << err;
     bool there = false;
-    ::chmod(dir.c_str(), 0500);
+    ::chmod((dir + "/blobs").c_str(), 0500);
     EXPECT_EQ(remove(&there).error_code(), ::grpc::StatusCode::INTERNAL);
-    ::chmod(dir.c_str(), 0600);
+    ::chmod((dir + "/blobs").c_str(), 0600);
     EXPECT_EQ(stat(&there).error_code(), ::grpc::StatusCode::INTERNAL);
-    ::chmod(dir.c_str(), 0700);
+    ::chmod((dir + "/blobs").c_str(), 0700);
     EXPECT_TRUE(stat(&there).ok());
     EXPECT_TRUE(there);
     EXPECT_TRUE(remove(&there).ok());
@@ -528,7 +530,7 @@ TEST(AgentStateServiceTls, TlsTenantComesFromCertificate) {
 
     std::string err;
     auto store = OrderedLogStore::Open("", &err);
-    auto blobs = BlobStore::Open("", &err);
+    auto blobs = BlobStore::Open("", LogFormat::kV1, &err);
     AgentStateServiceImpl svc(store.get(), blobs.get());
     svc.EnableCertTenant(nullptr);
     kvcache::node::security::MtlsRegistry  list;
@@ -609,7 +611,7 @@ struct OnlyListedTls : ::testing::Test {
         ASSERT_TRUE(ca.Make("acme", "acme"));
         std::string err;
         store = OrderedLogStore::Open("", &err);
-        blobs = BlobStore::Open(ca.Path("blobs"), &err);
+        blobs = BlobStore::Open(ca.Path("state"), LogFormat::kV1, &err);
         ASSERT_TRUE(store && blobs) << err;
         svc = std::make_unique<AgentStateServiceImpl>(store.get(), blobs.get());
         svc->EnableCertTenant(nullptr);
@@ -654,7 +656,7 @@ struct OnlyListedTls : ::testing::Test {
         const auto files = [&] {
             std::error_code ec;
             int             n = 0;
-            for (std::filesystem::recursive_directory_iterator it(ca.Path("blobs"), ec), end; !ec && it != end; it.increment(ec)) {
+            for (std::filesystem::recursive_directory_iterator it(ca.Path("state"), ec), end; !ec && it != end; it.increment(ec)) {
                 n += it->is_regular_file(ec);
             }
             return n;
@@ -752,11 +754,11 @@ TEST_F(OnlyListedTls, AnUploadIsLookedAtAgainBeforeItCounts) {
 TEST_F(OnlyListedTls, ADownloadEndsWithTheIdentity) {
     List("acme-data");
     std::string err;
-    auto        w = blobs->Create("acme-data", "b", &err);
+    auto        w = blobs->Create("acme-data", "b", "", {}, &err);
     ASSERT_TRUE(w) << err;
     const std::string mib(1 << 20, 'x');
     for (int i = 0; i < 64; ++i) ASSERT_TRUE(w->Write(mib.data(), mib.size(), &err)) << err;
-    ASSERT_TRUE(w->Commit(&err)) << err;
+    ASSERT_EQ(w->Commit(&err), CommitResult::kDone) << err;
 
     ::grpc::ClientContext ctx;
     asv1::GetBlobRequest  req;
@@ -784,7 +786,7 @@ TEST(AgentStateServiceWiring, TwoServicesShareOnePort) {
 
     std::string err;
     auto store = OrderedLogStore::Open("", &err);
-    auto blobs = BlobStore::Open("", &err);
+    auto blobs = BlobStore::Open("", LogFormat::kV1, &err);
     AgentStateServiceImpl agent_state(store.get(), blobs.get());
 
     GrpcServer::Options o;

@@ -27,6 +27,9 @@ set(NODE_PERSIST_SRCS
     ${KVCACHE_NODE_SRC}/persist/state_wal.cpp
 )
 
+set(NODE_SESSION_BLOB_SRCS
+    ${KVCACHE_NODE_SRC}/session/blob_format.cpp
+    ${KVCACHE_NODE_SRC}/session/blob_store.cpp)
 set(NODE_SESSION_LOG_SRCS
     ${KVCACHE_NODE_SRC}/session/log_format.cpp
     ${KVCACHE_NODE_SRC}/session/ordered_log_store.cpp
@@ -136,7 +139,7 @@ target_link_libraries(test_log_append_error PRIVATE ${CMAKE_DL_LIBS})
 kvcache_add_test(test_dir_sync_error   persist/dir_sync_error_test.cpp
                  ${NODE_PERSIST_SRCS}
                  ${NODE_SESSION_LOG_SRCS}
-                 ${KVCACHE_NODE_SRC}/session/blob_store.cpp)
+                 ${NODE_SESSION_BLOB_SRCS})
 target_link_libraries(test_dir_sync_error PRIVATE ${CMAKE_DL_LIBS})
 kvcache_add_test(test_log_lock_race    persist/log_lock_race_test.cpp
                  ${NODE_SESSION_LOG_SRCS})
@@ -145,7 +148,7 @@ kvcache_add_test(test_log_compaction   persist/log_compaction_test.cpp
                  ${NODE_SESSION_LOG_SRCS})
 target_link_libraries(test_log_compaction PRIVATE ${CMAKE_DL_LIBS})
 kvcache_add_test(test_blob_store       session/blob_store_test.cpp
-                 ${KVCACHE_NODE_SRC}/session/blob_store.cpp)
+                 ${NODE_SESSION_BLOB_SRCS})
 kvcache_add_test(test_rocksdb_store    meta/rocksdb_store_test.cpp      ${NODE_META_SRCS})
 if(KVCACHE_ENABLE_ROCKSDB)
     target_link_libraries(test_rocksdb_store PRIVATE RocksDB::rocksdb)

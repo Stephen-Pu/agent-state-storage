@@ -423,7 +423,7 @@ TEST_F(OnlyListedKv, NoCallIsLeftOut) {
     ListAll();
     std::string err;
     auto        store = kvcache::node::session::OrderedLogStore::Open("", &err);
-    auto        blobs = kvcache::node::session::BlobStore::Open("", &err);
+    auto        blobs = kvcache::node::session::BlobStore::Open("", kvcache::node::session::LogFormat::kV1, &err);
     ASSERT_TRUE(store && blobs) << err;
     kvcache::node::session::AgentStateServiceImpl sessions(store.get(), blobs.get());
     sessions.EnableCertTenant(nullptr);
