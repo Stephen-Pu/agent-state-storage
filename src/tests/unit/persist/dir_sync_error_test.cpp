@@ -18,6 +18,7 @@
 
 #include "persist/state_wal.h"
 #include "session/blob_store.h"
+#include "session/log_format.h"
 #include "session/ordered_log_store.h"
 
 namespace {
@@ -39,6 +40,7 @@ namespace {
 namespace fs = std::filesystem;
 using kvcache::node::persist::StateWal;
 using kvcache::node::session::BlobStore;
+using kvcache::node::session::LogFormat;
 using kvcache::node::session::Mutation;
 using kvcache::node::session::OrderedLogStore;
 
@@ -49,6 +51,7 @@ class DirSyncError : public ::testing::Test {
                 ("dir_sync_" + std::to_string(::getpid()) + "_" +
                  ::testing::UnitTest::GetInstance()->current_test_info()->name()))
                    .string();
+        std::replace(dir_.begin() + static_cast<std::ptrdiff_t>(dir_.rfind("dir_sync_")), dir_.end(), '/', '_');
         fs::remove_all(dir_);
         fs::create_directories(dir_);
         log_ = dir_ + "/records.log";
@@ -61,7 +64,7 @@ class DirSyncError : public ::testing::Test {
 
     std::unique_ptr<OrderedLogStore> OpenLog() {
         err_.clear();
-        return OrderedLogStore::Open(log_, &err_, /*compact_min_bytes=*/1024);
+        return OrderedLogStore::Open(log_, format_, &err_, /*compact_min_bytes=*/1024);
     }
     bool Put(OrderedLogStore& s, int i) {
         err_.clear();
@@ -102,13 +105,21 @@ class DirSyncError : public ::testing::Test {
     }
 
     std::string dir_, log_, err_;
+    LogFormat   format_ = LogFormat::kV1;
 };
+
+class SessionLogDirSyncError : public DirSyncError, public ::testing::WithParamInterface<LogFormat> {
+   protected:
+    SessionLogDirSyncError() { format_ = GetParam(); }
+};
+INSTANTIATE_TEST_SUITE_P(Formats, SessionLogDirSyncError, ::testing::Values(LogFormat::kV1, LogFormat::kV2),
+                         [](const auto& i) { return std::string(i.param == LogFormat::kV1 ? "V1" : "V2"); });
 
 // Root may open every directory.
 #define SKIP_AS_ROOT() \
     if (::geteuid() == 0) GTEST_SKIP() << "permissions do not stop root"
 
-TEST_F(DirSyncError, NewSessionLogIsNotOpened) {
+TEST_P(SessionLogDirSyncError, NewSessionLogIsNotOpened) {
     g_dir_sync_error = EIO;
     for (int attempt = 0; attempt < 2; ++attempt) {  // the second one finds the file
         EXPECT_EQ(OpenLog(), nullptr);
@@ -132,7 +143,7 @@ TEST_F(DirSyncError, NewStateLogIsNotOpened) {
 }
 
 // The old log can come back, so nothing more may be acknowledged.
-TEST_F(DirSyncError, NoWriteAfterACompactionThatMayBeUndone) {
+TEST_P(SessionLogDirSyncError, NoWriteAfterACompactionThatMayBeUndone) {
     auto s = OpenLog();
     ASSERT_NE(s, nullptr) << err_;
     g_dir_sync_error = EIO;
@@ -150,7 +161,7 @@ TEST_F(DirSyncError, NoWriteAfterACompactionThatMayBeUndone) {
     EXPECT_TRUE(Put(*s, 1002)) << err_;
 }
 
-TEST_F(DirSyncError, NoCompactionWhenTheDirectoryCannotBeOpened) {
+TEST_P(SessionLogDirSyncError, NoCompactionWhenTheDirectoryCannotBeOpened) {
     SKIP_AS_ROOT();
     auto s = OpenLog();
     ASSERT_NE(s, nullptr) << err_;

@@ -27,6 +27,7 @@
 #include "routing/hrw.h"
 #include "security/identity_gate.h"
 #include "session/agent_state_service.h"
+#include "session/ordered_log_store.h"
 
 using ::grpc::StatusCode;
 using kvcache::node::grpc_server::GrpcServer;

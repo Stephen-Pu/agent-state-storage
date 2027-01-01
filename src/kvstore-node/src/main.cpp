@@ -59,6 +59,7 @@
 #include "security/identity_check.h"
 #include "security/identity_gate.h"
 #include "session/agent_state_service.h"
+#include "session/ordered_log_store.h"
 #include "routing/hrw.h"
 #endif
 

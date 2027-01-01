@@ -23,6 +23,7 @@
 
 #include "persist/state_wal.h"
 #include "prefix/art_wal.h"
+#include "session/log_format.h"
 #include "session/ordered_log_store.h"
 #include "state_identity.h"
 #include "tier/dram_tier.h"
@@ -75,6 +76,7 @@ namespace {
 
 using kvcache::common::StateIdentity;
 using kvcache::node::persist::StateWal;
+using kvcache::node::session::LogFormat;
 using kvcache::node::session::Mutation;
 using kvcache::node::session::OrderedLogStore;
 using kvcache::node::tier::DramKey;
@@ -104,32 +106,32 @@ prefix::ChunkHash Chunk(uint8_t seed) {
 }
 
 // Three acknowledged records.
-void WriteOrderedLog(const std::string& path) {
+void WriteOrderedLog(const std::string& path, LogFormat format) {
     std::string err;
-    auto s = OrderedLogStore::Open(path, &err);
+    auto s = OrderedLogStore::Open(path, format, &err);
     ASSERT_NE(s, nullptr) << err;
     for (const char* k : {"a", "b", "c"}) {
         ASSERT_TRUE(s->Apply({{Mutation::kPut, k, std::string(100, k[0])}}, &err)) << err;
     }
 }
 
-void ExpectOrderedLogRefusesAndSurvives(const char* tag, off_t bad_from) {
+void ExpectOrderedLogRefusesAndSurvives(const char* tag, off_t bad_from, LogFormat format = LogFormat::kV1) {
     const std::string path = FreshPath(tag);
-    WriteOrderedLog(path);
+    WriteOrderedLog(path, format);
     const std::string before = Bytes(path);
     ASSERT_GT(static_cast<off_t>(before.size()), bad_from);
 
     std::string err;
     {
         BadDiskFrom bad(bad_from);
-        EXPECT_EQ(OrderedLogStore::Open(path, &err), nullptr);
+        EXPECT_EQ(OrderedLogStore::Open(path, format, &err), nullptr);
     }
     EXPECT_NE(err.find(std::strerror(EIO)), std::string::npos) << err;
     EXPECT_NE(err.find(path), std::string::npos) << err;
     EXPECT_EQ(Bytes(path), before);
 
     // The disk recovers: nothing was lost.
-    auto s = OrderedLogStore::Open(path, &err);
+    auto s = OrderedLogStore::Open(path, format, &err);
     ASSERT_NE(s, nullptr) << err;
     for (const char* k : {"a", "b", "c"}) {
         EXPECT_EQ(s->Get(k).value_or("<missing>"), std::string(100, k[0]));
@@ -145,6 +147,11 @@ TEST(LogReadError, OrderedLogRefusesWhenTheFirstReadFails) {
 
 TEST(LogReadError, OrderedLogRefusesWhenALaterReadFails) {
     ExpectOrderedLogRefusesAndSurvives("ordered_later", 200);
+}
+
+TEST(LogReadError, OrderedLogOfTheNewFormatRefusesToo) {
+    ExpectOrderedLogRefusesAndSurvives("ordered_v2", 0, LogFormat::kV2);
+    ExpectOrderedLogRefusesAndSurvives("ordered_v2", 200, LogFormat::kV2);
 }
 
 TEST(LogReadError, StateWalRefusesAndKeepsTheFile) {

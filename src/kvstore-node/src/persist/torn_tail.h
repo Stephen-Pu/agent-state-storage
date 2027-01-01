@@ -9,13 +9,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <span>
 #include <string>
-#include <vector>
 
 namespace kvcache::node::persist {
 
 // A write that did not finish leaves whole blocks of zeros.
-inline bool HasUnwrittenBlock(const std::vector<uint8_t>& buf, std::size_t off) {
+inline bool HasUnwrittenBlock(std::span<const uint8_t> buf, std::size_t off) {
     constexpr std::size_t kBlock = 512;
     while (off < buf.size()) {
         const std::size_t end = std::min(buf.size(), (off / kBlock + 1) * kBlock);
@@ -33,7 +33,7 @@ inline bool HasUnwrittenBlock(const std::vector<uint8_t>& buf, std::size_t off) 
 // and `min_len` that of the shortest record. `cut_short` says that the content
 // makes sense up to the end of the file, where a record of `rec_len` bytes is
 // not complete.
-inline bool IsTornTail(const std::vector<uint8_t>& buf, std::size_t off, std::size_t rec_len,
+inline bool IsTornTail(std::span<const uint8_t> buf, std::size_t off, std::size_t rec_len,
                        std::size_t min_len, bool cut_short) {
     if (rec_len < min_len) {
         // The file grew, but nothing of the record was written.

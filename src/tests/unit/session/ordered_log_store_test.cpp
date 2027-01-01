@@ -6,23 +6,27 @@
 #include <unistd.h>
 
 #include <gtest/gtest.h>
+#include <chrono>
 #include <cstdio>
 #include <map>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "../persist/log_damage.h"
+#include "session/log_format.h"
 
+using kvcache::node::session::Check;
+using kvcache::node::session::CommitResult;
 using kvcache::node::session::KV;
+using kvcache::node::session::LogFormat;
+using kvcache::node::session::LogReader;
 using kvcache::node::session::Mutation;
 using kvcache::node::session::OrderedLogStore;
 using kvcache::node::session::ScanOptions;
 
 namespace {
-std::string TempLogPath(const char* tag) {
-    return std::string("ordered_log_store_test_") + tag + ".log";
-}
 Mutation Put(std::string k, std::string v) { return {Mutation::kPut, std::move(k), std::move(v)}; }
 Mutation Del(std::string k) { return {Mutation::kDel, std::move(k), {}}; }
 std::vector<std::string> Keys(const std::vector<KV>& kvs) {
@@ -31,42 +35,58 @@ std::vector<std::string> Keys(const std::vector<KV>& kvs) {
     return out;
 }
 
-// Make a log of five sessions and return its bytes. Compacting it leaves one
-// record with all of them.
 const std::map<std::string, std::string> kSessions = {
     {"s1", std::string(700, 'a')}, {"s2", "b"}, {"s3", std::string(300, 'c')}, {"s4", "d"}, {"s5", "e"}};
-std::string FiveSessions(const std::string& path, bool compacted) {
-    std::remove(path.c_str());
-    std::string err;
-    auto s = OrderedLogStore::Open(path, &err, compacted ? 4096 : 1 << 20);
-    EXPECT_NE(s, nullptr) << err;
-    for (const auto& [k, v] : kSessions) EXPECT_TRUE(s->Apply({Put(k, v)}, &err)) << err;
-    std::size_t before = 0;
-    while (compacted && s->LogBytes() >= before) {
-        before = s->LogBytes();
-        EXPECT_TRUE(s->Apply({Put("s2", "b")}, &err)) << err;
-    }
-    return kvcache::test::ReadLog(path);
-}
 
-// Acknowledged sessions must never disappear without a word: Open gives all of
-// them back, or it refuses and leaves the file as it is.
-void ExpectAllOrRefused(const std::string& path, const std::string& log) {
-    kvcache::test::WriteLog(path, log);
-    std::string err;
-    auto s = OrderedLogStore::Open(path, &err);
-    if (s == nullptr) {
-        EXPECT_NE(err.find(path), std::string::npos) << err;
-    } else {
-        for (const auto& [k, v] : kSessions) EXPECT_TRUE(s->Get(k) == v) << k << " is gone";
+// Every test runs with both formats of the log.
+class OrderedLogStoreTest : public ::testing::TestWithParam<LogFormat> {
+   protected:
+    static bool V2() { return GetParam() == LogFormat::kV2; }
+    static std::string TempLogPath(const char* tag) {
+        return std::string("ordered_log_store_test_") + tag + (V2() ? "_v2" : "_v1") + ".log";
     }
-    EXPECT_TRUE(kvcache::test::ReadLog(path) == log) << "the file changed";
-}
+    static std::unique_ptr<OrderedLogStore> Open(const std::string& path, std::string* err,
+                                                 std::size_t compact_min_bytes = 1u << 20) {
+        return OrderedLogStore::Open(path, GetParam(), err, compact_min_bytes);
+    }
+
+    // Make a log of five sessions and return its bytes. Compacting it leaves one
+    // record with all of them.
+    static std::string FiveSessions(const std::string& path, bool compacted) {
+        std::remove(path.c_str());
+        std::string err;
+        auto s = Open(path, &err, compacted ? 4096 : 1 << 20);
+        EXPECT_NE(s, nullptr) << err;
+        for (const auto& [k, v] : kSessions) EXPECT_TRUE(s->Apply({Put(k, v)}, &err)) << err;
+        std::size_t before = 0;
+        while (compacted && s->LogBytes() >= before) {
+            before = s->LogBytes();
+            EXPECT_TRUE(s->Apply({Put("s2", "b")}, &err)) << err;
+        }
+        return kvcache::test::ReadLog(path);
+    }
+
+    // Acknowledged sessions must never disappear without a word: Open gives all of
+    // them back, or it refuses and leaves the file as it is.
+    static void ExpectAllOrRefused(const std::string& path, const std::string& log) {
+        kvcache::test::WriteLog(path, log);
+        std::string err;
+        auto s = Open(path, &err);
+        if (s == nullptr) {
+            EXPECT_NE(err.find(path), std::string::npos) << err;
+        } else {
+            for (const auto& [k, v] : kSessions) EXPECT_TRUE(s->Get(k) == v) << k << " is gone";
+        }
+        EXPECT_TRUE(kvcache::test::ReadLog(path) == log) << "the file changed";
+    }
+};
+INSTANTIATE_TEST_SUITE_P(Formats, OrderedLogStoreTest, ::testing::Values(LogFormat::kV1, LogFormat::kV2),
+                         [](const auto& i) { return std::string(i.param == LogFormat::kV1 ? "V1" : "V2"); });
 }  // namespace
 
-TEST(OrderedLogStore, PutGetDelete) {
+TEST_P(OrderedLogStoreTest, PutGetDelete) {
     std::string err;
-    auto s = OrderedLogStore::Open("", &err);
+    auto s = Open("", &err);
     ASSERT_NE(s, nullptr) << err;
     ASSERT_TRUE(s->Apply({Put("a", "1"), Put("b", "2")}, &err)) << err;
     EXPECT_EQ(s->Get("a").value_or("?"), "1");
@@ -75,9 +95,9 @@ TEST(OrderedLogStore, PutGetDelete) {
     EXPECT_EQ(s->Get("b").value_or("?"), "2");
 }
 
-TEST(OrderedLogStore, ScanPrefixForwardAndReverseWithLimit) {
+TEST_P(OrderedLogStoreTest, ScanPrefixForwardAndReverseWithLimit) {
     std::string err;
-    auto s = OrderedLogStore::Open("", &err);
+    auto s = Open("", &err);
     ASSERT_NE(s, nullptr) << err;
     ASSERT_TRUE(s->Apply({Put("p/1", "a"), Put("p/2", "b"), Put("p/3", "c"), Put("q/1", "d")}, &err));
 
@@ -100,9 +120,9 @@ TEST(OrderedLogStore, ScanPrefixForwardAndReverseWithLimit) {
     EXPECT_FALSE(more);
 }
 
-TEST(OrderedLogStore, ScanBoundsAreExclusive) {
+TEST_P(OrderedLogStoreTest, ScanBoundsAreExclusive) {
     std::string err;
-    auto s = OrderedLogStore::Open("", &err);
+    auto s = Open("", &err);
     ASSERT_NE(s, nullptr) << err;
     ASSERT_TRUE(s->Apply({Put("k1", ""), Put("k2", ""), Put("k3", ""), Put("k4", "")}, &err));
     bool more = false;
@@ -115,17 +135,17 @@ TEST(OrderedLogStore, ScanBoundsAreExclusive) {
     EXPECT_EQ(Keys(s->Scan(o, &more)), (std::vector<std::string>{"k3", "k2"}));
 }
 
-TEST(OrderedLogStore, ReopenReplaysLog) {
+TEST_P(OrderedLogStoreTest, ReopenReplaysLog) {
     const std::string path = TempLogPath("replay");
     std::remove(path.c_str());
     std::string err;
     {
-        auto s = OrderedLogStore::Open(path, &err);
+        auto s = Open(path, &err);
         ASSERT_NE(s, nullptr) << err;
         ASSERT_TRUE(s->Apply({Put("x", "1"), Put("y", "2")}, &err));
         ASSERT_TRUE(s->Apply({Del("x"), Put("z", std::string("\0bin\xff", 5))}, &err));
     }
-    auto s = OrderedLogStore::Open(path, &err);
+    auto s = Open(path, &err);
     ASSERT_NE(s, nullptr) << err;
     EXPECT_FALSE(s->Get("x").has_value());
     EXPECT_EQ(s->Get("y").value_or("?"), "2");
@@ -133,13 +153,13 @@ TEST(OrderedLogStore, ReopenReplaysLog) {
     std::remove(path.c_str());
 }
 
-TEST(OrderedLogStore, BatchIsAtomicAcrossReopen) {
+TEST_P(OrderedLogStoreTest, BatchIsAtomicAcrossReopen) {
     const std::string path = TempLogPath("atomic");
     std::remove(path.c_str());
     std::string err;
     off_t first_batch_end = 0;
     {
-        auto s = OrderedLogStore::Open(path, &err);
+        auto s = Open(path, &err);
         ASSERT_NE(s, nullptr) << err;
         ASSERT_TRUE(s->Apply({Put("a", "1")}, &err));
         first_batch_end = static_cast<off_t>(s->LogBytes());
@@ -147,7 +167,7 @@ TEST(OrderedLogStore, BatchIsAtomicAcrossReopen) {
     }
     // Cut the file in the middle of the second batch: none of b/c/d may survive.
     ASSERT_EQ(::truncate(path.c_str(), first_batch_end + 20), 0);
-    auto s = OrderedLogStore::Open(path, &err);
+    auto s = Open(path, &err);
     ASSERT_NE(s, nullptr) << err;
     EXPECT_EQ(s->Get("a").value_or("?"), "1");
     EXPECT_FALSE(s->Get("b").has_value());
@@ -157,13 +177,13 @@ TEST(OrderedLogStore, BatchIsAtomicAcrossReopen) {
 }
 
 // A crash during the last append. That record was not acknowledged.
-TEST(OrderedLogStore, UnfinishedLastRecordIsDropped) {
+TEST_P(OrderedLogStoreTest, UnfinishedLastRecordIsDropped) {
     const std::string path = TempLogPath("torn");
     std::remove(path.c_str());
     std::string err;
     std::size_t first_end = 0;
     {
-        auto s = OrderedLogStore::Open(path, &err);
+        auto s = Open(path, &err);
         ASSERT_NE(s, nullptr) << err;
         ASSERT_TRUE(s->Apply({Put("keep", "v")}, &err));
         first_end = s->LogBytes();
@@ -174,14 +194,14 @@ TEST(OrderedLogStore, UnfinishedLastRecordIsDropped) {
     for (const std::string& log : kvcache::test::Unfinished(whole, first_end)) {
         SCOPED_TRACE("case " + std::to_string(n++) + ", " + std::to_string(log.size()) + " bytes");
         kvcache::test::WriteLog(path, log);
-        auto s = OrderedLogStore::Open(path, &err);
+        auto s = Open(path, &err);
         ASSERT_NE(s, nullptr) << err;
         EXPECT_EQ(s->Get("keep").value_or("?"), "v");
         EXPECT_FALSE(s->Get("torn").has_value());
         EXPECT_EQ(s->LogBytes(), first_end);
         ASSERT_TRUE(s->Apply({Put("after", "w")}, &err)) << err;
         s.reset();
-        s = OrderedLogStore::Open(path, &err);
+        s = Open(path, &err);
         ASSERT_NE(s, nullptr) << err;
         EXPECT_EQ(s->Get("after").value_or("?"), "w");
     }
@@ -189,7 +209,7 @@ TEST(OrderedLogStore, UnfinishedLastRecordIsDropped) {
     std::remove(path.c_str());
 }
 
-TEST(OrderedLogStore, OneDamagedByteLosesNoSession) {
+TEST_P(OrderedLogStoreTest, OneDamagedByteLosesNoSession) {
     const std::string path = TempLogPath("badbyte");
     for (const bool compacted : {false, true}) {
         const std::string whole = FiveSessions(path, compacted);
@@ -207,7 +227,7 @@ TEST(OrderedLogStore, OneDamagedByteLosesNoSession) {
 }
 
 // A bad block can cover the length and the content of a record.
-TEST(OrderedLogStore, OneDamagedBlockLosesNoSession) {
+TEST_P(OrderedLogStoreTest, OneDamagedBlockLosesNoSession) {
     const std::string path = TempLogPath("badblock");
     std::mt19937 rng(1);
     for (const bool compacted : {false, true}) {
@@ -232,13 +252,13 @@ TEST(OrderedLogStore, OneDamagedBlockLosesNoSession) {
     std::remove(path.c_str());
 }
 
-TEST(OrderedLogStore, CompactionKeepsLiveData) {
+TEST_P(OrderedLogStoreTest, CompactionKeepsLiveData) {
     const std::string path = TempLogPath("compact");
     std::remove(path.c_str());
     std::string err;
     std::size_t peak = 0;
     {
-        auto s = OrderedLogStore::Open(path, &err, /*compact_min_bytes=*/1024);
+        auto s = Open(path, &err, /*compact_min_bytes=*/1024);
         ASSERT_NE(s, nullptr) << err;
         for (int i = 0; i < 500; ++i) {
             ASSERT_TRUE(s->Apply({Put("hot", std::string(100, static_cast<char>('a' + i % 26))),
@@ -250,7 +270,7 @@ TEST(OrderedLogStore, CompactionKeepsLiveData) {
         EXPECT_LT(s->LogBytes(), 4096u);  // 500 overwrites would be ~60 KiB uncompacted
         EXPECT_LT(peak, 8192u);
     }
-    auto s = OrderedLogStore::Open(path, &err, 1024);
+    auto s = Open(path, &err, 1024);
     ASSERT_NE(s, nullptr) << err;
     EXPECT_EQ(s->Get("hot").value_or("?"), std::string(100, static_cast<char>('a' + 499 % 26)));
     for (int j = 0; j < 5; ++j) {
@@ -259,26 +279,50 @@ TEST(OrderedLogStore, CompactionKeepsLiveData) {
     std::remove(path.c_str());
 }
 
-TEST(OrderedLogStore, InMemoryModeNeedsNoFile) {
+// A crash during a compaction leaves its file.
+TEST_P(OrderedLogStoreTest, TheFileOfAnEarlierCompactionIsNotUsed) {
+    const std::string path = TempLogPath("leftover");
+    std::remove(path.c_str());
     std::string err;
-    auto s = OrderedLogStore::Open("", &err);
+    const auto leave = [&] { kvcache::test::WriteLog(path + ".compact", std::string(20000, 'x')); };
+    leave();
+    auto s = Open(path, &err, 1024);
+    ASSERT_NE(s, nullptr) << err;
+    ASSERT_TRUE(s->Apply({Put("a", "1")}, &err)) << err;
+    leave();
+    for (std::size_t before = 0; s->LogBytes() >= before;) {
+        before = s->LogBytes();
+        ASSERT_TRUE(s->Apply({Put("k", std::string(100, 'x'))}, &err)) << err;
+    }
+    EXPECT_EQ(kvcache::test::ReadLog(path).size(), s->LogBytes());
+    s.reset();
+    s = Open(path, &err);
+    ASSERT_NE(s, nullptr) << err;
+    EXPECT_EQ(s->Get("a").value_or("?"), "1");
+    std::remove(path.c_str());
+    std::remove((path + ".compact").c_str());
+}
+
+TEST_P(OrderedLogStoreTest, InMemoryModeNeedsNoFile) {
+    std::string err;
+    auto s = Open("", &err);
     ASSERT_NE(s, nullptr) << err;
     ASSERT_TRUE(s->Apply({Put("a", "1")}, &err));
     EXPECT_EQ(s->LogBytes(), 0u);
     EXPECT_EQ(s->LiveBytes(), 2u);
 }
 
-TEST(OrderedLogStore, DeletePrefixRemovesOnlyThatPrefix) {
+TEST_P(OrderedLogStoreTest, DeletePrefixRemovesOnlyThatPrefix) {
     const std::string path = TempLogPath("delprefix");
     std::remove(path.c_str());
     std::string err;
     {
-        auto s = OrderedLogStore::Open(path, &err);
+        auto s = Open(path, &err);
         ASSERT_NE(s, nullptr) << err;
         ASSERT_TRUE(s->Apply({Put("t/a", "1"), Put("t/b", "2"), Put("t", "3"), Put("u/a", "4")}, &err));
         EXPECT_EQ(s->DeletePrefix("t/", &err), 2u);
     }
-    auto s = OrderedLogStore::Open(path, &err);
+    auto s = Open(path, &err);
     ASSERT_NE(s, nullptr) << err;
     EXPECT_FALSE(s->Get("t/a").has_value());
     EXPECT_FALSE(s->Get("t/b").has_value());
@@ -287,38 +331,38 @@ TEST(OrderedLogStore, DeletePrefixRemovesOnlyThatPrefix) {
     std::remove(path.c_str());
 }
 
-TEST(OrderedLogStore, OpenFailsForUnwritablePath) {
+TEST_P(OrderedLogStoreTest, OpenFailsForUnwritablePath) {
     std::string err;
-    auto s = OrderedLogStore::Open("/nonexistent-dir-m1/x.log", &err);
+    auto s = Open("/nonexistent-dir-m1/x.log", &err);
     EXPECT_EQ(s, nullptr);
     EXPECT_FALSE(err.empty());
 }
 
-TEST(OrderedLogStore, SecondOpenOfSameLogFails) {
+TEST_P(OrderedLogStoreTest, SecondOpenOfSameLogFails) {
     const std::string path = TempLogPath("locked");
     std::remove(path.c_str());
     std::string err;
-    auto first = OrderedLogStore::Open(path, &err);
+    auto first = Open(path, &err);
     ASSERT_NE(first, nullptr) << err;
     ASSERT_TRUE(first->Apply({Put("a", "1")}, &err));
     std::string err2;
-    auto second = OrderedLogStore::Open(path, &err2);
+    auto second = Open(path, &err2);
     EXPECT_EQ(second, nullptr);
     EXPECT_NE(err2.find("in use"), std::string::npos) << err2;
     first.reset();
-    auto third = OrderedLogStore::Open(path, &err);  // lock released on close
+    auto third = Open(path, &err);  // lock released on close
     ASSERT_NE(third, nullptr) << err;
     EXPECT_EQ(third->Get("a").value_or("?"), "1");
     std::remove(path.c_str());
 }
 
-TEST(OrderedLogStore, CorruptRecordInMiddleRefusesToOpen) {
+TEST_P(OrderedLogStoreTest, CorruptRecordInMiddleRefusesToOpen) {
     const std::string path = TempLogPath("midcorrupt");
     std::remove(path.c_str());
     std::string err;
     off_t size = 0;
     {
-        auto s = OrderedLogStore::Open(path, &err);
+        auto s = Open(path, &err);
         ASSERT_NE(s, nullptr) << err;
         ASSERT_TRUE(s->Apply({Put("a", "first-value")}, &err));
         ASSERT_TRUE(s->Apply({Put("b", "second")}, &err));
@@ -327,16 +371,17 @@ TEST(OrderedLogStore, CorruptRecordInMiddleRefusesToOpen) {
     }
     {
         // Flip a byte inside the FIRST record's value: complete records follow it.
+        const off_t at = V2() ? 64 + 32 + 16 : 20;
         const int fd = ::open(path.c_str(), O_RDWR);
         ASSERT_GE(fd, 0);
         char c = 0;
-        ASSERT_EQ(::pread(fd, &c, 1, 20), 1);
+        ASSERT_EQ(::pread(fd, &c, 1, at), 1);
         c ^= 0x5A;
-        ASSERT_EQ(::pwrite(fd, &c, 1, 20), 1);
+        ASSERT_EQ(::pwrite(fd, &c, 1, at), 1);
         ::close(fd);
     }
     std::string err2;
-    auto s = OrderedLogStore::Open(path, &err2);
+    auto s = Open(path, &err2);
     EXPECT_EQ(s, nullptr);
     EXPECT_NE(err2.find("corrupt"), std::string::npos) << err2;
     struct stat st {};
@@ -348,7 +393,8 @@ TEST(OrderedLogStore, CorruptRecordInMiddleRefusesToOpen) {
 // A damaged length can point past the end of the file, like that of a record
 // that was cut off by a crash. The record is still whole, and so are those after
 // it.
-TEST(OrderedLogStore, DamagedLengthLosesNothing) {
+TEST_P(OrderedLogStoreTest, DamagedLengthLosesNothing) {
+    if (V2()) GTEST_SKIP() << "the length has a checksum; see OneDamagedByteLosesNoSession";
     const std::string path = TempLogPath("badlength");
     for (const int damaged : {0, 1, 2}) {
         for (const char high : {'\x40', '\x00'}) {
@@ -357,7 +403,7 @@ TEST(OrderedLogStore, DamagedLengthLosesNothing) {
             std::string err;
             off_t at[4] = {};
             {
-                auto s = OrderedLogStore::Open(path, &err);
+                auto s = Open(path, &err);
                 ASSERT_NE(s, nullptr) << err;
                 for (int i = 0; i < 3; ++i) {
                     ASSERT_TRUE(s->Apply({Put("k" + std::to_string(i), "v")}, &err)) << err;
@@ -369,7 +415,7 @@ TEST(OrderedLogStore, DamagedLengthLosesNothing) {
             ASSERT_EQ(::pwrite(fd, &high, 1, at[damaged] + (high ? 3 : 0)), 1);
             ::close(fd);
 
-            auto s = OrderedLogStore::Open(path, &err);
+            auto s = Open(path, &err);
             ASSERT_NE(s, nullptr) << err;
             for (int i = 0; i < 3; ++i) {
                 EXPECT_EQ(s->Get("k" + std::to_string(i)).value_or("?"), "v") << i;
@@ -381,13 +427,13 @@ TEST(OrderedLogStore, DamagedLengthLosesNothing) {
 }
 
 // The last record is whole, so it may have been acknowledged.
-TEST(OrderedLogStore, DamagedLastRecordRefusesToOpen) {
+TEST_P(OrderedLogStoreTest, DamagedLastRecordRefusesToOpen) {
     const std::string path = TempLogPath("lastcorrupt");
     std::remove(path.c_str());
     std::string err;
     std::size_t first_end = 0;
     {
-        auto s = OrderedLogStore::Open(path, &err);
+        auto s = Open(path, &err);
         ASSERT_NE(s, nullptr) << err;
         ASSERT_TRUE(s->Apply({Put("keep", "v")}, &err));
         first_end = s->LogBytes();
@@ -396,32 +442,226 @@ TEST(OrderedLogStore, DamagedLastRecordRefusesToOpen) {
     std::string log = kvcache::test::ReadLog(path);
     log[first_end + 14] ^= 0x5A;
     kvcache::test::WriteLog(path, log);
-    EXPECT_EQ(OrderedLogStore::Open(path, &err), nullptr);
+    EXPECT_EQ(Open(path, &err), nullptr);
     // What the message offers works, and gives up only that record.
     EXPECT_NE(err.find("cut the file to " + std::to_string(first_end) + " bytes"), std::string::npos) << err;
     ASSERT_EQ(::truncate(path.c_str(), static_cast<off_t>(first_end)), 0);
-    auto s = OrderedLogStore::Open(path, &err);
+    auto s = Open(path, &err);
     ASSERT_NE(s, nullptr) << err;
     EXPECT_EQ(s->Get("keep").value_or("?"), "v");
     std::remove(path.c_str());
 }
 
-TEST(OrderedLogStore, LockSurvivesCompaction) {
+TEST_P(OrderedLogStoreTest, LockSurvivesCompaction) {
     const std::string path = TempLogPath("lockcompact");
     std::remove(path.c_str());
     std::string err;
-    auto s = OrderedLogStore::Open(path, &err, /*compact_min_bytes=*/1024);
+    auto s = Open(path, &err, /*compact_min_bytes=*/1024);
     ASSERT_NE(s, nullptr) << err;
     for (int i = 0; i < 100; ++i) {
         ASSERT_TRUE(s->Apply({Put("hot", std::string(100, 'x'))}, &err)) << err;
     }
     ASSERT_LT(s->LogBytes(), 2048u);  // compaction has run
     std::string err2;
-    EXPECT_EQ(OrderedLogStore::Open(path, &err2, 1024), nullptr);
+    EXPECT_EQ(Open(path, &err2, 1024), nullptr);
     ASSERT_TRUE(s->Apply({Put("after", "1")}, &err)) << err;
     s.reset();
-    auto r = OrderedLogStore::Open(path, &err, 1024);
+    auto r = Open(path, &err, 1024);
     ASSERT_NE(r, nullptr) << err;
     EXPECT_EQ(r->Get("after").value_or("?"), "1");
+    std::remove(path.c_str());
+}
+
+// --- conditional commits
+
+TEST_P(OrderedLogStoreTest, CommitChecksWhatIsThere) {
+    std::string err;
+    auto s = Open("", &err);
+    ASSERT_NE(s, nullptr) << err;
+    ASSERT_TRUE(s->Apply({Put("a", "1"), Put("bc", "2")}, &err));
+    struct Case { Check check; bool holds; };
+    for (const auto& [check, holds] : std::vector<Case>{
+             {{Check::kAbsent, "b", ""}, true},
+             {{Check::kAbsent, "a", ""}, false},
+             {{Check::kEquals, "a", "1"}, true},
+             {{Check::kEquals, "a", "2"}, false},
+             {{Check::kEquals, "b", ""}, false},   // not there is not empty
+             {{Check::kEquals, "b", "2"}, false},  // that is the next key
+         }) {
+        SCOPED_TRACE(check.key + " " + std::to_string(check.kind) + " " + check.value);
+        EXPECT_EQ(s->Commit({check}, {Put("n", "x")}, &err), holds ? CommitResult::kDone : CommitResult::kConflict);
+        EXPECT_EQ(s->Get("n").has_value(), holds);
+        ASSERT_TRUE(s->Apply({Del("n")}, &err));
+    }
+    // All of them must hold.
+    EXPECT_EQ(s->Commit({{Check::kEquals, "a", "1"}, {Check::kAbsent, "a", ""}}, {Put("n", "x")}, &err), CommitResult::kConflict);
+    EXPECT_FALSE(s->Get("n").has_value());
+    // Without a change it is a question.
+    EXPECT_EQ(s->Commit({{Check::kEquals, "a", "1"}}, {}, &err), CommitResult::kDone);
+    EXPECT_EQ(s->Commit({{Check::kAbsent, "a", ""}}, {}, &err), CommitResult::kConflict);
+}
+
+TEST_P(OrderedLogStoreTest, NoneUnderSeesOnlyThatPrefix) {
+    std::string err;
+    auto s = Open("", &err);
+    ASSERT_NE(s, nullptr) << err;
+    ASSERT_TRUE(s->Apply({Put("a", ""), Put("b/1", ""), Put("b0", "")}, &err));
+    for (const auto& [prefix, none] : std::map<std::string, bool>{
+             {"b/", false}, {"b", false}, {"a/", true}, {"b/1", false}, {"b/2", true}, {"c", true}, {"", false}}) {
+        EXPECT_EQ(s->Commit({{Check::kNoneUnder, prefix, ""}}, {}, &err),
+                  none ? CommitResult::kDone : CommitResult::kConflict)
+            << "'" << prefix << "'";
+    }
+}
+
+TEST_P(OrderedLogStoreTest, AConflictWritesNothing) {
+    const std::string path = TempLogPath("conflict");
+    std::remove(path.c_str());
+    std::string err;
+    auto s = Open(path, &err);
+    ASSERT_NE(s, nullptr) << err;
+    ASSERT_TRUE(s->Apply({Put("a", "1")}, &err));
+    const std::string before = kvcache::test::ReadLog(path);
+    EXPECT_EQ(s->Commit({{Check::kAbsent, "a", ""}}, {Put("a", "2"), Put("b", "3")}, &err), CommitResult::kConflict);
+    EXPECT_TRUE(kvcache::test::ReadLog(path) == before);
+    EXPECT_EQ(s->LogBytes(), before.size());
+    EXPECT_EQ(s->Get("a").value_or("?"), "1");
+    EXPECT_FALSE(s->Get("b").has_value());
+    std::remove(path.c_str());
+}
+
+TEST_P(OrderedLogStoreTest, ChecksAndChangesAreOneStep) {
+    const std::string path = TempLogPath("onestep");
+    std::remove(path.c_str());
+    std::string err;
+    auto s = Open(path, &err, /*compact_min_bytes=*/4096);  // compacted many times on the way
+    ASSERT_NE(s, nullptr) << err;
+    ASSERT_TRUE(s->Apply({Put("n", "0")}, &err));
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 8; ++t) {
+        threads.emplace_back([&s] {
+            for (int done = 0; done < 200;) {
+                std::string e;
+                const std::string n = *s->Get("n");
+                const auto r = s->Commit({{Check::kEquals, "n", n}}, {Put("n", std::to_string(std::stoi(n) + 1))}, &e);
+                ASSERT_NE(r, CommitResult::kUnknown) << e;
+                done += r == CommitResult::kDone;
+            }
+        });
+    }
+    for (auto& t : threads) t.join();
+    EXPECT_EQ(s->Get("n").value_or("?"), "1600");
+    s.reset();
+    s = Open(path, &err);
+    ASSERT_NE(s, nullptr) << err;
+    EXPECT_EQ(s->Get("n").value_or("?"), "1600");
+    std::remove(path.c_str());
+}
+
+// --- scans
+
+TEST_P(OrderedLogStoreTest, ReverseScanFindsTheEndOfThePrefix) {
+    std::string err;
+    auto s = Open("", &err);
+    ASSERT_NE(s, nullptr) << err;
+    const std::string ff("\xff", 1);
+    ASSERT_TRUE(s->Apply({Put("a", ""), Put("p", ""), Put("p" + ff, ""), Put("p" + ff + ff + "z", ""), Put("q", ""),
+                          Put(ff, ""), Put(ff + ff, "")}, &err));
+    bool more = false;
+    const auto last = [&](const std::string& prefix, const std::string& before = "") {
+        ScanOptions o;
+        o.prefix = prefix, o.end_before = before, o.limit = 1, o.reverse = true;
+        const auto r = s->Scan(o, &more);
+        return r.empty() ? std::string("none") : r[0].key;
+    };
+    EXPECT_EQ(last("p"), "p" + ff + ff + "z");
+    EXPECT_EQ(last("p" + ff), "p" + ff + ff + "z");
+    EXPECT_EQ(last("a"), "a");
+    EXPECT_EQ(last(ff), ff + ff);  // nothing is above it
+    EXPECT_EQ(last(""), ff + ff);
+    EXPECT_EQ(last("b"), "none");
+    EXPECT_EQ(last("zz"), "none");
+    EXPECT_EQ(last("p", "p" + ff), "p");
+    EXPECT_EQ(last("p", "q"), "p" + ff + ff + "z");
+    EXPECT_EQ(last("p", "z"), "p" + ff + ff + "z") << "a bound behind the prefix";
+    EXPECT_EQ(last("p", "a"), "none") << "a bound before it";
+}
+
+// An append reads the last item of its session. It must not take longer for a
+// long session.
+TEST_P(OrderedLogStoreTest, ReverseScanDoesNotWalkTheWholePrefix) {
+    std::string err;
+    auto s = Open("", &err);
+    ASSERT_NE(s, nullptr) << err;
+    std::vector<Mutation> batch;
+    for (int i = 100000; i < 200000; ++i) batch.push_back(Put("s/" + std::to_string(i), "v"));
+    batch.push_back(Put("t", ""));
+    ASSERT_TRUE(s->Apply(batch, &err));
+    ScanOptions o;
+    o.prefix = "s/", o.limit = 1, o.reverse = true;
+    auto best = std::chrono::nanoseconds::max();  // the machine can be busy
+    for (int i = 0; i < 20; ++i) {
+        bool more = false;
+        const auto start = std::chrono::steady_clock::now();
+        const auto r     = s->Scan(o, &more);
+        best = std::min<std::chrono::nanoseconds>(best, std::chrono::steady_clock::now() - start);
+        ASSERT_EQ(Keys(r), std::vector<std::string>{"s/199999"});
+        EXPECT_TRUE(more);
+    }
+    EXPECT_LT(best, std::chrono::microseconds(100));
+}
+
+// --- the new format
+
+// Each file is told from the one before it.
+TEST(OrderedLogStoreV2, ACompactedLogHasTheNextEpoch) {
+    const std::string path = "ordered_log_store_test_epoch.log";
+    std::remove(path.c_str());
+    std::string err;
+    const auto epoch = [&] {
+        const std::string b = kvcache::test::ReadLog(path);
+        auto r = LogReader::Open(LogFormat::kV2, path, {reinterpret_cast<const uint8_t*>(b.data()), b.size()}, &err);
+        return r ? r->header().epoch : 0;
+    };
+    for (uint64_t round = 1; round <= 3; ++round) {
+        auto s = OrderedLogStore::Open(path, LogFormat::kV2, &err, 1024);
+        ASSERT_NE(s, nullptr) << err;
+        ASSERT_EQ(epoch(), 2 * round - 1) << err;
+        for (int times = 0; times < 2; ++times) {
+            for (std::size_t before = 0; s->LogBytes() >= before;) {
+                before = s->LogBytes();
+                ASSERT_TRUE(s->Apply({Put("k", std::string(100, 'x'))}, &err)) << err;
+            }
+        }
+        ASSERT_EQ(epoch(), 2 * round + 1) << err;
+        ASSERT_TRUE(s->Apply({Put("round", std::to_string(round))}, &err)) << err;
+    }
+    std::remove(path.c_str());
+}
+
+TEST(OrderedLogStoreV2, AnEmptyFileIsNotANewLog) {
+    const std::string path = "ordered_log_store_test_emptyfile.log";
+    kvcache::test::WriteLog(path, "");
+    std::string err;
+    EXPECT_EQ(OrderedLogStore::Open(path, LogFormat::kV2, &err), nullptr);
+    EXPECT_NE(err.find(path), std::string::npos) << err;
+    EXPECT_EQ(kvcache::test::ReadLog(path), "");
+    std::remove(path.c_str());
+}
+
+TEST(OrderedLogStoreV2, NeitherFormatOpensTheOther) {
+    const std::string path = "ordered_log_store_test_other.log";
+    for (const auto format : {LogFormat::kV1, LogFormat::kV2}) {
+        std::remove(path.c_str());
+        std::string err;
+        {
+            auto s = OrderedLogStore::Open(path, format, &err);
+            ASSERT_NE(s, nullptr) << err;
+            ASSERT_TRUE(s->Apply({Put("zeros", std::string(4000, '\0'))}, &err)) << err;
+        }
+        const std::string before = kvcache::test::ReadLog(path);
+        EXPECT_EQ(OrderedLogStore::Open(path, format == LogFormat::kV1 ? LogFormat::kV2 : LogFormat::kV1, &err), nullptr);
+        EXPECT_TRUE(kvcache::test::ReadLog(path) == before);
+    }
     std::remove(path.c_str());
 }

@@ -1,6 +1,6 @@
 // M1 — agentstate.v1.AgentState gRPC service: items, records and blobs.
 //
-// All state lives in one OrderedLogStore key space plus a BlobStore. Every
+// All state lives in one StateStore key space plus a BlobStore. Every
 // key starts with the tenant (EncodeKey), so tenants never share a key and a
 // client never sees another tenant's prefix:
 //   item    EncodeKey(tenant, 'I', u32be len | session | u64be seq)
@@ -23,7 +23,7 @@
 
 #include "agentstate.grpc.pb.h"
 #include "session/blob_store.h"
-#include "session/ordered_log_store.h"
+#include "session/state_store.h"
 
 namespace kvcache::node::security {
 class IdentityCheck;
@@ -43,7 +43,7 @@ class AgentStateServiceImpl final : public asv1::AgentState::Service {
     static constexpr std::size_t kMaxPageBytes  = 4u << 20;
 
     // Both stores are borrowed and must outlive the service.
-    AgentStateServiceImpl(OrderedLogStore* store, BlobStore* blobs);
+    AgentStateServiceImpl(StateStore* store, BlobStore* blobs);
 
     // Resolve the tenant from the client certificate from now on. Call only
     // when the server requires client certificates. `registry` may be null.
@@ -89,7 +89,7 @@ class AgentStateServiceImpl final : public asv1::AgentState::Service {
     std::mutex& StripeFor(const std::string& tenant, const std::string& session);
     std::string ItemPrefix(const std::string& tenant, const std::string& session) const;
 
-    OrderedLogStore*                    store_;
+    StateStore*                         store_;
     BlobStore*                          blobs_;
     std::atomic<bool>                   cert_tenant_{false};
     const security::MtlsRegistry*       registry_ = nullptr;
