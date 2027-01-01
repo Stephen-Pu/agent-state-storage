@@ -7,14 +7,21 @@
 // The length has no checksum, so a record that was cut off and a damaged one can
 // look the same.
 //
-// V2 (M2): a file header, then records.
+// V2 (M2): a file header, two marks, then records from byte 12288 on.
 //   file header, 64 bytes:
 //     magic[12] | version u32 | required_features u32 | 0 u32 | epoch u64 | 0[28] | crc32 u32
+//   mark, 40 bytes, at byte 4096 and at 8192:
+//     magic u32 | 0 u32 | epoch u64 | number u64 | end u64 | 0 u32 | crc32 u32
 //   record header, 32 bytes, never across a 512-byte block: zeros before it fill the block up
 //     magic u32 | type u8 (1 = batch) | 0[3] | number u64 | body_len u64 | 0 u32 | crc32 u32
 //   body as in V1 | crc32 u32 of the body
 // The numbers go up by one from 1. Each compaction writes a new file with the next
 // epoch. A reader refuses features that it does not know.
+//
+// The newer mark says which record is the last acknowledged one, and where it ends. A writer
+// syncs one record, then writes the older mark over and syncs that, and only then is the
+// record acknowledged. So after a crash at most one record is not covered, and both marks are
+// good if that record is not whole. Everything else that cannot be read is damage.
 #pragma once
 
 #include <cstddef>
@@ -31,8 +38,10 @@ namespace kvcache::node::session {
 enum class LogFormat : uint8_t { kV1 = 1, kV2 = 2 };
 
 // V2 can still change. Until it is final its logs are marked, and the version with the
-// final one does not open them.
-inline constexpr bool kV2IsFinal = false;
+// final one does not open them. Nor does a development version open those of another one:
+// each change of the format gets the next number.
+inline constexpr bool     kV2IsFinal     = false;
+inline constexpr uint32_t kV2DevRevision = 1;  // 0 had no marks
 
 struct LogHeader {
     uint64_t epoch    = 1;
@@ -40,10 +49,23 @@ struct LogHeader {
     bool     dev      = !kV2IsFinal;
 };
 
-std::string EncodeFileHeader(const LogHeader& h);  // V2 only
+// Up to where a V2 log is acknowledged.
+inline constexpr std::size_t kFirstRecordV2 = 12288;
+struct AckMark {
+    uint64_t number = 0;  // of the last record
+    uint64_t end    = kFirstRecordV2;
+};
+std::string           EncodeMark(uint64_t epoch, const AckMark& m);
+constexpr std::size_t MarkOffset(int which) { return 4096 * (1 + static_cast<std::size_t>(which)); }  // 0 or 1
+
+// V2 only. What comes before the first record, with marks that acknowledge nothing.
+std::string EncodeFileHeader(const LogHeader& h);
 
 // The bytes to append to a log of `at` bytes. A V1 batch must be under 4 GiB.
 std::string EncodeBatch(LogFormat f, uint64_t number, const std::vector<Mutation>& batch, std::size_t at);
+// The same, with these batches as one.
+std::string EncodeBatches(LogFormat f, uint64_t number, const std::vector<const std::vector<Mutation>*>& batches,
+                          std::size_t at);
 
 // Reads a log front to back.
 class LogReader {
@@ -51,7 +73,7 @@ class LogReader {
     enum class Next {
         kBatch,
         kEnd,
-        kTorn,     // the rest is an append that did not finish; it may be cut off at offset()
+        kTorn,     // the rest was never acknowledged; it may be cut off at offset()
         kDamaged,  // something acknowledged may be lost; why() tells where
     };
 
@@ -67,12 +89,18 @@ class LogReader {
     const LogHeader&   header() const { return header_; }
     const std::string& why() const { return why_; }
 
+    // V2 only.
+    const AckMark& mark() const { return mark_; }
+    int            which_mark() const { return which_; }  // where it is; -1 = neither can be read
+    bool           marks_good() const { return marks_good_; }
+    bool           records_follow() const { return follow_; }  // after kDamaged: behind what is damaged
+
    private:
     LogReader(LogFormat f, std::string path, std::span<const uint8_t> file)
         : format_(f), path_(std::move(path)), file_(file) {}
     Next ReadV1(std::vector<Mutation>* batch);
     Next ReadV2(std::vector<Mutation>* batch);
-    Next DamagedV2(std::size_t at);
+    Next UnreadableV2(std::size_t rest, bool can_be_torn = true);
 
     LogFormat                format_;
     std::string              path_;
@@ -81,6 +109,10 @@ class LogReader {
     std::size_t              off_    = 0;
     uint64_t                 number_ = 1;
     std::string              why_;
+    AckMark                  mark_;
+    int                      which_      = -1;
+    bool                     marks_good_ = true;
+    bool                     follow_     = false;
 };
 
 }  // namespace kvcache::node::session

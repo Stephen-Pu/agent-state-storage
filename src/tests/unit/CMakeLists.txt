@@ -147,6 +147,12 @@ target_link_libraries(test_log_lock_race PRIVATE ${CMAKE_DL_LIBS})
 kvcache_add_test(test_log_compaction   persist/log_compaction_test.cpp
                  ${NODE_SESSION_LOG_SRCS})
 target_link_libraries(test_log_compaction PRIVATE ${CMAKE_DL_LIBS})
+kvcache_add_test(test_log_power_loss   persist/log_power_loss_test.cpp
+                 ${NODE_SESSION_LOG_SRCS})
+target_link_libraries(test_log_power_loss PRIVATE ${CMAKE_DL_LIBS})
+kvcache_add_test(test_log_group_commit persist/log_group_commit_test.cpp
+                 ${NODE_SESSION_LOG_SRCS})
+target_link_libraries(test_log_group_commit PRIVATE ${CMAKE_DL_LIBS})
 kvcache_add_test(test_blob_store       session/blob_store_test.cpp
                  ${NODE_SESSION_BLOB_SRCS})
 kvcache_add_test(test_state_dir        session/state_dir_test.cpp

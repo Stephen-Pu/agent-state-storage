@@ -36,6 +36,14 @@ constexpr auto kMaxRest    = std::chrono::milliseconds(100);
 // An entry of a record besides its key and value, see log_format.h.
 constexpr std::size_t kEntryBytes = 9;
 constexpr auto        kRetryAfter = std::chrono::seconds(30);
+// Commits that share a sync. The last one may go beyond it.
+constexpr std::size_t kMaxGroupBytes = 1u << 20;
+
+std::size_t BytesOf(const std::vector<Mutation>& batch) {
+    std::size_t n = 0;
+    for (const auto& m : batch) n += m.key.size() + m.value.size() + kEntryBytes;
+    return n;
+}
 
 bool WriteAll(int fd, const char* p, std::size_t n, std::string* err) {
     while (n > 0) {
@@ -49,6 +57,28 @@ bool WriteAll(int fd, const char* p, std::size_t n, std::string* err) {
         n -= static_cast<std::size_t>(w);
     }
     return true;
+}
+
+// Over what is there. The length stays, so the file system has nothing else to write.
+bool WriteMark(int fd, int which, uint64_t epoch, const AckMark& m, std::string* err) {
+    const std::string bytes = EncodeMark(epoch, m);
+    ssize_t           w;
+    do {
+        w = ::pwrite(fd, bytes.data(), bytes.size(), static_cast<off_t>(MarkOffset(which)));
+    } while (w < 0 && errno == EINTR);
+    if (w == static_cast<ssize_t>(bytes.size())) return true;
+    if (err) *err = std::string("write of the mark: ") + (w < 0 ? std::strerror(errno) : "incomplete");
+    return false;
+}
+
+bool SyncMark(int fd, std::string* err) {
+#if defined(__linux__)
+    const int r = ::fdatasync(fd);
+#else
+    const int r = ::fsync(fd);
+#endif
+    if (r != 0 && err) *err = std::string("sync of the mark: ") + std::strerror(errno);
+    return r == 0;
 }
 
 bool IsFileAt(int fd, const std::string& path) {
@@ -181,6 +211,9 @@ std::unique_ptr<OrderedLogStore> OrderedLogStore::Open(const std::string& path, 
         return nullptr;
     }
     const std::size_t off = log->offset();
+    s->log_bytes_   = off;
+    s->header_      = log->header();
+    s->next_number_ = log->next_number();
     if (off < buf.size()) {
         persist::WarnTornTail(path, off, buf.size());
         if (::ftruncate(s->fd_, static_cast<off_t>(off)) != 0) {
@@ -189,9 +222,16 @@ std::unique_ptr<OrderedLogStore> OrderedLogStore::Open(const std::string& path, 
         }
         ::fsync(s->fd_);
     }
-    s->log_bytes_   = off;
-    s->header_      = log->header();
-    s->next_number_ = log->next_number();
+    if (format != LogFormat::kV1) {
+        // Who reads the last record now must find it again, but its mark may be missing. And
+        // both marks must be good, to tell the next crash from damage.
+        s->mark_ = log->which_mark();
+        if (::fsync(s->fd_) != 0) {
+            if (err) *err = std::string("fsync: ") + std::strerror(errno);
+            return nullptr;
+        }
+        if (!s->MarkLocked(err)) return nullptr;
+    }
     if (::lseek(s->fd_, static_cast<off_t>(off), SEEK_SET) < 0) {
         if (err) *err = std::string("lseek: ") + std::strerror(errno);
         return nullptr;
@@ -212,11 +252,14 @@ OrderedLogStore::~OrderedLogStore() {
     if (fd_ >= 0) ::close(fd_);
 }
 
-void OrderedLogStore::ApplyToMapLocked(const std::vector<Mutation>& batch) {
+// The changes in `undo`, made in reverse order, bring back what was there.
+void OrderedLogStore::ApplyToMapLocked(const std::vector<Mutation>& batch, std::vector<Mutation>* undo) {
     for (const auto& m : batch) {
         auto it = map_.find(m.key);
+        if (undo && it == map_.end()) undo->push_back({Mutation::kDel, m.key, {}});
         if (it != map_.end()) {
             live_bytes_ -= it->first.size() + it->second.size();
+            if (undo) undo->push_back({Mutation::kPut, m.key, std::move(it->second)});
             if (m.op == Mutation::kDel) {
                 map_.erase(it);
                 continue;
@@ -230,12 +273,25 @@ void OrderedLogStore::ApplyToMapLocked(const std::vector<Mutation>& batch) {
     }
 }
 
-bool OrderedLogStore::AppendLocked(const std::vector<Mutation>& batch, std::string* err) {
+bool OrderedLogStore::AppendLocked(const std::vector<const std::vector<Mutation>*>& batches, std::string* err) {
     if (fd_ < 0) return true;
-    const std::string rec = EncodeBatch(format_, next_number_, batch, log_bytes_);
+    const std::string rec = EncodeBatches(format_, next_number_, batches, log_bytes_);
     if (!persist::AppendRecord(fd_, rec.data(), rec.size(), ::fsync, &broken_, err)) return false;
     log_bytes_ += rec.size();
     ++next_number_;
+    return format_ == LogFormat::kV1 || MarkLocked(err);
+}
+
+// All records are on the disk. If this fails nobody knows whether the mark is, too. So the last
+// record may not be cut off, and none may follow it.
+bool OrderedLogStore::MarkLocked(std::string* err) {
+    const int older = 1 - mark_;
+    if (!WriteMark(fd_, older, header_.epoch, {next_number_ - 1, log_bytes_}, err) || !SyncMark(fd_, err)) {
+        broken_ = true;
+        std::fprintf(stderr, "%s: no more writes until a restart\n", path_.c_str());
+        return false;
+    }
+    mark_ = older;
     return true;
 }
 
@@ -244,6 +300,16 @@ class NewLog {
    public:
     NewLog(LogFormat format, int fd) : format_(format), fd_(fd) {}
 
+    bool Begin(const LogHeader& h, std::string* err) {
+        epoch_ = h.epoch;
+        return format_ == LogFormat::kV1 || Write(EncodeFileHeader(h), err);
+    }
+    // No log yet, so one sync for everything will do. In V1 a bad last record can be an append
+    // that did not finish; with an empty one at the end that is none of those above.
+    bool Finish(std::string* err) {
+        return format_ == LogFormat::kV1 ? Add(std::vector<Mutation>{}, err)
+                                         : WriteMark(fd_, 0, epoch_, {number_ - 1, size_}, err);
+    }
     bool Write(const std::string& bytes, std::string* err) {
         if (!WriteAll(fd_, bytes.data(), bytes.size(), err)) return false;
         size_ += bytes.size();
@@ -277,6 +343,7 @@ class NewLog {
     std::size_t size_     = 0;
     std::size_t unsynced_ = 0;
     uint64_t    number_   = 1;
+    uint64_t    epoch_    = 1;
 };
 
 bool WriteLog(const std::string& path, LogFormat format, const std::function<bool(std::vector<Mutation>*)>& next,
@@ -287,12 +354,50 @@ bool WriteLog(const std::string& path, LogFormat format, const std::function<boo
         return false;
     }
     NewLog out(format, fd);
-    bool   ok = format == LogFormat::kV1 || out.Write(EncodeFileHeader(LogHeader{}), err);
+    bool   ok = out.Begin(LogHeader{}, err);
     for (std::vector<Mutation> batch; ok && next(&batch);) ok = out.Add(batch, err);
-    // An empty record at the end, as in a compaction.
-    ok = ok && out.Add(std::vector<Mutation>{}, err) && out.Sync(err);
+    ok = ok && out.Finish(err) && out.Sync(err);
     ::close(fd);
     return ok;
+}
+
+bool OrderedLogStore::DropDamagedEnd(const std::string& path, const std::vector<Mutation>& instead, std::string* err) {
+    const auto fail = [&](const std::string& why) {
+        if (err) *err = path + ": " + why;
+        return false;
+    };
+    const int fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
+    if (fd < 0) return fail(std::strerror(errno));
+    struct Closer {
+        int fd;
+        ~Closer() { ::close(fd); }
+    } closer{fd};
+    if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        return fail(errno == EWOULDBLOCK ? "in use by another process" : std::strerror(errno));
+    }
+    std::vector<uint8_t> buf;
+    if (!persist::ReadWholeFile(fd, path, &buf, err)) return false;
+    auto log = LogReader::Open(LogFormat::kV2, path, buf, err);
+    if (!log) return false;
+    LogReader::Next next;
+    for (std::vector<Mutation> batch; (next = log->Read(&batch)) == LogReader::Next::kBatch;) {}
+    if (next != LogReader::Next::kDamaged) return fail("the end of the log is not damaged. Start the node as always");
+    if (log->records_follow()) {
+        if (err) *err = log->why();
+        return false;
+    }
+    // What a crash leaves of this is refused as well, or complete: a mark that covers the new
+    // record, old or new, needs all of it.
+    const std::size_t at  = log->offset();
+    const std::string rec = EncodeBatch(LogFormat::kV2, log->next_number(), instead, at);
+    if (::ftruncate(fd, static_cast<off_t>(at)) != 0 || ::lseek(fd, 0, SEEK_END) < 0) return fail(std::strerror(errno));
+    if (!WriteAll(fd, rec.data(), rec.size(), err)) return false;
+    for (const int which : {0, 1}) {
+        if (!WriteMark(fd, which, log->header().epoch, {log->next_number(), at + rec.size()}, err)) return false;
+    }
+    if (::fsync(fd) != 0) return fail(std::string("fsync: ") + std::strerror(errno));
+    std::fprintf(stderr, "%s: dropped %zu bytes at offset %zu, and all that was missing there\n", path.c_str(), buf.size() - at, at);
+    return true;
 }
 
 // A commit waits, before it looks at anything, for a compaction that is too far behind.
@@ -351,8 +456,7 @@ bool OrderedLogStore::Compact(std::string* err) {
     const auto dir = persist::Directory::Of(path_);
     const int  fd  = dir.IsOpen(err) ? OpenNewFile(path_, err) : -1;
     NewLog     out(format_, fd);
-    bool ok = fd >= 0 && (format_ == LogFormat::kV1 || out.Write(EncodeFileHeader(header), err)) &&
-              CopyLive(out, err);
+    bool ok = fd >= 0 && out.Begin(header, err) && CopyLive(out, err);
     // The sync takes time, and more is committed meanwhile. What is left must be little, as
     // the last one is with the lock.
     for (int round = 0;; ++round) {
@@ -361,10 +465,7 @@ bool OrderedLogStore::Compact(std::string* err) {
         const bool little = pending_bytes_ <= kPartBytes || round == 10;
         const auto since  = TakePendingLocked();
         if (!ok || stop_ || broken_ || little) {
-            // An empty record at the end. A bad last record can be an append that did
-            // not finish; this way none of the records above is ever the last.
-            ok = ok && !stop_ && !broken_ && out.Add(since, err) && out.Add(std::vector<Mutation>{}, err) &&
-                 PutInPlace(fd, path_, err);
+            ok = ok && !stop_ && !broken_ && out.Add(since, err) && out.Finish(err) && PutInPlace(fd, path_, err);
             break;
         }
         mu_.unlock();
@@ -378,6 +479,7 @@ bool OrderedLogStore::Compact(std::string* err) {
         done_with    = std::exchange(fd_, fd);
         log_bytes_   = out.size();
         header_      = header;
+        mark_        = 0;
         next_number_ = out.next_number();
         // A crash may now bring the old log back. It has everything acknowledged so
         // far, but would not have what we append from here on.
@@ -451,31 +553,100 @@ bool OrderedLogStore::HoldsLocked(const Check& c) const {
     return false;
 }
 
-bool OrderedLogStore::CommitLocked(const std::vector<Mutation>& batch, std::string* err) {
-    if (batch.empty()) return true;
-    if (!AppendLocked(batch, err)) return false;
-    ApplyToMapLocked(batch);
+// A commit that waits, and its answer.
+struct OrderedLogStore::Request {
+    const std::vector<Check>*    checks;
+    const std::vector<Mutation>* batch;
+    CommitResult                 result = CommitResult::kUnknown;
+    std::string                  err{};
+    bool                         depends = false;  // on a change of this group
+    enum { kWaits, kLeads, kDone } state = kWaits;
+    std::condition_variable      turn{};
+};
+
+// One after the other, each on top of those before it. They are in the map before they are on
+// the disk, but the lock is held until then, so nobody sees them there.
+void OrderedLogStore::CommitLocked(const std::vector<Request*>& group) {
+    std::vector<const std::vector<Mutation>*> batches;
+    std::vector<Mutation>                     undo;
+    for (Request* r : group) {
+        const bool holds = std::all_of(r->checks->begin(), r->checks->end(), [this](const Check& c) { return HoldsLocked(c); });
+        r->result        = holds ? CommitResult::kDone : CommitResult::kConflict;
+        if (holds && !r->batch->empty()) {
+            ApplyToMapLocked(*r->batch, &undo);
+            batches.push_back(r->batch);
+        }
+        r->depends = !batches.empty();
+    }
+    if (batches.empty()) return;
+    std::string err;
+    if (!AppendLocked(batches, &err)) {
+        for (auto m = undo.rbegin(); m != undo.rend(); ++m) ApplyToMapLocked({*m});
+        for (Request* r : group) {
+            if (!r->depends) continue;
+            r->result = CommitResult::kUnknown;
+            r->err    = err;
+        }
+        return;
+    }
     if (recording_) {
-        pending_.push_back(batch);
-        for (const auto& m : batch) pending_bytes_ += m.key.size() + m.value.size() + kEntryBytes;
+        for (const auto* b : batches) {
+            pending_.push_back(*b);
+            pending_bytes_ += BytesOf(*b);
+        }
     }
     const std::size_t live = live_bytes_ + map_.size() * kEntryBytes;
-    if (fd_ >= 0 && requested_ == served_ && log_bytes_ > std::max(compact_min_bytes_, 2 * live) &&
+    const std::size_t used = log_bytes_ - (format_ == LogFormat::kV1 ? 0 : kFirstRecordV2);
+    if (fd_ >= 0 && requested_ == served_ && used > std::max(compact_min_bytes_, 2 * live) &&
         std::chrono::steady_clock::now() >= not_before_) {
         ++requested_;
         wake_.notify_one();
     }
-    return true;
 }
 
 CommitResult OrderedLogStore::Commit(const std::vector<Check>& checks, const std::vector<Mutation>& batch,
                                      std::string* err) {
+    Request mine{.checks = &checks, .batch = &batch};
+    {
+        std::unique_lock<std::mutex> q(queue_mu_);
+        queue_.push_back(&mine);
+        if (leading_) {
+            mine.turn.wait(q, [&] { return mine.state != Request::kWaits; });
+        } else {
+            leading_ = true;
+        }
+    }
+    if (mine.state != Request::kDone) LeadCommits();  // it is the first in the queue
+    if (err && mine.result == CommitResult::kUnknown) *err = mine.err;
+    return mine.result;
+}
+
+// Without memory for this the process has to end: the others would wait for ever, and what is
+// in the map may not be in the log.
+void OrderedLogStore::LeadCommits() noexcept {
+    std::vector<Request*>      group;
     std::unique_lock<TurnLock> lk(mu_);
     WaitForRoom(lk);
-    for (const auto& c : checks) {
-        if (!HoldsLocked(c)) return CommitResult::kConflict;
+    {
+        std::lock_guard<std::mutex> q(queue_mu_);
+        for (std::size_t bytes = 0; !queue_.empty() && bytes < kMaxGroupBytes; queue_.pop_front()) {
+            group.push_back(queue_.front());
+            bytes += BytesOf(*queue_.front()->batch);
+        }
     }
-    return CommitLocked(batch, err) ? CommitResult::kDone : CommitResult::kUnknown;
+    CommitLocked(group);
+    lk.unlock();
+    std::lock_guard<std::mutex> q(queue_mu_);
+    // Each of them is gone as soon as its thread goes on, so with the lock.
+    for (Request* r : group) {
+        r->state = Request::kDone;
+        r->turn.notify_one();
+    }
+    leading_ = !queue_.empty();
+    if (leading_) {
+        queue_.front()->state = Request::kLeads;
+        queue_.front()->turn.notify_one();
+    }
 }
 
 std::optional<std::string> OrderedLogStore::Get(const std::string& key) const {
@@ -529,6 +700,7 @@ std::vector<KV> OrderedLogStore::Scan(const ScanOptions& o, bool* has_more) cons
 }
 
 std::size_t OrderedLogStore::DeletePrefix(const std::string& prefix, std::string* err) {
+    static const std::vector<Check> kNoChecks;
     std::unique_lock<TurnLock> lk(mu_);
     WaitForRoom(lk);
     std::vector<Mutation> batch;
@@ -536,7 +708,11 @@ std::size_t OrderedLogStore::DeletePrefix(const std::string& prefix, std::string
          ++it) {
         batch.push_back({Mutation::kDel, it->first, {}});
     }
-    return CommitLocked(batch, err) ? batch.size() : 0;
+    Request mine{.checks = &kNoChecks, .batch = &batch};
+    CommitLocked({&mine});
+    if (mine.result == CommitResult::kDone) return batch.size();
+    if (err) *err = mine.err;
+    return 0;
 }
 
 std::size_t OrderedLogStore::LiveBytes() const {

@@ -256,4 +256,10 @@ std::optional<std::string> StateDir::NewStoreId(const std::string& dir, std::str
     return s.store_id;
 }
 
+std::optional<std::string> StateDir::DropDamagedEnd(const std::string& dir, std::string* err) {
+    std::string id = RandomId();
+    if (!OrderedLogStore::DropDamagedEnd(Paths(dir).log, {{Mutation::kPut, kStoreIdKey, id}}, err)) return std::nullopt;
+    return id;
+}
+
 }  // namespace kvcache::node::session

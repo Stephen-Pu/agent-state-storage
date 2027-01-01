@@ -30,6 +30,8 @@ constexpr std::size_t kBlock       = 512;
 constexpr char     kFileMagic[] = "\x10\0\0\0ASTATE\r\n";
 constexpr uint32_t kDev         = 0x80000000u;
 constexpr uint32_t kRecMagic    = 0x43E5B2A7u;
+constexpr uint32_t kMarkMagic   = 0x91C6D84Bu;
+constexpr std::size_t kMark     = 40;
 constexpr uint8_t  kTypeBatch   = 1;
 constexpr uint32_t kKnown       = 0;  // features
 
@@ -37,15 +39,19 @@ void PutCrc(std::string* out, std::size_t from) {
     PutU32(out, Crc32(reinterpret_cast<const uint8_t*>(out->data()) + from, out->size() - from));
 }
 
-void PutBody(std::string* out, const std::vector<Mutation>& batch) {
-    PutU32(out, static_cast<uint32_t>(batch.size()));
-    for (const auto& m : batch) {
-        out->push_back(static_cast<char>(m.op));
-        PutU32(out, static_cast<uint32_t>(m.key.size()));
-        out->append(m.key);
-        const std::size_t vlen = m.op == Mutation::kPut ? m.value.size() : 0;
-        PutU32(out, static_cast<uint32_t>(vlen));
-        out->append(m.value.data(), vlen);
+void PutBody(std::string* out, const std::vector<const std::vector<Mutation>*>& batches) {
+    std::size_t count = 0;
+    for (const auto* b : batches) count += b->size();
+    PutU32(out, static_cast<uint32_t>(count));
+    for (const auto* b : batches) {
+        for (const auto& m : *b) {
+            out->push_back(static_cast<char>(m.op));
+            PutU32(out, static_cast<uint32_t>(m.key.size()));
+            out->append(m.key);
+            const std::size_t vlen = m.op == Mutation::kPut ? m.value.size() : 0;
+            PutU32(out, static_cast<uint32_t>(vlen));
+            out->append(m.value.data(), vlen);
+        }
     }
 }
 
@@ -114,26 +120,52 @@ bool IsZero(std::span<const uint8_t> s) {
     return std::all_of(s.begin(), s.end(), [](uint8_t b) { return b == 0; });
 }
 
+bool IsMark(const uint8_t* p, uint64_t epoch) {
+    return GetU32(p) == kMarkMagic && GetU64(p + 8) == epoch && Crc32(p, kMark - 4) == GetU32(p + kMark - 4);
+}
+
 bool IsRecHeader(const uint8_t* p) {
     return GetU32(p) == kRecMagic && Crc32(p, kRecHeader - 4) == GetU32(p + kRecHeader - 4);
 }
+
+uint32_t Version(bool dev) { return dev ? kDev | kV2DevRevision << 8 | 2 : 2; }
 
 }  // namespace
 
 std::string EncodeFileHeader(const LogHeader& h) {
     std::string out(kFileMagic, sizeof(kFileMagic) - 1);
-    PutU32(&out, 2 | (h.dev ? kDev : 0));
+    PutU32(&out, Version(h.dev));
     PutU32(&out, h.features);
     PutU32(&out, 0);
     PutU64(&out, h.epoch);
     out.resize(kFileHeader - 4, '\0');
     PutCrc(&out, 0);
+    out.resize(kFirstRecordV2, '\0');
+    const std::string mark = EncodeMark(h.epoch, AckMark{});
+    for (const int which : {0, 1}) out.replace(MarkOffset(which), mark.size(), mark);
+    return out;
+}
+
+std::string EncodeMark(uint64_t epoch, const AckMark& m) {
+    std::string out;
+    PutU32(&out, kMarkMagic);
+    PutU32(&out, 0);
+    PutU64(&out, epoch);
+    PutU64(&out, m.number);
+    PutU64(&out, m.end);
+    PutU32(&out, 0);
+    PutCrc(&out, 0);
     return out;
 }
 
 std::string EncodeBatch(LogFormat f, uint64_t number, const std::vector<Mutation>& batch, std::size_t at) {
+    return EncodeBatches(f, number, {&batch}, at);
+}
+
+std::string EncodeBatches(LogFormat f, uint64_t number, const std::vector<const std::vector<Mutation>*>& batches,
+                          std::size_t at) {
     std::string body;
-    PutBody(&body, batch);
+    PutBody(&body, batches);
     std::string out;
     if (f == LogFormat::kV1) {
         out.reserve(body.size() + 8);
@@ -165,22 +197,38 @@ std::optional<LogReader> LogReader::Open(LogFormat f, std::string path, std::spa
     };
     const uint8_t* p = file.data();
     // The header is on disk before the log gets its name, so this is no crash.
+    const auto damaged = [&] {
+        return fail("the beginning of the log is damaged, or this is no session log. Nothing is deleted. Restore the log from a backup.");
+    };
     if (file.size() < kFileHeader || Crc32(p, kFileHeader - 4) != GetU32(p + kFileHeader - 4) ||
         std::memcmp(p, kFileMagic, sizeof(kFileMagic) - 1) != 0) {
-        return fail("the beginning of the log is damaged, or this is no session log. Nothing is deleted. Restore the log from a backup.");
+        return damaged();
     }
     const uint32_t version = GetU32(p + 12);
     r.header_.features     = GetU32(p + 16);
     r.header_.epoch        = GetU64(p + 24);
     r.header_.dev          = (version & kDev) != 0;
-    if ((version & ~kDev) != 2 || (r.header_.features & ~kKnown) != 0) {
+    if (r.header_.dev && (version & 0xFF) == 2 && version != Version(true)) {
+        return fail("written by another development version, whose format was not final");
+    }
+    if (version != Version(r.header_.dev) || (r.header_.features & ~kKnown) != 0) {
         return fail("written by a newer version of kvstore-node, which this one cannot read");
     }
     if (r.header_.dev == v2_is_final) {
         return fail(r.header_.dev ? "written by a development version, whose format was not final"
                                   : "written by a released version; this is a development version");
     }
-    r.off_ = kFileHeader;
+    if (file.size() < kFirstRecordV2) return damaged();
+    for (const int which : {0, 1}) {
+        const uint8_t* mark = p + MarkOffset(which);
+        if (!IsMark(mark, r.header_.epoch)) {
+            r.marks_good_ = false;
+        } else if (r.which_ < 0 || GetU64(mark + 16) > r.mark_.number) {
+            r.which_ = which;
+            r.mark_  = {GetU64(mark + 16), GetU64(mark + 24)};
+        }
+    }
+    r.off_ = kFirstRecordV2;
     return r;
 }
 
@@ -213,42 +261,42 @@ LogReader::Next LogReader::ReadV1(std::vector<Mutation>* batch) {
 }
 
 LogReader::Next LogReader::ReadV2(std::vector<Mutation>* batch) {
-    if (off_ == file_.size()) return Next::kEnd;
-    const std::size_t pad = Padding(off_);
-    // Less than a header: no record that was acknowledged is this short.
-    if (file_.size() - off_ < pad + kRecHeader) {
-        return IsZero(file_.subspan(off_, std::min(pad, file_.size() - off_))) ? Next::kTorn : DamagedV2(off_);
-    }
-    const std::size_t at = off_ + pad;
-    const uint8_t*    h  = file_.data() + at;
-    if (!IsZero(file_.subspan(off_, pad))) return DamagedV2(at);
-    if (!IsRecHeader(h)) {
-        // The file grew, but nothing of the record was written.
-        return IsZero(file_.subspan(at)) ? Next::kTorn : DamagedV2(at);
-    }
+    if (off_ == file_.size()) return which_ >= 0 && number_ > mark_.number ? Next::kEnd : UnreadableV2(off_);
+    const std::size_t at = off_ + Padding(off_);
+    if (file_.size() < at + kRecHeader) return UnreadableV2(file_.size());
+    const uint8_t* h = file_.data() + at;
+    if (!IsZero(file_.subspan(off_, at - off_)) || !IsRecHeader(h)) return UnreadableV2(at + 1);
     const uint64_t    blen = GetU64(h + 16);
     const std::size_t left = file_.size() - at - kRecHeader;
-    if (GetU32(h + 4) != kTypeBatch || GetU64(h + 8) != number_) return DamagedV2(at);
-    if (blen > left || left - blen < 4) return Next::kTorn;  // the header is good, so the length is
-    const uint8_t* body = h + kRecHeader;
-    if (Crc32(body, blen) != GetU32(body + blen)) {
-        // The block of the header was written. Another one may not have been.
-        const bool last = left - blen == 4;
-        return last && persist::HasUnwrittenBlock(file_, (at / kBlock + 1) * kBlock) ? Next::kTorn : DamagedV2(at);
-    }
-    if (DecodeBody(body, blen, batch) != blen) return DamagedV2(at);
-    off_ = at + kRecHeader + blen + 4;
+    if (blen > left || left - blen < 4) return UnreadableV2(file_.size());  // the header is good, so the length is
+    const uint8_t*    body = h + kRecHeader;
+    const std::size_t end  = at + kRecHeader + blen + 4;
+    const bool        whole = Crc32(body, blen) == GetU32(body + blen);
+    if (!whole) return UnreadableV2(end);
+    // No crash makes a whole record that does not belong here.
+    const bool belongs = GetU32(h + 4) == kTypeBatch && GetU64(h + 8) == number_ && DecodeBody(body, blen, batch) == blen &&
+                         (which_ < 0 || number_ != mark_.number || end == mark_.end);
+    if (!belongs) return UnreadableV2(end, /*can_be_torn=*/false);
+    off_ = end;
     ++number_;
     return Next::kBatch;
 }
 
-// The record that starts at `at` cannot be read.
-LogReader::Next LogReader::DamagedV2(std::size_t at) {
-    bool follow = false;
-    for (std::size_t i = at + 1; !follow && i + kRecHeader <= file_.size(); ++i) {
-        follow = IsRecHeader(file_.data() + i) && GetU64(file_.data() + i + 8) > number_;
+// The next record cannot be read. Another one cannot start before `rest`.
+LogReader::Next LogReader::UnreadableV2(std::size_t rest, bool can_be_torn) {
+    for (std::size_t i = rest; !follow_ && i + kRecHeader <= file_.size(); ++i) {
+        follow_ = IsRecHeader(file_.data() + i) && GetU64(file_.data() + i + 8) > number_;
     }
-    why_ = persist::DamagedLog(path_, off_, follow ? 0 : file_.size() - off_, file_.size());
+    if (can_be_torn && marks_good_ && number_ > mark_.number && !follow_) return Next::kTorn;
+    const std::string at = std::to_string(off_);
+    if (follow_) {
+        why_ = path_ + " is corrupt at offset " + at + "; records may follow it, so nothing is deleted. Restore the log from a backup.";
+    } else {
+        why_ = path_ + ": the log cannot be read after " + at + " bytes, and " +
+               (which_ < 0 ? "both marks that tell up to where it was acknowledged are damaged"
+                           : "something acknowledged may be there") +
+               ". Nothing is deleted. Restore the log from a backup, or, to give up what comes after, start the node once with --drop-damaged-end.";
+    }
     return Next::kDamaged;
 }
 

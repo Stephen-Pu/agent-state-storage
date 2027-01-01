@@ -3,6 +3,7 @@
 #include "session/log_format.h"
 
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <cstdint>
 #include <span>
 #include <string>
@@ -11,11 +12,15 @@
 #include "../persist/log_damage.h"
 #include "persist/crc32.h"
 
+using kvcache::node::session::AckMark;
 using kvcache::node::session::EncodeBatch;
 using kvcache::node::session::EncodeFileHeader;
+using kvcache::node::session::EncodeMark;
+using kvcache::node::session::kFirstRecordV2;
 using kvcache::node::session::LogFormat;
 using kvcache::node::session::LogHeader;
 using kvcache::node::session::LogReader;
+using kvcache::node::session::MarkOffset;
 using kvcache::node::session::Mutation;
 using Next  = LogReader::Next;
 using Batch = std::vector<Mutation>;
@@ -37,17 +42,26 @@ const std::vector<Batch> kBatches = {
     {Put("a", "1"), Put("b", std::string("\0bin\xff", 5))},
     {Del("a")},
     {Put("", "")},
-    {Put("long", std::string(1217, 'x')), Del("b")},  // ends just before a block, so zeros follow
+    {Put("long", std::string(1281, 'x')), Del("b")},  // ends just before a block, so zeros follow
     {},
     {Put("c", std::string(300, 'y'))},
 };
 
-std::string Encode(LogFormat f, const std::vector<Batch>& batches, std::vector<std::size_t>* ends = nullptr) {
+void SetMark(std::string* log, int which, const AckMark& m, uint64_t epoch = 1) {
+    const std::string mark = EncodeMark(epoch, m);
+    log->replace(MarkOffset(which), mark.size(), mark);
+}
+
+// A log whose first `acked` records were acknowledged; by default all of them.
+std::string Encode(LogFormat f, const std::vector<Batch>& batches, std::vector<std::size_t>* ends = nullptr,
+                   std::size_t acked = SIZE_MAX) {
     std::string log = f == LogFormat::kV2 ? EncodeFileHeader(LogHeader{}) : "";
     uint64_t number = 1;
     for (const auto& b : batches) {
-        log += EncodeBatch(f, number++, b, log.size());
+        log += EncodeBatch(f, number, b, log.size());
         if (ends) ends->push_back(log.size());
+        if (f == LogFormat::kV2 && number <= acked) SetMark(&log, number % 2, {number, log.size()});
+        ++number;
     }
     return log;
 }
@@ -62,6 +76,8 @@ struct Result {
     Next                     end    = Next::kDamaged;
     std::size_t              offset = 0;
     std::string              why;
+    bool                     marks_good = false, follow = false;
+    uint64_t                 marked     = 0;
 };
 Result ReadAll(LogFormat f, const std::string& log) {
     Result r;
@@ -71,6 +87,9 @@ Result ReadAll(LogFormat f, const std::string& log) {
     while ((r.end = reader->Read(&b)) == Next::kBatch) r.batches.push_back(Show(b));
     r.offset = reader->offset();
     r.why    = reader->why();
+    r.marks_good = reader->marks_good();
+    r.marked     = reader->mark().number;
+    r.follow     = reader->records_follow();
     return r;
 }
 
@@ -114,8 +133,8 @@ TEST(LogFormatV1, IsTheOneOfM1) {
 TEST_P(LogFormatTest, EveryCutOfTheLastRecordIsTorn) {
     for (std::size_t n = 1; n <= kBatches.size(); ++n) {
         std::vector<std::size_t> ends;
-        const std::string log  = Encode(GetParam(), {kBatches.begin(), kBatches.begin() + n}, &ends);
-        const std::size_t from = n == 1 ? (GetParam() == LogFormat::kV2 ? 64 : 0) : ends[n - 2];
+        const std::string log  = Encode(GetParam(), {kBatches.begin(), kBatches.begin() + n}, &ends, n - 1);
+        const std::size_t from = n == 1 ? (GetParam() == LogFormat::kV2 ? kFirstRecordV2 : 0) : ends[n - 2];
         for (const auto& cut : kvcache::test::Unfinished(log, from)) {
             SCOPED_TRACE(std::to_string(n) + " records, " + std::to_string(cut.size()) + " of " + std::to_string(log.size()) + " bytes");
             const Result r = ReadAll(GetParam(), cut);
@@ -126,39 +145,156 @@ TEST_P(LogFormatTest, EveryCutOfTheLastRecordIsTorn) {
     }
 }
 
-// A record can start anywhere in a block, and a crash can leave out any block. Only if
-// that is the one of the header can the record not be told from acknowledged ones that
-// were wiped, so the log is not opened.
+// The same bytes, but the record was acknowledged. Then a part that is missing is a loss.
+TEST(LogFormatV2, NoCutOfAnAcknowledgedRecordIsTorn) {
+    for (std::size_t n = 1; n <= kBatches.size(); ++n) {
+        std::vector<std::size_t> ends;
+        const std::string log  = Encode(LogFormat::kV2, {kBatches.begin(), kBatches.begin() + n}, &ends);
+        const std::size_t from = n == 1 ? kFirstRecordV2 : ends[n - 2];
+        auto cuts = kvcache::test::Unfinished(log, from);
+        cuts.push_back(log.substr(0, from));  // nothing is left of it
+        for (const auto& cut : cuts) {
+            SCOPED_TRACE(std::to_string(n) + " records, " + std::to_string(cut.size()) + " of " + std::to_string(log.size()) + " bytes");
+            if (cut == log) continue;  // zeros over zeros
+            const Result r = ReadAll(LogFormat::kV2, cut);
+            ASSERT_EQ(r.end, Next::kDamaged);
+            ASSERT_EQ(r.batches.size(), n - 1);
+            ASSERT_EQ(r.offset, from);
+            ASSERT_FALSE(r.follow);
+            ASSERT_NE(r.why.find("--drop-damaged-end"), std::string::npos) << r.why;
+        }
+    }
+}
+
+// A record can start anywhere in a block, and a crash can leave out any block, that of the
+// header too.
 TEST(LogFormatV2, AnUnwrittenBlockIsTornWhereverTheRecordStarts) {
-    int wiped = 0;
     for (std::size_t pad = 0; pad < 520; ++pad) {
         std::vector<std::size_t> ends;
-        const std::string log = Encode(LogFormat::kV2, {{Put("p", std::string(pad, 'p'))}, {Put("k", std::string(900, 'v'))}}, &ends);
+        const std::string log = Encode(LogFormat::kV2, {{Put("p", std::string(pad, 'p'))}, {Put("k", std::string(900, 'v'))}}, &ends, 1);
         const std::size_t header = log.find_first_not_of('\0', ends[0]);
         ASSERT_LE(header % 512, 512u - 32) << "the header is in two blocks";
         for (const auto& cut : kvcache::test::Unfinished(log, ends[0])) {
-            const bool   only_header = cut.size() == log.size() && cut[header] == '\0' &&
-                                     cut.find_first_not_of('\0', header) != std::string::npos;
             const Result r = ReadAll(LogFormat::kV2, cut);
-            ASSERT_EQ(r.end, only_header ? Next::kDamaged : Next::kTorn) << "pad " << pad << ", " << cut.size() << " bytes: " << r.why;
+            ASSERT_EQ(r.end, Next::kTorn) << "pad " << pad << ", " << cut.size() << " bytes: " << r.why;
             ASSERT_EQ(r.batches.size(), 1u);
-            wiped += only_header;
         }
     }
-    EXPECT_GT(wiped, 0);
+}
+
+// --- up to where the log is acknowledged
+
+TEST(LogFormatV2, TheNewestGoodMarkCounts) {
+    for (const int newest : {0, 1}) {
+        std::vector<std::size_t> ends;
+        std::string log = Encode(LogFormat::kV2, kBatches, &ends, 0);
+        SetMark(&log, newest, {3, ends[2]});
+        SetMark(&log, 1 - newest, {2, ends[1]});
+        Result r = ReadAll(LogFormat::kV2, log);
+        EXPECT_EQ(r.end, Next::kEnd) << r.why;  // whole records may follow: written, not yet acknowledged
+        EXPECT_EQ(r.batches.size(), kBatches.size());
+        EXPECT_EQ(r.marked, 3u);
+        EXPECT_TRUE(r.marks_good);
+        log[MarkOffset(newest) + 9] ^= 1;
+        r = ReadAll(LogFormat::kV2, log);
+        EXPECT_EQ(r.end, Next::kEnd) << r.why;
+        EXPECT_EQ(r.marked, 2u);
+        EXPECT_FALSE(r.marks_good);
+    }
+}
+
+// While a record is written nobody touches the marks. So with a bad one a bad record is no
+// crash: the mark may have said that it was acknowledged.
+TEST(LogFormatV2, ABadMarkAndABadRecordAreDamage) {
+    std::vector<std::size_t> ends;
+    const std::string log = Encode(LogFormat::kV2, kBatches, &ends, kBatches.size() - 1);
+    const std::string cut = log.substr(0, log.size() - 3);
+    ASSERT_EQ(ReadAll(LogFormat::kV2, cut).end, Next::kTorn);
+    for (const int which : {0, 1}) {
+        std::string bad = cut;
+        std::fill_n(bad.begin() + static_cast<std::ptrdiff_t>(MarkOffset(which)), 512, '\0');
+        const Result r = ReadAll(LogFormat::kV2, bad);
+        EXPECT_EQ(r.end, Next::kDamaged) << which;
+        EXPECT_FALSE(r.follow);
+    }
+}
+
+TEST(LogFormatV2, WithoutAnyMarkNothingIsSure) {
+    std::string log = Encode(LogFormat::kV2, kBatches);
+    SetMark(&log, 0, {6, log.size()}, /*epoch=*/2);  // of another log
+    log[MarkOffset(1)] ^= 1;
+    const Result r = ReadAll(LogFormat::kV2, log);
+    EXPECT_EQ(r.end, Next::kDamaged);
+    EXPECT_EQ(r.batches.size(), kBatches.size());
+    EXPECT_FALSE(r.follow);
+    EXPECT_NE(r.why.find("--drop-damaged-end"), std::string::npos) << r.why;
+}
+
+TEST(LogFormatV2, AMarkThatDoesNotFitTheRecordsIsDamage) {
+    std::vector<std::size_t> ends;
+    std::string log = Encode(LogFormat::kV2, kBatches, &ends);
+    SetMark(&log, kBatches.size() % 2, {kBatches.size(), ends.back() + 1});
+    EXPECT_EQ(ReadAll(LogFormat::kV2, log).end, Next::kDamaged);
+}
+
+TEST(LogFormatV2, TheMarksAreInBlocksOfTheirOwn) {
+    EXPECT_NE(MarkOffset(0) / 4096, MarkOffset(1) / 4096);
+    for (const int which : {0, 1}) {
+        EXPECT_GE(MarkOffset(which), 4096u);
+        EXPECT_LE(MarkOffset(which) + 4096, kFirstRecordV2);
+    }
+}
+
+// A value may hold a copy of records that are further up. Without its header an unfinished
+// record is just bytes, and those in it are no records that follow.
+TEST(LogFormatV2, CopiesOfOlderRecordsDoNotFollow) {
+    std::vector<std::size_t> ends;
+    std::string log = Encode(LogFormat::kV2, {{Put("a", "1")}, {Put("b", "2")}}, &ends);
+    const std::string older = log.substr(kFirstRecordV2);
+    log += EncodeBatch(LogFormat::kV2, 3, {Put("copy", older + older)}, log.size());
+    std::fill_n(log.begin() + static_cast<std::ptrdiff_t>(ends[1]), 48, '\0');
+    const Result r = ReadAll(LogFormat::kV2, log);
+    EXPECT_EQ(r.end, Next::kTorn) << r.why;
+    EXPECT_EQ(r.batches.size(), 2u);
+}
+
+// If a record follows, there is more to lose than the end, whatever the marks say. A copy of
+// records in a value of the unfinished one does not follow.
+TEST(LogFormatV2, ACutNeedsTheEndOfTheLog) {
+    std::vector<std::size_t> ends;
+    std::string log = Encode(LogFormat::kV2, {{Put("a", "1")}, {Put("b", "2")}, {Put("c", "3")}}, &ends, 1);
+    log[ends[1] - 1] ^= 1;
+    Result r = ReadAll(LogFormat::kV2, log);
+    EXPECT_EQ(r.end, Next::kDamaged);
+    EXPECT_TRUE(r.follow);
+
+    ends.clear();
+    log = Encode(LogFormat::kV2, {{Put("a", "1")}, {Put("copy", EncodeBatch(LogFormat::kV2, 9, {Put("x", "")}, 0))}}, &ends, 1);
+    log.back() ^= 1;
+    r = ReadAll(LogFormat::kV2, log);
+    EXPECT_EQ(r.end, Next::kTorn) << r.why;
 }
 
 // Whatever byte is damaged, no batch is missing without an error, and none is wrong.
 TEST(LogFormatV2, EveryByteOfTheFileCounts) {
     const std::string log = Encode(LogFormat::kV2, kBatches);
     for (std::size_t i = 0; i < log.size(); ++i) {
+        if (i == 64) i = MarkOffset(0);  // nothing is in between
+        if (i == MarkOffset(0) + 64) i = MarkOffset(1);
+        if (i == MarkOffset(1) + 64) i = kFirstRecordV2;
+        const bool mark = i >= MarkOffset(0) && i < kFirstRecordV2;
         for (const int mask : {0x01, 0x80, 0xFF}) {
             std::string bad = log;
             bad[i]          = static_cast<char>(bad[i] ^ mask);
             const Result r  = ReadAll(LogFormat::kV2, bad);
+            if (mark) {
+                ASSERT_EQ(r.end, Next::kEnd) << "byte " << i << " mask " << mask << ": " << r.why;
+                ASSERT_EQ(r.batches.size(), kBatches.size());
+                continue;
+            }
             ASSERT_TRUE(!r.open_error.empty() || r.end == Next::kDamaged) << "byte " << i << " mask " << mask;
             for (std::size_t b = 0; b < r.batches.size(); ++b) ASSERT_TRUE(r.batches[b] == Show(kBatches[b])) << i;
-            if (r.open_error.empty()) ASSERT_NE(r.why.find("the.log"), std::string::npos);
+            ASSERT_NE((r.open_error + r.why).find("the.log"), std::string::npos);
         }
     }
 }
@@ -182,12 +318,37 @@ TEST(LogFormatV2, EveryByteOfTheLastRecordCounts) {
 // Only the last record can be one that was not written.
 TEST(LogFormatV2, AWipedBlockBeforeOtherRecordsIsDamage) {
     const std::string log = Encode(LogFormat::kV2, {{Put("k", std::string(2000, 'v'))}, {Put("next", "1")}});
-    for (std::size_t b = 0; b + 512 < log.size(); b += 512) {
+    for (std::size_t b = kFirstRecordV2; b + 512 < log.size(); b += 512) {
         std::string bad = log;
         std::fill_n(bad.begin() + static_cast<std::ptrdiff_t>(b), 512, '\0');
         const Result r = ReadAll(LogFormat::kV2, bad);
-        EXPECT_TRUE(!r.open_error.empty() || r.end == Next::kDamaged) << b;
+        EXPECT_EQ(r.end, Next::kDamaged) << b;
         EXPECT_TRUE(r.batches.empty());
+    }
+}
+
+std::string WithVersion(const std::string& version) {
+    std::string log = EncodeFileHeader(LogHeader{});
+    log.replace(12, 4, version);
+    const uint32_t crc = kvcache::node::persist::Crc32(reinterpret_cast<const uint8_t*>(log.data()), 60);
+    for (std::size_t i = 0; i < 4; ++i) log[60 + i] = static_cast<char>(crc >> (8 * i));
+    return log;
+}
+
+TEST(LogFormatV2, ANewerVersionIsRefused) {
+    for (const char* version : {"\3\0\0\0", "\3\1\0\x80", "\2\1\0\0"}) {
+        const Result r = ReadAll(LogFormat::kV2, WithVersion(std::string(version, 4)));
+        EXPECT_NE(r.open_error.find("newer version"), std::string::npos) << r.open_error;
+    }
+}
+
+// A development version before this one wrote a V2 log without marks. It must not look as if the
+// marks were damaged: the way out of that would give up all that is in it.
+TEST(LogFormatV2, ALogOfAnEarlierDevelopmentVersionIsNoDamage) {
+    const std::string log = WithVersion(std::string("\2\0\0\x80", 4)).substr(0, 64);
+    for (const std::size_t more : {0, 1000, 20000}) {
+        const Result r = ReadAll(LogFormat::kV2, log + std::string(more, 'x'));
+        EXPECT_NE(r.open_error.find("development version"), std::string::npos) << more << ": " << r.open_error << r.why;
     }
 }
 
@@ -209,10 +370,11 @@ TEST(LogFormatV2, ACopyOfAnOlderRecordDoesNotFollow) {
     log += first;
     const std::size_t from = log.size();
     log += EncodeBatch(LogFormat::kV2, 2, {Put("copy", first)}, from);
+    SetMark(&log, 0, {2, log.size()});
     log.back() ^= 0x10;
     const Result r = ReadAll(LogFormat::kV2, log);
     ASSERT_EQ(r.end, Next::kDamaged);
-    EXPECT_NE(r.why.find("cut the file to " + std::to_string(from) + " bytes"), std::string::npos) << r.why;
+    EXPECT_NE(r.why.find("after " + std::to_string(from) + " bytes"), std::string::npos) << r.why;
 }
 
 TEST(LogFormatV2, TheMessageSaysWhetherRecordsFollow) {
@@ -220,7 +382,7 @@ TEST(LogFormatV2, TheMessageSaysWhetherRecordsFollow) {
     const std::string log = Encode(LogFormat::kV2, kBatches, &ends);
     for (std::size_t n = 0; n < kBatches.size(); ++n) {
         const std::size_t end  = ends[n];
-        const std::size_t from = n == 0 ? 64 : ends[n - 1];
+        const std::size_t from = n == 0 ? kFirstRecordV2 : ends[n - 1];
         for (const std::size_t at : {end - 1, end - 38}) {  // in the content, in the header or what is before it
             if (at < from) continue;
             std::string bad = log;
@@ -228,7 +390,7 @@ TEST(LogFormatV2, TheMessageSaysWhetherRecordsFollow) {
             const Result r  = ReadAll(LogFormat::kV2, bad);
             ASSERT_EQ(r.end, Next::kDamaged);
             const bool last = n + 1 == kBatches.size();
-            EXPECT_EQ(r.why.find("cut the file to " + std::to_string(from) + " bytes") != std::string::npos, last) << r.why;
+            EXPECT_EQ(r.why.find("after " + std::to_string(from) + " bytes") != std::string::npos, last) << r.why;
             EXPECT_EQ(r.why.find("records may follow it") != std::string::npos, !last) << r.why;
         }
     }
@@ -240,7 +402,7 @@ TEST(LogFormatV2, AGapInTheNumbersIsDamage) {
         log += EncodeBatch(LogFormat::kV2, 1, {Put("a", "1")}, log.size());
         log += EncodeBatch(LogFormat::kV2, second, {Put("b", "2")}, log.size());
         const Result r = ReadAll(LogFormat::kV2, log);
-        EXPECT_EQ(r.end, Next::kDamaged) << second;
+        EXPECT_EQ(r.end, Next::kDamaged) << second;  // although no mark covers it
         EXPECT_EQ(r.batches.size(), 1u);
     }
 }
@@ -250,11 +412,14 @@ TEST(LogFormatV2, TheHeaderIsReadBack) {
     h.epoch = 7;
     std::string err;
     const std::string log = EncodeFileHeader(h);
-    ASSERT_EQ(log.size(), 64u);
+    ASSERT_EQ(log.size(), kFirstRecordV2);
     auto r = LogReader::Open(LogFormat::kV2, "the.log", Bytes(log), &err);
     ASSERT_TRUE(r.has_value()) << err;
     EXPECT_EQ(r->header().epoch, 7u);
     EXPECT_EQ(r->next_number(), 1u);
+    EXPECT_TRUE(r->marks_good());
+    EXPECT_EQ(r->mark().number, 0u);
+    EXPECT_EQ(r->mark().end, kFirstRecordV2);
 }
 
 // The header is on disk before the log gets its name. So a log without one has
@@ -294,8 +459,8 @@ TEST(LogFormat, EachRefusesTheOther) {
         LogHeader h;
         h.dev = dev;
         const std::string header = EncodeFileHeader(h);
-        for (const std::string& rest : {std::string(), Encode(LogFormat::kV2, kBatches).substr(64),
-                                        EncodeBatch(LogFormat::kV2, 1, {Put("zeros", std::string(5000, '\0'))}, 64),
+        for (const std::string& rest : {std::string(), Encode(LogFormat::kV2, kBatches).substr(kFirstRecordV2),
+                                        EncodeBatch(LogFormat::kV2, 1, {Put("zeros", std::string(5000, '\0'))}, kFirstRecordV2),
                                         std::string(5000, '\0')}) {
             const Result r1 = ReadAll(LogFormat::kV1, header + rest);
             EXPECT_EQ(r1.end, Next::kDamaged) << rest.size();

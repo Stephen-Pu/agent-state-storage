@@ -53,6 +53,11 @@ extern "C" int fsync(int fd) {
     if (const int e = Step("fsync", "", fd)) return errno = e, -1;
     return real(fd);
 }
+extern "C" ssize_t pwrite(int fd, const void* data, size_t n, off_t at) {
+    static const auto real = Real("pwrite", &::pwrite);
+    if (const int e = Step("pwrite", "", fd)) return errno = e, -1;
+    return real(fd, data, n, at);
+}
 extern "C" int open(const char* path, int flags, ...) {
     static const auto real = reinterpret_cast<int (*)(const char*, int, ...)>(::dlsym(RTLD_NEXT, "open"));
     int mode = 0;
@@ -265,7 +270,12 @@ TEST_F(StateDirTest, TheUpgradeKeepsEverything) {
     const Content     all = MakeOld(dir_);
     const std::string log = ReadFile(dir_ / "records.log");
     WriteFile(dir_ / "records.log.compact", "left by a crash");
-    WriteFile(dir_ / "state.log.tmp", std::string(12 << 20, 'x'));  // also, and longer than what comes
+    // Also of a try that had more to write.
+    int parts = 0;
+    ASSERT_TRUE(WriteLog((dir_ / "state.log.tmp").string(), kV2, [&](std::vector<Mutation>* batch) {
+        *batch = {{Mutation::kPut, "left", std::string(1 << 20, 'x')}};
+        return ++parts <= 12;
+    }, &err_)) << err_;
     std::string id;
     for (const auto& o : {kUpgrade, StateDirOptions{}, kUpgrade}) {
         auto s = Open(o);
@@ -301,7 +311,7 @@ TEST_F(StateDirTest, DamageToTheEndOfAWrittenLogIsFound) {
             EXPECT_EQ(All(*s).size(), 2u);
         }
         std::string log = ReadFile(path);
-        log.replace(7168, 1024, 1024, '\0');
+        log.replace((f == kV2 ? kvcache::node::session::kFirstRecordV2 : 0) + 7168, 1024, 1024, '\0');
         WriteFile(path, log);
         EXPECT_EQ(OrderedLogStore::Open(path, f, &err_), nullptr);
         EXPECT_EQ(ReadFile(path), log);
@@ -549,6 +559,10 @@ TEST_F(StateDirTest, EachStepIsOnTheDiskBeforeTheNext) {
         std::vector<std::string>  steps;
         g_step = [&](const std::string& call, const std::string& path, int fd) {
             struct stat st {};
+            if (call == "pwrite") {  // leaves the size as it is
+                if (::fstat(fd, &st) == 0) size_at_sync.erase(st.st_ino);
+                return 0;
+            }
             if (call == "fsync") {
                 if (::fstat(fd, &st) != 0) return 0;
                 if (st.st_ino == top.st_ino) unsynced.clear();
@@ -610,15 +624,50 @@ TEST_F(StateDirTest, ARestoredBackupGetsANewStoreId) {
     EXPECT_EQ(s->store->Get(Key("t", "Rk")), "v");
 }
 
+TEST_F(StateDirTest, WhoGivesUpTheEndOfTheLogGetsANewStoreId) {
+    std::string id;
+    {
+        auto s = Open(kNew);
+        ASSERT_TRUE(s) << err_;
+        id = s->store_id;
+        ASSERT_TRUE(s->store->Apply({{Mutation::kPut, Key("t", "Rk"), "v"}}, &err_));
+        EXPECT_FALSE(StateDir::DropDamagedEnd(dir_.string(), &err_)) << "the node is running";
+    }
+    EXPECT_FALSE(StateDir::DropDamagedEnd(dir_.string(), &err_)) << "nothing is damaged";
+    {
+        auto s = Open();
+        ASSERT_TRUE(s) << err_;
+        EXPECT_EQ(s->store_id, id);
+        ASSERT_TRUE(s->store->Apply({{Mutation::kPut, Key("t", "Rl"), "w"}}, &err_));
+    }
+    std::string log = ReadFile(dir_ / "state.log");
+    log.back() ^= 1;
+    WriteFile(dir_ / "state.log", log);
+    EXPECT_FALSE(Open());
+    EXPECT_NE(err_.find("--drop-damaged-end"), std::string::npos) << err_;
+    const auto made = StateDir::DropDamagedEnd(dir_.string(), &err_);
+    ASSERT_TRUE(made) << err_;
+    EXPECT_EQ(made->size(), 32u);
+    EXPECT_NE(*made, id);
+    auto s = Open();
+    ASSERT_TRUE(s) << err_;
+    EXPECT_EQ(s->store_id, *made);
+    EXPECT_EQ(s->store->Get(Key("t", "Rk")), "v");
+    EXPECT_FALSE(s->store->Get(Key("t", "Rl")));
+}
+
 TEST_F(StateDirTest, OnlyANewDirectoryHasAStoreId) {
     MakeOld(dir_);
-    EXPECT_FALSE(StateDir::NewStoreId(dir_.string(), &err_));
-    EXPECT_NE(err_, "");
-    EXPECT_FALSE(fs::exists(dir_ / "state.log"));
-    err_.clear();
-    EXPECT_FALSE(StateDir::NewStoreId((root_ / "typo").string(), &err_));
-    EXPECT_NE(err_, "");
-    EXPECT_FALSE(fs::exists(root_ / "typo"));
+    for (const auto change : {&StateDir::NewStoreId, &StateDir::DropDamagedEnd}) {
+        err_.clear();
+        EXPECT_FALSE(change(dir_.string(), &err_));
+        EXPECT_NE(err_, "");
+        EXPECT_FALSE(fs::exists(dir_ / "state.log"));
+        err_.clear();
+        EXPECT_FALSE(change((root_ / "typo").string(), &err_));
+        EXPECT_NE(err_, "");
+        EXPECT_FALSE(fs::exists(root_ / "typo"));
+    }
 }
 
 // ---- Blobs that V1 left ----------------------------------------------------
