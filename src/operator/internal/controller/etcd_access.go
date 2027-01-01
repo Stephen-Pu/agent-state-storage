@@ -204,7 +204,7 @@ func (r *KVCacheClusterReconciler) ensureEtcdAccessSecret(ctx context.Context,
 		return nil, err
 	}
 	if live != nil && !metav1.IsControlledBy(live, cluster) {
-		return nil, notOwned{"Secret", live}
+		return nil, notOwned{kind: "Secret", Object: live}
 	}
 	desired, err := planEtcdAccessSecret(cluster, live)
 	if err != nil {
@@ -383,7 +383,7 @@ func dialClusterEtcd(ctx context.Context, k8s client.Reader, cluster *kvcachev1a
 		return nil, fmt.Errorf("etcd of cluster %q: %w", cluster.Name, err)
 	}
 	if !metav1.IsControlledBy(&secret, cluster) {
-		return nil, notOwned{"Secret", &secret}
+		return nil, notOwned{kind: "Secret", Object: &secret}
 	}
 	cli, err := dialEtcdAsRoot(ctx, EtcdEndpointsFor(cluster, true), &secret, timeout)
 	if err != nil {

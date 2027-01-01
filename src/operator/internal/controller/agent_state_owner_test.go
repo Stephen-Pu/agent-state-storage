@@ -448,7 +448,7 @@ func TestStatefulSetOfAnotherClusterIsLeftAlone(t *testing.T) {
 	if *sts.Spec.Replicas != 1 || len(sts.OwnerReferences) != 0 {
 		t.Errorf("changed: replicas %d, owners %v", *sts.Spec.Replicas, sts.OwnerReferences)
 	}
-	expectHeld(t, cli, b, "kubectl -n kvcache delete statefulset demo-nodes")
+	expectHeld(t, cli, b, "kubectl delete --raw /apis/apps/v1/namespaces/kvcache/statefulsets/demo-nodes -f -")
 }
 
 // Stopping the nodes is how one looks into a wrong volume, so the operator
