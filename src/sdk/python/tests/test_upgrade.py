@@ -120,8 +120,33 @@ def test_new_store_id_does_not_serve(start, tmp_path):
     _check(start())
 
 
+def test_give_up_the_damaged_end_of_the_log(start, tmp_path):
+    node = start("--state-format", "2")
+    _write(node)
+    node.stop()
+    log = tmp_path / "state" / "state.log"
+    drop = lambda: subprocess.run(  # noqa: E731
+        [str(node.binary), "--state-dir", str(tmp_path / "state"), "--drop-damaged-end"],
+        capture_output=True, text=True, timeout=10,
+    )
+    good = log.read_bytes()
+    assert drop().returncode == 1, "nothing is damaged"
+    assert log.read_bytes() == good
+    # The places that tell up to where the log was acknowledged are gone.
+    damaged = good[:4096] + bytes(8192) + good[12288:] + b"not a record"
+    log.write_bytes(damaged)
+    with pytest.raises(RuntimeError, match="--drop-damaged-end"):
+        start()
+    assert log.read_bytes() == damaged
+    done = drop()
+    assert done.returncode == 0, done.stderr
+    assert "store id" in done.stderr
+    _check(start())
+
+
 @pytest.mark.parametrize("args", [
     ["--state-format", "3", "--state-dir", "x"], ["--upgrade-state"], ["--new-store-id"], ["--old-blob-names", "x"],
+    ["--drop-damaged-end"], ["--drop-damaged-end", "--new-store-id", "--state-dir", "x"],
 ])
 def test_wrong_arguments(args, tmp_path):
     binary = _node_binary()

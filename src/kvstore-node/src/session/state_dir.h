@@ -50,6 +50,9 @@ struct StateDir {
     // For a V2 directory that was restored from a backup. Clients that have seen later changes
     // must notice that these are gone. Returns the new id, or nothing with *err set.
     static std::optional<std::string> NewStoreId(const std::string& dir, std::string* err);
+    // The same, for a directory that cannot be opened as the end of its log is damaged. That
+    // end is given up, with changes that were acknowledged.
+    static std::optional<std::string> DropDamagedEnd(const std::string& dir, std::string* err);
 };
 
 }  // namespace kvcache::node::session

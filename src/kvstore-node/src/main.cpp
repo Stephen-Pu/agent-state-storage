@@ -81,6 +81,9 @@ void Usage(const char* argv0) {
         "       that format 1 left, to give these an owner and a checksum\n"
         "       [--new-store-id]  only give DIR a new identity and end. Needed after\n"
         "       DIR was restored from a backup\n"
+        "       [--drop-damaged-end]  only for a DIR that the node refuses because the\n"
+        "       end of its log is damaged: give up what was there, give DIR a new\n"
+        "       identity and end. Make a copy of DIR first\n"
         "       [--only-listed-tenants]  only the identities of KVCACHE_CLUSTER_NAME in\n"
         "       etcd get in, and only to the data that they are listed for. Needs mTLS\n"
         "environment: KVCACHE_TLS_PEER_NAME, the name in the certificates of other\n"
@@ -148,7 +151,7 @@ int Run(int argc, char** argv) {
     std::string cold_base_url;
     std::string state_dir;  // M1 — agentstate.v1 durability
     std::string state_format = "1", old_blob_names;
-    bool        upgrade_state = false, new_store_id = false;
+    bool        upgrade_state = false, new_store_id = false, drop_damaged_end = false;
     // A flag, so that a node too old to know it does not start and let everybody in.
     bool only_listed = false;
     for (int i = 1; i < argc; ++i) {
@@ -190,6 +193,10 @@ int Run(int argc, char** argv) {
             new_store_id = true;
             continue;
         }
+        if (std::strcmp(argv[i], "--drop-damaged-end") == 0) {
+            drop_damaged_end = true;
+            continue;
+        }
         if (std::strcmp(argv[i], "-h") == 0 ||
             std::strcmp(argv[i], "--help") == 0) {
             Usage(argv[0]);
@@ -203,21 +210,28 @@ int Run(int argc, char** argv) {
         std::fprintf(stderr, "kvstore-node: --state-format is '%s', not 1 or 2\n", state_format.c_str());
         return 2;
     }
-    if (state_dir.empty() && (upgrade_state || new_store_id || !old_blob_names.empty())) {
+    if (state_dir.empty() && (upgrade_state || new_store_id || drop_damaged_end || !old_blob_names.empty())) {
         std::fprintf(stderr,
-            "kvstore-node: --upgrade-state, --old-blob-names and --new-store-id need --state-dir\n");
+            "kvstore-node: --upgrade-state, --old-blob-names, --new-store-id and --drop-damaged-end\n"
+            "need --state-dir\n");
+        return 2;
+    }
+    if (new_store_id && drop_damaged_end) {
+        std::fprintf(stderr, "kvstore-node: --drop-damaged-end also does what --new-store-id does\n");
         return 2;
     }
 #if defined(KVCACHE_HAVE_GRPC)
-    if (new_store_id) {
+    if (new_store_id || drop_damaged_end) {
+        using kvcache::node::session::StateDir;
+        const char* flag = new_store_id ? "--new-store-id" : "--drop-damaged-end";
         std::string serr;
-        const auto  id = kvcache::node::session::StateDir::NewStoreId(state_dir, &serr);
+        const auto  id = new_store_id ? StateDir::NewStoreId(state_dir, &serr) : StateDir::DropDamagedEnd(state_dir, &serr);
         if (!id) {
-            std::fprintf(stderr, "kvstore-node: --new-store-id: %s\n", serr.c_str());
+            std::fprintf(stderr, "kvstore-node: %s: %s\n", flag, serr.c_str());
             return 1;
         }
-        std::fprintf(stderr, "kvstore-node: %s has the store id %s now. Start the node without --new-store-id\n",
-                     state_dir.c_str(), id->c_str());
+        std::fprintf(stderr, "kvstore-node: %s has the store id %s now. Start the node without %s\n",
+                     state_dir.c_str(), id->c_str(), flag);
         return 0;
     }
 #endif

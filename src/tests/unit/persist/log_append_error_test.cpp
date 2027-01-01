@@ -21,6 +21,7 @@
 #include <string>
 #include <vector>
 
+#include "log_damage.h"
 #include "persist/state_wal.h"
 #include "prefix/art_wal.h"
 #include "session/log_format.h"
@@ -32,6 +33,8 @@ namespace {
 struct Faults {
     long space       = -1;  // bytes that still fit on the disk; -1 = no limit
     bool sync_fails  = false;
+    int  syncs       = -1;  // that work, then none does; -1 = no limit
+    bool mark_fails  = false;
     bool trunc_fails = false;
 } g_faults;
 
@@ -42,6 +45,11 @@ Fn Real(const char* name) {
 int Fail(int e) {
     errno = e;
     return -1;
+}
+int Sync(int fd, int (*real)(int)) {
+    if (g_faults.sync_fails || g_faults.syncs == 0) return Fail(EIO);
+    if (g_faults.syncs > 0) --g_faults.syncs;
+    return real(fd);
 }
 }  // namespace
 
@@ -54,18 +62,22 @@ ssize_t write(int fd, const void* buf, size_t n) {
     if (w > 0) g_faults.space -= w;
     return w;
 }
+ssize_t pwrite(int fd, const void* buf, size_t n, off_t at) {
+    static const auto real = Real<ssize_t (*)(int, const void*, size_t, off_t)>("pwrite");
+    return g_faults.mark_fails ? Fail(EIO) : real(fd, buf, n, at);
+}
 int ftruncate(int fd, off_t len) {
     static const auto real = Real<int (*)(int, off_t)>("ftruncate");
     return g_faults.trunc_fails ? Fail(EIO) : real(fd, len);
 }
 int fsync(int fd) {
     static const auto real = Real<int (*)(int)>("fsync");
-    return g_faults.sync_fails ? Fail(EIO) : real(fd);
+    return Sync(fd, real);
 }
 #if defined(__linux__)
 int fdatasync(int fd) {
     static const auto real = Real<int (*)(int)>("fdatasync");
-    return g_faults.sync_fails ? Fail(EIO) : real(fd);
+    return Sync(fd, real);
 }
 #endif
 }
@@ -164,7 +176,7 @@ const Kind kKinds[] = {
          l->s   = OrderedLogStore::Open(p, LogFormat::kV2, &l->err);
          return l->s ? std::move(l) : nullptr;
      },
-     64},
+     static_cast<long>(kvcache::node::session::kFirstRecordV2)},
     {"ArtWal",
      [](const std::string& p) -> std::unique_ptr<Log> {
          auto l = std::make_unique<IndexLog>();
@@ -262,6 +274,72 @@ TEST_P(LogAppendError, RefusesAppendsWhenTheRemainsCannotBeCutOff) {
     ASSERT_TRUE(Reopen());
     EXPECT_TRUE(log_->Has(1));
     EXPECT_TRUE(log_->Has(3));
+}
+
+// The record is on the disk, but the mark that covers it may be missing. Then the record may
+// neither be cut off nor followed by another one, until a restart finds out.
+TEST(OrderedLogAppendError, AfterAFailedMarkOnlyARestartHelps) {
+    using kvcache::node::session::kFirstRecordV2;
+    using kvcache::node::session::MarkOffset;
+    const std::string path = "log_append_error_test_mark.log";
+    Faults write, sync;
+    write.mark_fails = true;
+    sync.syncs       = 1;
+    const std::vector<Check>    absent{{Check::kAbsent, "b", ""}};
+    const std::vector<Mutation> put{{Mutation::kPut, "b", std::string(300, 'b')}};
+    for (const Faults& f : {write, sync}) {
+        // What a crash can leave of the mark, and then of the record, too.
+        for (const char* mark : {"new", "old", "bad"}) {
+            for (const bool whole : {true, false}) {
+                SCOPED_TRACE(std::string(f.mark_fails ? "write, " : "sync, ") + mark + (whole ? ", whole" : ", cut"));
+                std::remove(path.c_str());
+                std::string err;
+                auto s = OrderedLogStore::Open(path, LogFormat::kV2, &err);
+                ASSERT_NE(s, nullptr) << err;
+                ASSERT_TRUE(s->Apply({{Mutation::kPut, "a", "1"}}, &err)) << err;
+                const std::string before = kvcache::test::ReadLog(path);
+                g_faults                 = f;
+                EXPECT_EQ(s->Commit(absent, put, &err), CommitResult::kUnknown);
+                g_faults = {};
+                EXPECT_NE(err.find("mark"), std::string::npos) << err;
+                EXPECT_FALSE(s->Get("b").has_value());
+                std::string log = kvcache::test::ReadLog(path);
+                EXPECT_GT(log.size(), before.size()) << "the record was cut off";
+                EXPECT_EQ(s->Commit({}, {{Mutation::kPut, "c", "1"}}, &err), CommitResult::kUnknown);
+                EXPECT_NE(err.find("until a restart"), std::string::npos) << err;
+                EXPECT_EQ(kvcache::test::ReadLog(path), log);
+                s.reset();
+
+                int which = -1;  // the one that was written
+                for (const int w : {0, 1}) {
+                    if (log.compare(MarkOffset(w), 40, before, MarkOffset(w), 40) != 0) which = w;
+                }
+                if (f.mark_fails) {
+                    EXPECT_EQ(log.substr(0, kFirstRecordV2), before.substr(0, kFirstRecordV2));
+                    if (std::string(mark) != "old") continue;
+                } else {
+                    ASSERT_GE(which, 0);
+                    if (std::string(mark) == "old") log.replace(0, kFirstRecordV2, before, 0, kFirstRecordV2);
+                    if (std::string(mark) == "bad") log.replace(MarkOffset(which), 40, 40, '\0');
+                }
+                if (!whole) log.resize(log.size() - 5);
+                kvcache::test::WriteLog(path, log);
+
+                s = OrderedLogStore::Open(path, LogFormat::kV2, &err);
+                if (!whole && std::string(mark) != "old") {
+                    EXPECT_EQ(s, nullptr) << "perhaps it was acknowledged";
+                    EXPECT_EQ(kvcache::test::ReadLog(path), log);
+                    continue;
+                }
+                ASSERT_NE(s, nullptr) << err;
+                EXPECT_TRUE(s->Get("a").has_value());
+                // Sent again, the change is made once.
+                EXPECT_EQ(s->Commit(absent, put, &err), whole ? CommitResult::kConflict : CommitResult::kDone) << err;
+                EXPECT_EQ(s->Commit(absent, put, &err), CommitResult::kConflict);
+            }
+        }
+    }
+    std::remove(path.c_str());
 }
 
 // The caller cannot know whether the change is on the disk, so it must not hear

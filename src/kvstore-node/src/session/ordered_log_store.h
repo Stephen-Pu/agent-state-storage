@@ -1,11 +1,13 @@
 // OrderedLogStore — the ordered key space behind the agentstate.v1 service (M1).
 //
 // An in-memory std::map holds every live key; an append-only log file makes
-// it durable. Each Commit() writes ONE record holding the whole batch, fsyncs
-// it, and only then updates the map, so a batch is all-or-nothing across a
-// crash. Open() replays the log. An append that a crash cut off is truncated and
-// every record before it is kept; a damaged record makes Open fail, also when it
-// is the last one (same discipline as StateWal, see persist/torn_tail.h).
+// it durable. Commits that wait for the disk go there together: as ONE record with all of
+// their batches, so that after a crash all of them are there or none. In V2 a mark at the
+// beginning of the file then says that the log is acknowledged up to there, with a sync of
+// its own. Nobody sees or hears of a change before that. Open() replays the log. An append
+// that a crash cut off is truncated and every record before it is kept; a damaged record
+// makes Open fail, also when it is the last one. V2 tells the two apart by the mark, V1 by
+// what the bytes look like (see persist/torn_tail.h).
 //
 // The bytes on disk are described in log_format.h.
 //
@@ -13,7 +15,7 @@
 // twice what the live data takes. Writes go on meanwhile: the thread copies the map part by
 // part, and after each part it adds the batches that were committed since. Every batch sets
 // or deletes whole values, so the last change of a key always comes last in the new file.
-// At the end, with the lock: the rest, fsync, rename. The new log ends with a record of no
+// At the end, with the lock: the rest, fsync, rename. A new V1 log ends with a record of no
 // mutations, so that live data is never in the last one. An empty path keeps everything in
 // memory only.
 #pragma once
@@ -22,6 +24,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -66,8 +69,13 @@ class OrderedLogStore : public StateStore {
     OrderedLogStore(const OrderedLogStore&)            = delete;
     OrderedLogStore& operator=(const OrderedLogStore&) = delete;
 
-    // If the remains of a failed write cannot be removed, every later change is refused
-    // (kUnknown) until the log is opened again.
+    // For a V2 log that Open refuses because of its end: gives up what comes after the last
+    // record that can be read, and puts `instead` there. Until all of this is done, Open refuses
+    // the log. Fails if the end is good, or if records follow the damage.
+    static bool DropDamagedEnd(const std::string& path, const std::vector<Mutation>& instead, std::string* err);
+
+    // If the remains of a failed write cannot be removed, or the mark cannot be written, every
+    // later change is refused (kUnknown) until the log is opened again.
     CommitResult Commit(const std::vector<Check>& checks, const std::vector<Mutation>& batch,
                         std::string* err) override;
     std::optional<std::string> Get(const std::string& key) const override;
@@ -85,14 +93,17 @@ class OrderedLogStore : public StateStore {
 
    private:
     using Map = std::map<std::string, std::string>;
+    struct Request;
 
     OrderedLogStore() = default;
 
     Map::const_iterator EndOfPrefix(const std::string& prefix) const;
     bool HoldsLocked(const Check& c) const;
-    bool CommitLocked(const std::vector<Mutation>& batch, std::string* err);
-    bool AppendLocked(const std::vector<Mutation>& batch, std::string* err);
-    void ApplyToMapLocked(const std::vector<Mutation>& batch);
+    void LeadCommits() noexcept;
+    void CommitLocked(const std::vector<Request*>& group);
+    bool AppendLocked(const std::vector<const std::vector<Mutation>*>& batches, std::string* err);
+    bool MarkLocked(std::string* err);
+    void ApplyToMapLocked(const std::vector<Mutation>& batch, std::vector<Mutation>* undo = nullptr);
     void WaitForRoom(std::unique_lock<TurnLock>& lk);
 
     void CompactorLoop();
@@ -105,12 +116,19 @@ class OrderedLogStore : public StateStore {
     std::string        path_;
     LogFormat          format_ = LogFormat::kV1;
     LogHeader          header_;            // V2 only
+    int                mark_              = 0;  // V2 only: which one is the newer
     uint64_t           next_number_       = 1;
     int                fd_                = -1;
     bool               broken_            = false;
     std::size_t        log_bytes_         = 0;
     std::size_t        live_bytes_        = 0;
     std::size_t        compact_min_bytes_ = kDefaultCompactMinBytes;
+
+    // Commits that wait. The first one takes as many as it can along, and then the next one
+    // that still waits does the same. Taken with mu_ or without it, never the other way round.
+    std::mutex           queue_mu_;
+    std::deque<Request*> queue_;
+    bool                 leading_ = false;
 
     // Of the compaction. Each request has a number; one run serves all that came before it.
     std::thread                 compactor_;

@@ -26,6 +26,7 @@ class StalledNode(pb_grpc.AgentStateServicer):
     def __init__(self):
         self.end = threading.Event()
         self.cancelled = threading.Event()
+        self.receives = threading.Event()
 
     def GetBlob(self, request, context):
         context.add_callback(self.cancelled.set)
@@ -42,6 +43,7 @@ class StalledNode(pb_grpc.AgentStateServicer):
         context.add_callback(self.cancelled.set)
         name, size = None, 0
         for c in chunks:
+            self.receives.set()
             name = name or c.name
             if name == "stop":
                 self.end.wait(10)
@@ -156,7 +158,14 @@ async def test_async_no_timeout(stalled):
 
 def test_error_of_the_file_is_not_hidden(stalled):
     class Broken:
+        reads = 0
+
         def read(self, _size):
+            self.reads += 1
+            if self.reads == 1:
+                return b"x"
+            # The node learns of the end only of a call that has reached it.
+            stalled.receives.wait(5)
             raise OSError("disk gone")
 
     with Client(stalled.address, "t", timeout=TIMEOUT) as c:
