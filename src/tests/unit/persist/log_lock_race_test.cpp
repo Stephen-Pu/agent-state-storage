@@ -11,10 +11,12 @@
 #include <unistd.h>
 
 #include <gtest/gtest.h>
+#include <chrono>
 #include <cstdio>
 #include <functional>
 #include <memory>
 #include <string>
+#include <thread>
 #include <utility>
 
 #include "session/log_format.h"
@@ -66,6 +68,7 @@ class LogLockRace : public ::testing::TestWithParam<LogFormat> {
                                        {Mutation::kPut, "pad", std::string(100, 'p')}},
                                       &err))
                 << err;
+            while (first_->CompactionRunning()) std::this_thread::sleep_for(std::chrono::microseconds(50));
         }
         ASSERT_NE(File(), before) << "not compacted";
     }

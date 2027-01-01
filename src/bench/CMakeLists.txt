@@ -42,6 +42,17 @@ target_include_directories(bench_art_gc PRIVATE
 )
 target_link_libraries(bench_art_gc PRIVATE kvcache)
 
+# How long writes of the session log take while it is compacted.
+add_executable(bench_state_log bench_state_log.cpp
+    ${CMAKE_SOURCE_DIR}/kvstore-node/src/session/log_format.cpp
+    ${CMAKE_SOURCE_DIR}/kvstore-node/src/session/ordered_log_store.cpp
+)
+target_include_directories(bench_state_log PRIVATE
+    ${CMAKE_SOURCE_DIR}/kvstore-node/src
+    ${CMAKE_CURRENT_SOURCE_DIR}
+)
+target_link_libraries(bench_state_log PRIVATE Threads::Threads)
+
 # Phase S-7.1 — priority bench, gRPC wire edition. Conditional on
 # the gRPC stack being available (matches the existing
 # test_node_data_service guard). Drives the same priority-classed
@@ -63,4 +74,4 @@ if(KVCACHE_HAVE_GRPC)
 endif()
 
 # Convenience aggregate target.
-add_custom_target(bench DEPENDS bench_lookup bench_fetch bench_fairness bench_priority bench_art_gc)
+add_custom_target(bench DEPENDS bench_lookup bench_fetch bench_fairness bench_priority bench_art_gc bench_state_log)

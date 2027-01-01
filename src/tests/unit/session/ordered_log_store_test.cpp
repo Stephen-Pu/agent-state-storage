@@ -38,6 +38,13 @@ std::vector<std::string> Keys(const std::vector<KV>& kvs) {
 const std::map<std::string, std::string> kSessions = {
     {"s1", std::string(700, 'a')}, {"s2", "b"}, {"s3", std::string(300, 'c')}, {"s4", "d"}, {"s5", "e"}};
 
+// A compaction runs in its own thread.
+bool ApplyAndSettle(OrderedLogStore& s, const std::vector<Mutation>& batch, std::string* err) {
+    const bool ok = s.Apply(batch, err);
+    while (s.CompactionRunning()) std::this_thread::sleep_for(std::chrono::microseconds(50));
+    return ok;
+}
+
 // Every test runs with both formats of the log.
 class OrderedLogStoreTest : public ::testing::TestWithParam<LogFormat> {
    protected:
@@ -61,7 +68,7 @@ class OrderedLogStoreTest : public ::testing::TestWithParam<LogFormat> {
         std::size_t before = 0;
         while (compacted && s->LogBytes() >= before) {
             before = s->LogBytes();
-            EXPECT_TRUE(s->Apply({Put("s2", "b")}, &err)) << err;
+            EXPECT_TRUE(ApplyAndSettle(*s, {Put("s2", "b")}, &err)) << err;
         }
         return kvcache::test::ReadLog(path);
     }
@@ -261,9 +268,9 @@ TEST_P(OrderedLogStoreTest, CompactionKeepsLiveData) {
         auto s = Open(path, &err, /*compact_min_bytes=*/1024);
         ASSERT_NE(s, nullptr) << err;
         for (int i = 0; i < 500; ++i) {
-            ASSERT_TRUE(s->Apply({Put("hot", std::string(100, static_cast<char>('a' + i % 26))),
-                                  Put("k" + std::to_string(i % 5), std::to_string(i))},
-                                 &err))
+            ASSERT_TRUE(ApplyAndSettle(*s, {Put("hot", std::string(100, static_cast<char>('a' + i % 26))),
+                                            Put("k" + std::to_string(i % 5), std::to_string(i))},
+                                       &err))
                 << err;
             peak = std::max(peak, s->LogBytes());
         }
@@ -292,7 +299,7 @@ TEST_P(OrderedLogStoreTest, TheFileOfAnEarlierCompactionIsNotUsed) {
     leave();
     for (std::size_t before = 0; s->LogBytes() >= before;) {
         before = s->LogBytes();
-        ASSERT_TRUE(s->Apply({Put("k", std::string(100, 'x'))}, &err)) << err;
+        ASSERT_TRUE(ApplyAndSettle(*s, {Put("k", std::string(100, 'x'))}, &err)) << err;
     }
     EXPECT_EQ(kvcache::test::ReadLog(path).size(), s->LogBytes());
     s.reset();
@@ -459,7 +466,7 @@ TEST_P(OrderedLogStoreTest, LockSurvivesCompaction) {
     auto s = Open(path, &err, /*compact_min_bytes=*/1024);
     ASSERT_NE(s, nullptr) << err;
     for (int i = 0; i < 100; ++i) {
-        ASSERT_TRUE(s->Apply({Put("hot", std::string(100, 'x'))}, &err)) << err;
+        ASSERT_TRUE(ApplyAndSettle(*s, {Put("hot", std::string(100, 'x'))}, &err)) << err;
     }
     ASSERT_LT(s->LogBytes(), 2048u);  // compaction has run
     std::string err2;
@@ -630,7 +637,7 @@ TEST(OrderedLogStoreV2, ACompactedLogHasTheNextEpoch) {
         for (int times = 0; times < 2; ++times) {
             for (std::size_t before = 0; s->LogBytes() >= before;) {
                 before = s->LogBytes();
-                ASSERT_TRUE(s->Apply({Put("k", std::string(100, 'x'))}, &err)) << err;
+                ASSERT_TRUE(ApplyAndSettle(*s, {Put("k", std::string(100, 'x'))}, &err)) << err;
             }
         }
         ASSERT_EQ(epoch(), 2 * round + 1) << err;
