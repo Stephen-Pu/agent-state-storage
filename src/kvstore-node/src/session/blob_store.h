@@ -24,6 +24,8 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "session/blob_format.h"
 #include "session/log_format.h"
@@ -46,6 +48,15 @@ struct Expect {
     };
     Kind        kind = kAny;
     std::string version;
+};
+
+// What became of the blobs that V1 left.
+struct OldBlobs {
+    std::size_t checked = 0;  // of the list: has an owner and a checksum now, or had them before
+    std::size_t missing = 0;  // of the list: no such blob
+    std::size_t failed  = 0;  // of the list: stays as it was
+    std::string why;          // of the first one that failed
+    std::size_t left    = 0;  // files of V1 that are still there
 };
 
 class BlobStore {
@@ -93,6 +104,10 @@ class BlobStore {
     bool ForEach(const std::string& tenant, const std::function<void(const std::string& name, const BlobInfo&)>& fn,
                  std::string* err) const;
 
+    // Rewrites the blobs in this list of tenants and names that are still files of V1, and counts
+    // the others. For a V2 store that nobody uses yet.
+    OldBlobs NameOldBlobs(const std::vector<std::pair<std::string, std::string>>& names);
+
    private:
     friend class BlobWriter;
     friend class DiskWriter;
@@ -106,6 +121,7 @@ class BlobStore {
     std::mutex& StripeFor(const std::string& key) const;
     // With the lock of its stripe. kDone = the change can be made; else the answer.
     CommitResult MayReplace(const BlobTail& by, const Expect& expect, std::string* err) const;
+    void         RemoveOldFile(const std::string& key) const;
     BlobResult   Current(const std::string& tenant, const std::string& name, BlobTail* tail, std::string* err) const;
 
     LogFormat   format_ = LogFormat::kV1;

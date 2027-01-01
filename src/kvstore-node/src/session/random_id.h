@@ -1,6 +1,7 @@
 // RandomId — an identifier that nobody has used before: 128 random bits of the system, in hex.
 #pragma once
 
+#include <cstdint>
 #include <random>
 #include <string>
 

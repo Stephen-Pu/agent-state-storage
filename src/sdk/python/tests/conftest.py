@@ -2,6 +2,7 @@
 
 The node binary comes from $KVSTORE_NODE_BIN, else the first build tree that
 has one (build/, then build-*/). Tests that need it are skipped without it.
+$KVSTORE_NODE_ARGS are more arguments for it, such as "--state-format 2".
 """
 
 from __future__ import annotations
@@ -33,8 +34,9 @@ def _node_binary() -> pathlib.Path | None:
 class Node:
     """One kvstore-node process with its own --state-dir."""
 
-    def __init__(self, binary: pathlib.Path, state_dir: pathlib.Path):
+    def __init__(self, binary: pathlib.Path, state_dir: pathlib.Path, *args: str):
         self.binary = binary
+        self.args = [*os.environ.get("KVSTORE_NODE_ARGS", "").split(), *args]
         self.state_dir = state_dir
         self.address = ""
         self._proc: subprocess.Popen | None = None
@@ -44,7 +46,7 @@ class Node:
         log = open(self._log, "w")
         self._proc = subprocess.Popen(
             [str(self.binary), "--listen-address", "127.0.0.1", "--grpc-port", "0", "--metrics-port", "0",
-             "--state-dir", str(self.state_dir)],
+             "--state-dir", str(self.state_dir), *self.args],
             stdout=log, stderr=subprocess.STDOUT,
         )
         deadline = time.monotonic() + 15

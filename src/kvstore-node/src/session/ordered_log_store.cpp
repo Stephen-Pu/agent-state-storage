@@ -279,6 +279,22 @@ class NewLog {
     uint64_t    number_   = 1;
 };
 
+bool WriteLog(const std::string& path, LogFormat format, const std::function<bool(std::vector<Mutation>*)>& next,
+              std::string* err) {
+    const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        if (err) *err = "open " + path + ": " + std::strerror(errno);
+        return false;
+    }
+    NewLog out(format, fd);
+    bool   ok = format == LogFormat::kV1 || out.Write(EncodeFileHeader(LogHeader{}), err);
+    for (std::vector<Mutation> batch; ok && next(&batch);) ok = out.Add(batch, err);
+    // An empty record at the end, as in a compaction.
+    ok = ok && out.Add(std::vector<Mutation>{}, err) && out.Sync(err);
+    ::close(fd);
+    return ok;
+}
+
 // A commit waits, before it looks at anything, for a compaction that is too far behind.
 void OrderedLogStore::WaitForRoom(std::unique_lock<TurnLock>& lk) {
     room_.wait(lk, [this] { return pending_bytes_ < kMaxPendingBytes; });
