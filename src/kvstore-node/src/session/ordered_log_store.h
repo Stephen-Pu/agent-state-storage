@@ -7,11 +7,7 @@
 // every record before it is kept; a damaged record makes Open fail, also when it
 // is the last one (same discipline as StateWal, see persist/torn_tail.h).
 //
-// On-disk record (little-endian, packed):
-//   record_len u32   total bytes INCLUDING this field and the crc
-//   n          u32   mutation count
-//   n x { op u8 (1 = PUT, 2 = DEL) | klen u32 | key | vlen u32 | value }
-//   crc32      u32   IEEE poly over [n .. last value byte]
+// The bytes on disk are described in log_format.h.
 //
 // The log is rewritten from the live map (temp file + fsync + rename) once it
 // exceeds max(compact_min_bytes, 2 x live bytes). It then ends with a record of
@@ -28,14 +24,9 @@
 #include <string>
 #include <vector>
 
-namespace kvcache::node::session {
+#include "session/state_store.h"
 
-struct Mutation {
-    enum Op : uint8_t { kPut = 1, kDel = 2 };
-    Op          op = kPut;
-    std::string key;
-    std::string value;
-};
+namespace kvcache::node::session {
 
 struct ScanOptions {
     std::string prefix;

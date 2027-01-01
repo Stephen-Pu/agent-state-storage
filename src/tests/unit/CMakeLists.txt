@@ -27,6 +27,11 @@ set(NODE_PERSIST_SRCS
     ${KVCACHE_NODE_SRC}/persist/state_wal.cpp
 )
 
+set(NODE_SESSION_LOG_SRCS
+    ${KVCACHE_NODE_SRC}/session/log_format.cpp
+    ${KVCACHE_NODE_SRC}/session/ordered_log_store.cpp
+)
+
 set(NODE_TIER_SRCS
     ${KVCACHE_NODE_SRC}/tier/pinned_tier.cpp
     ${KVCACHE_NODE_SRC}/tier/dram_tier.cpp
@@ -116,23 +121,24 @@ kvcache_add_test(test_art_concurrent   prefix/art_concurrent_test.cpp   ${NODE_P
 kvcache_add_test(test_art_snapshot     prefix/art_snapshot_test.cpp     ${NODE_PREFIX_SRCS})
 kvcache_add_test(test_art_wal          prefix/art_wal_test.cpp          ${NODE_PREFIX_SRCS})
 kvcache_add_test(test_state_wal        persist/state_wal_test.cpp       ${NODE_PERSIST_SRCS})
+kvcache_add_test(test_log_format       session/log_format_test.cpp      ${NODE_SESSION_LOG_SRCS})
 kvcache_add_test(test_ordered_log_store session/ordered_log_store_test.cpp
-                 ${KVCACHE_NODE_SRC}/session/ordered_log_store.cpp)
+                 ${NODE_SESSION_LOG_SRCS})
 kvcache_add_test(test_log_read_error   persist/log_read_error_test.cpp
                  ${NODE_PERSIST_SRCS} ${NODE_PREFIX_SRCS}
-                 ${KVCACHE_NODE_SRC}/session/ordered_log_store.cpp)
+                 ${NODE_SESSION_LOG_SRCS})
 target_link_libraries(test_log_read_error PRIVATE ${CMAKE_DL_LIBS})
 kvcache_add_test(test_log_append_error persist/log_append_error_test.cpp
                  ${NODE_PERSIST_SRCS} ${NODE_PREFIX_SRCS}
-                 ${KVCACHE_NODE_SRC}/session/ordered_log_store.cpp)
+                 ${NODE_SESSION_LOG_SRCS})
 target_link_libraries(test_log_append_error PRIVATE ${CMAKE_DL_LIBS})
 kvcache_add_test(test_dir_sync_error   persist/dir_sync_error_test.cpp
                  ${NODE_PERSIST_SRCS}
-                 ${KVCACHE_NODE_SRC}/session/ordered_log_store.cpp
+                 ${NODE_SESSION_LOG_SRCS}
                  ${KVCACHE_NODE_SRC}/session/blob_store.cpp)
 target_link_libraries(test_dir_sync_error PRIVATE ${CMAKE_DL_LIBS})
 kvcache_add_test(test_log_lock_race    persist/log_lock_race_test.cpp
-                 ${KVCACHE_NODE_SRC}/session/ordered_log_store.cpp)
+                 ${NODE_SESSION_LOG_SRCS})
 target_link_libraries(test_log_lock_race PRIVATE ${CMAKE_DL_LIBS})
 kvcache_add_test(test_blob_store       session/blob_store_test.cpp
                  ${KVCACHE_NODE_SRC}/session/blob_store.cpp)

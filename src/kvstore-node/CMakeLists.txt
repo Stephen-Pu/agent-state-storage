@@ -30,6 +30,7 @@ set(NODE_CORE_SRCS
     # persist
     src/persist/state_wal.cpp
     # M1 — agentstate.v1 storage
+    src/session/log_format.cpp
     src/session/ordered_log_store.cpp
     src/session/blob_store.cpp
     # ingest

@@ -15,106 +15,11 @@
 #include "persist/directory.h"
 #include "persist/read_file.h"
 #include "persist/torn_tail.h"
+#include "session/log_format.h"
 
 namespace kvcache::node::session {
 
 namespace {
-
-constexpr std::size_t kMinRecord = 12;  // length, count, checksum
-
-uint32_t Crc32(const uint8_t* p, std::size_t n) {
-    uint32_t c = 0xFFFFFFFFu;
-    for (std::size_t i = 0; i < n; ++i) {
-        c ^= p[i];
-        for (int k = 0; k < 8; ++k) c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1u)));
-    }
-    return ~c;
-}
-
-void PutU32(std::string* out, uint32_t v) {
-    char b[4];
-    for (int i = 0; i < 4; ++i) b[i] = static_cast<char>((v >> (8 * i)) & 0xFF);
-    out->append(b, 4);
-}
-
-uint32_t GetU32(const uint8_t* p) {
-    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
-           (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
-}
-
-std::string EncodeRecord(const std::vector<Mutation>& batch) {
-    std::string rec;
-    PutU32(&rec, 0);  // record_len, patched below
-    PutU32(&rec, static_cast<uint32_t>(batch.size()));
-    for (const auto& m : batch) {
-        rec.push_back(static_cast<char>(m.op));
-        PutU32(&rec, static_cast<uint32_t>(m.key.size()));
-        rec.append(m.key);
-        const std::size_t vlen = m.op == Mutation::kPut ? m.value.size() : 0;
-        PutU32(&rec, static_cast<uint32_t>(vlen));
-        rec.append(m.value.data(), vlen);
-    }
-    const uint32_t crc = Crc32(reinterpret_cast<const uint8_t*>(rec.data()) + 4, rec.size() - 4);
-    PutU32(&rec, crc);
-    const uint32_t len = static_cast<uint32_t>(rec.size());
-    for (int i = 0; i < 4; ++i) rec[i] = static_cast<char>((len >> (8 * i)) & 0xFF);
-    return rec;
-}
-
-// Decode the record body [n .. last value byte] at `p`, which ends within `n`
-// bytes. Returns its length, or 0 if it is malformed.
-std::size_t DecodeBody(const uint8_t* p, std::size_t n, std::vector<Mutation>* out) {
-    if (n < 4) return 0;
-    const uint32_t count = GetU32(p);
-    std::size_t off = 4;
-    out->clear();
-    for (uint32_t i = 0; i < count; ++i) {
-        if (off + 1 + 4 > n) return 0;
-        Mutation m;
-        const uint8_t op = p[off++];
-        if (op != Mutation::kPut && op != Mutation::kDel) return 0;
-        m.op = static_cast<Mutation::Op>(op);
-        const uint32_t klen = GetU32(p + off);
-        off += 4;
-        if (klen > n - off || n - off - klen < 4) return 0;
-        m.key.assign(reinterpret_cast<const char*>(p + off), klen);
-        off += klen;
-        const uint32_t vlen = GetU32(p + off);
-        off += 4;
-        if (vlen > n - off) return 0;
-        m.value.assign(reinterpret_cast<const char*>(p + off), vlen);
-        off += vlen;
-        out->push_back(std::move(m));
-    }
-    return off;
-}
-
-// The file ends `n` bytes into a record that claims a body of `claim` bytes. Is
-// what is there the beginning of such a body? A damaged block can start like one
-// by chance; hardly any does with a key of a sensible length.
-bool IsCutShort(const uint8_t* p, std::size_t n, std::size_t claim) {
-    constexpr std::size_t kLongestKey = 1u << 20;
-    if (claim + 4 <= n) return false;  // nothing is missing
-    if (n < 4) return true;
-    const uint32_t count = GetU32(p);
-    std::size_t off = 4;
-    for (uint32_t i = 0; i < count; ++i) {
-        if (off >= claim) return false;
-        if (off >= n) return true;
-        const uint8_t op = p[off++];
-        if (op != Mutation::kPut && op != Mutation::kDel) return false;
-        for (int field = 0; field < 2; ++field) {  // key, value
-            if (claim - off < 4) return false;
-            if (n - off < 4) return true;
-            const uint32_t len = GetU32(p + off);
-            off += 4;
-            if (len > claim - off || (field == 0 && len > kLongestKey)) return false;
-            if (len > n - off) return true;
-            off += len;
-        }
-    }
-    return off == claim;
-}
 
 bool WriteAll(int fd, const char* p, std::size_t n, std::string* err) {
     while (n > 0) {
@@ -182,30 +87,16 @@ std::unique_ptr<OrderedLogStore> OrderedLogStore::Open(const std::string& path, 
     std::vector<uint8_t> buf;
     if (!persist::ReadWholeFile(s->fd_, path, &buf, err)) return nullptr;
 
-    std::size_t off = 0;
+    auto log = LogReader::Open(LogFormat::kV1, path, buf, err);
+    if (!log) return nullptr;
     std::vector<Mutation> batch;
-    while (buf.size() - off >= kMinRecord) {
-        const uint32_t rec_len = GetU32(buf.data() + off);
-        const uint8_t* body    = buf.data() + off + 4;
-        // The checksum does not cover the length, but the body has one of its
-        // own, so a damaged length does not make the record unreadable.
-        const std::size_t blen = DecodeBody(body, buf.size() - off - 8, &batch);
-        if (blen == 0 || Crc32(body, blen) != GetU32(body + blen)) {
-            const bool cut_short =
-                rec_len >= kMinRecord && IsCutShort(body, buf.size() - off - 4, rec_len - 8);
-            if (!persist::IsTornTail(buf, off, rec_len, kMinRecord, cut_short)) {
-                if (err) *err = persist::DamagedLog(path, off, rec_len, buf.size());
-                return nullptr;
-            }
-            break;
-        }
-        if (rec_len != blen + 8) {
-            std::fprintf(stderr, "%s: the record at offset %zu has a damaged length; its content is intact\n",
-                         path.c_str(), off);
-        }
-        s->ApplyToMapLocked(batch);
-        off += blen + 8;
+    LogReader::Next next;
+    while ((next = log->Read(&batch)) == LogReader::Next::kBatch) s->ApplyToMapLocked(batch);
+    if (next == LogReader::Next::kDamaged) {
+        if (err) *err = log->why();
+        return nullptr;
     }
+    const std::size_t off = log->offset();
     if (off < buf.size()) {
         persist::WarnTornTail(path, off, buf.size());
         if (::ftruncate(s->fd_, static_cast<off_t>(off)) != 0) {
@@ -246,7 +137,7 @@ void OrderedLogStore::ApplyToMapLocked(const std::vector<Mutation>& batch) {
 
 bool OrderedLogStore::AppendLocked(const std::vector<Mutation>& batch, std::string* err) {
     if (fd_ < 0) return true;
-    const std::string rec = EncodeRecord(batch);
+    const std::string rec = EncodeBatch(LogFormat::kV1, 0, batch, log_bytes_);
     if (!persist::AppendRecord(fd_, rec.data(), rec.size(), ::fsync, &broken_, err)) return false;
     log_bytes_ += rec.size();
     return true;
@@ -277,7 +168,7 @@ bool OrderedLogStore::MaybeCompactLocked(std::string* err) {
     std::vector<Mutation> chunk;
     std::size_t chunk_bytes = 0;
     auto flush = [&]() {
-        const std::string rec = EncodeRecord(chunk);
+        const std::string rec = EncodeBatch(LogFormat::kV1, 0, chunk, written);
         ok = ok && WriteAll(tfd, rec.data(), rec.size(), err);
         written += rec.size();
         chunk.clear();
