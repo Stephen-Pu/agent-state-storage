@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -34,6 +35,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -271,7 +273,7 @@ func controlPlaneCondition(cluster *kvcachev1alpha1.KVCacheCluster, live *appsv1
 	c := metav1.Condition{Type: conditionControlPlane, Status: metav1.ConditionFalse}
 	if live.Name != "" && !metav1.IsControlledBy(live, cluster) {
 		c.Reason = "NotOwned"
-		c.Message = notOwned{"StatefulSet", live}.Error()
+		c.Message = notOwned{kind: "StatefulSet", Object: live}.Error()
 		return c
 	}
 	image := controlPlaneImage(cluster, live)
@@ -296,16 +298,48 @@ func controlPlaneCondition(cluster *kvcachev1alpha1.KVCacheCluster, live *appsv1
 type notOwned struct {
 	kind string
 	client.Object
+	inMemory []string // of a StatefulSet: its pods that have no volume for sessions
 }
 
 func (o notOwned) Error() string {
-	loses := ""
-	if o.hasSessionsInMemory() {
+	owner := "It has no owner"
+	if c := metav1.GetControllerOf(o); c != nil {
+		owner = fmt.Sprintf("Its owner is %s %s with the UID %s", c.Kind, c.Name, c.UID)
+	}
+	loses := losesSessions(o.inMemory)
+	if loses == "" && o.hasSessionsInMemory() {
 		loses = "It has no volume for sessions, so those that it holds are lost with it. "
 	}
-	return fmt.Sprintf("%s %s does not belong to this cluster, so it is left as it is. "+
-		"Kubernetes removes it if its cluster was deleted. %sIf it stays and nothing else needs it, run: "+
-		"kubectl -n %s delete %s %s", o.kind, o.GetName(), loses, o.GetNamespace(), strings.ToLower(o.kind), o.GetName())
+	return fmt.Sprintf("%s %s does not belong to this cluster, so it is left as it is. %s. "+
+		"Kubernetes removes it if its cluster was deleted. %sIf it stays and nothing else needs it, %s",
+		o.kind, o.GetName(), owner, loses, deleteAsSeen(o.kind, o))
+}
+
+func losesSessions(pods []string) string {
+	if len(pods) == 0 {
+		return ""
+	}
+	if n := len(pods) - maxVolumesInMessage; n > 0 {
+		pods = append(slices.Clone(pods[:maxVolumesInMessage]), fmt.Sprintf("and %d more", n))
+	}
+	return "These pods have no volume for sessions, so those that they hold are lost with them: " +
+		strings.Join(pods, ", ") + ". "
+}
+
+// deleteAsSeen ends a sentence with a command that deletes the object as it is now. Somebody may
+// run it later, when another object has the name, or the same one another owner. Kubernetes
+// refuses it then.
+func deleteAsSeen(kind string, o client.Object) string {
+	api := "/api/v1"
+	if kind == "StatefulSet" {
+		api = "/apis/apps/v1"
+	}
+	return fmt.Sprintf("run the command at the end. It deletes only the object with the UID %s, and only while "+
+		"nothing about it has changed. It does not stop clients or save data, so do that first. If it is "+
+		"refused, read this message again instead of putting in a newer version. Command: echo '{\"propagationPolicy\":"+
+		"\"Background\",\"preconditions\":{\"uid\":\"%s\",\"resourceVersion\":\"%s\"}}' | kubectl delete --raw "+
+		"%s/namespaces/%s/%ss/%s -f -", o.GetUID(), o.GetUID(), o.GetResourceVersion(), api, o.GetNamespace(),
+		strings.ToLower(kind), o.GetName())
 }
 
 func (o notOwned) hasSessionsInMemory() bool {
@@ -342,13 +376,17 @@ func (r *KVCacheClusterReconciler) leftover(ctx context.Context, cluster *kvcach
 		return err
 	}
 	ours := map[types.UID]bool{}
+	var left *appsv1.StatefulSet
 	for i := range sets.Items {
 		s := &sets.Items[i]
 		if metav1.IsControlledBy(s, cluster) {
 			ours[s.UID] = true
-		} else if mounts(&s.Spec.Template.Spec) {
-			return notOwned{"StatefulSet", s}
+		} else if left == nil && mounts(&s.Spec.Template.Spec) {
+			left = s
 		}
+	}
+	if left != nil {
+		return r.notOwnedSet(ctx, cluster, left)
 	}
 	// After the StatefulSets: one of them could make another pod in between.
 	var pods corev1.PodList
@@ -363,10 +401,53 @@ func (r *KVCacheClusterReconciler) leftover(ctx context.Context, cluster *kvcach
 		// A StatefulSet takes over a pod of nobody. One that is older than this cluster was not
 		// made for it. One that is younger can still be from another cluster.
 		if o := metav1.GetControllerOf(p); o == nil || !ours[o.UID] || p.CreationTimestamp.Before(&cluster.CreationTimestamp) {
-			return notOwned{"Pod", p}
+			return notOwned{kind: "Pod", Object: p}
 		}
 	}
 	return nil
+}
+
+// notOwnedSet is the notOwned error for a StatefulSet. What its template says of the volume for
+// sessions is not true of a pod that it has taken over, so this looks at the pods.
+func (r *KVCacheClusterReconciler) notOwnedSet(ctx context.Context, cluster *kvcachev1alpha1.KVCacheCluster,
+	s *appsv1.StatefulSet) error {
+	pods, err := r.podsInMemory(ctx, cluster, s)
+	if err != nil {
+		return err
+	}
+	return notOwned{kind: "StatefulSet", Object: s, inMemory: pods}
+}
+
+// podsInMemory names the running nodes that have no volume for sessions and that go with the
+// StatefulSet.
+func (r *KVCacheClusterReconciler) podsInMemory(ctx context.Context, cluster *kvcachev1alpha1.KVCacheCluster,
+	s *appsv1.StatefulSet) ([]string, error) {
+	var pods corev1.PodList
+	if err := r.reader().List(ctx, &pods, client.InNamespace(s.Namespace),
+		client.MatchingLabels{"kvcache.io/cluster": cluster.Name}); err != nil {
+		return nil, err
+	}
+	selector, err := metav1.LabelSelectorAsSelector(s.Spec.Selector)
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	for i := range pods.Items {
+		p := &pods.Items[i]
+		if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
+			continue
+		}
+		goes := metav1.IsControlledBy(p, s)
+		if metav1.GetControllerOf(p) == nil { // it takes over its own pods of nobody
+			ordinal, ok := strings.CutPrefix(p.Name, s.Name+"-")
+			_, err := strconv.ParseUint(ordinal, 10, 31)
+			goes = ok && err == nil && selector.Matches(labels.Set(p.Labels))
+		}
+		if goes && (notOwned{kind: "Pod", Object: p}).hasSessionsInMemory() {
+			names = append(names, p.Name)
+		}
+	}
+	return names, nil
 }
 
 // waitIfNotOwned is for a Secret that every pod would start with. Whoever has a certificate or
@@ -404,8 +485,8 @@ func planAgentState(cluster *kvcachev1alpha1.KVCacheCluster, live *appsv1.Statef
 		c.Reason = "StatefulSetHasNoVolume"
 		c.Message = fmt.Sprintf("a pod restart erases agent session state: StatefulSet %s was created "+
 			"without a volume for it, and Kubernetes does not allow one to be added. To have it recreated "+
-			"with the volume, which restarts all nodes at once and erases the sessions they hold now, run: "+
-			"kubectl -n %s delete statefulset %s", live.Name, cluster.Namespace, live.Name)
+			"with the volume, which restarts all nodes at once and erases the sessions they hold now, %s",
+			live.Name, deleteAsSeen("StatefulSet", live))
 		return c
 	}
 	c.Status = metav1.ConditionTrue
@@ -428,7 +509,7 @@ func (r *KVCacheClusterReconciler) ensureMtlsSecret(
 	if err == nil {
 		live = &existing
 		if !metav1.IsControlledBy(live, cluster) {
-			return time.Time{}, notOwned{"Secret", live}
+			return time.Time{}, notOwned{kind: "Secret", Object: live}
 		}
 	} else if !apierrors.IsNotFound(err) {
 		return time.Time{}, err
@@ -593,7 +674,11 @@ func (r *KVCacheClusterReconciler) updateStatus(
 	message := "kvstore-node StatefulSet has fewer Ready replicas than desired"
 	reason := "BelowReplicaTarget"
 	if others {
-		reason, message = "NotOwned", notOwned{"StatefulSet", &live}.Error()
+		err := r.notOwnedSet(ctx, cluster, &live)
+		if !errors.As(err, &notOwned{}) {
+			return err
+		}
+		reason, message = "NotOwned", err.Error()
 		live.Status = appsv1.StatefulSetStatus{}
 	}
 

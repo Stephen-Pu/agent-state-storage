@@ -621,6 +621,14 @@ or change these objects when they belong to another cluster, or to nobody. Meanw
   the new certificate and the new password of etcd a minute or so after they are made. A pod of
   your own that mounts one of them is not waited for, and gets the new one.
 
+**If the object stays,** the message ends with a command that deletes it. First find out who needs
+it, and save the sessions that are only in memory. The command names the UID and the version of
+the object, so it does nothing if another object has the name by now, or if anything about this
+one has changed, for example its owner. Kubernetes then answers `Conflict`. Read the message
+again after half a minute, and check again whose the object is. Do not put in a newer version by
+hand, and do not delete the object by its name. For a StatefulSet all of this is about the
+StatefulSet itself and not about its pods, so look at those right before you delete it.
+
 So a new cluster has a new CA, and its clients need new certificates. **To go on with a CA on
 purpose,** for example after a restore, make this cluster the controller of the Secret. Then every
 certificate from that CA counts here until it expires:
@@ -687,8 +695,8 @@ the sessions they hold in memory are erased, as with any restart. Do not use
 they would keep running without it.
 
 A StatefulSet that has the volume but no record of its cluster is left as it is
-until you recreate it with the same command. Its volumes are kept; confirm them
-as described above.
+until you delete it with the command that `AgentStateVolumesOwned` shows. Its
+volumes are kept; confirm them as described above.
 
 ## Build & test
 

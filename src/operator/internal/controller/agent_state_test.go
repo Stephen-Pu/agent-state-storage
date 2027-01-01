@@ -165,13 +165,15 @@ func TestClusterFromOlderOperatorKeepsRunning(t *testing.T) {
 	if got := sts.Spec.Template.Spec.Containers[0].Image; got != upgraded.Spec.Image {
 		t.Errorf("image = %s: other changes must still be applied", got)
 	}
+	reconcileOnce(t, r, cluster) // for the StatefulSet that it has just changed
 	c := persistence(t, cli, cluster)
 	if c.Status != metav1.ConditionFalse || c.Reason != "StatefulSetHasNoVolume" {
 		t.Errorf("condition = %+v, want False/StatefulSetHasNoVolume", c)
 	}
 	// Not with --cascade=orphan: the new StatefulSet cannot replace pods that
 	// lack the volume, so they would keep running without it.
-	if !strings.HasSuffix(c.Message, "kubectl -n kvcache delete statefulset demo-nodes") {
+	if h := deleteHints(t, c.Message); len(h) != 1 || !h[0].deletes("/apis/apps/v1/namespaces/kvcache/statefulsets/demo-nodes", sts) ||
+		strings.Contains(c.Message, "Orphan") {
 		t.Errorf("message does not say how to add the volume: %s", c.Message)
 	}
 

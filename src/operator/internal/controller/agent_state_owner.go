@@ -57,10 +57,14 @@ func (r *KVCacheClusterReconciler) ownAgentStateVolumes(
 
 	if !createdFor(live, cluster) {
 		c.Reason = "StatefulSetNeedsRecreation"
+		pods, err := r.podsInMemory(ctx, cluster, live)
+		if err != nil {
+			return c, err
+		}
 		c.Message = fmt.Sprintf("StatefulSet %s has no record that it was created for this KVCacheCluster (%s) "+
-			"and is left as it is. If it does not go away by itself, run: kubectl -n %s delete statefulset %s. "+
-			"This stops its nodes and keeps their volumes, which then need to be confirmed",
-			name, cluster.UID, cluster.Namespace, name)
+			"and is left as it is. Deleting it stops its nodes and keeps their volumes, which then need to be "+
+			"confirmed. %sIf it does not go away by itself, %s",
+			name, cluster.UID, losesSessions(pods), deleteAsSeen("StatefulSet", live))
 		return c, nil
 	}
 
