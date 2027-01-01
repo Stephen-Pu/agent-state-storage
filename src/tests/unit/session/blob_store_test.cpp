@@ -325,6 +325,7 @@ TEST_P(BlobVersions, TheSameVersionWithOtherContentIsRefused) {
 TEST_P(BlobVersions, OfManyAtOnceOneWins) {
     for (int round = 0; round < 20; ++round) {
         const std::string        before = "r" + std::to_string(round);
+        const int                deletes = round > 0 ? 7 : -1;  // at first there is nothing to delete
         std::atomic<int>         won{0}, lost{0}, winner{-1};
         std::vector<std::thread> threads;
         for (int t = 0; t < 8; ++t) {
@@ -332,7 +333,7 @@ TEST_P(BlobVersions, OfManyAtOnceOneWins) {
                 std::string err;
                 const auto  expect = round == 0 ? kNoBlob : Version(before);
                 CommitResult r;
-                if (t == 7 && round > 0) {
+                if (t == deletes) {
                     bool existed = false;
                     r = store_->Delete("t", "n", expect, &existed, &err);
                     if (r == CommitResult::kDone && !existed) r = CommitResult::kConflict;
@@ -354,7 +355,7 @@ TEST_P(BlobVersions, OfManyAtOnceOneWins) {
         ASSERT_EQ(won, 1) << round;
         ASSERT_EQ(lost, 7);
         BlobInfo info;
-        if (winner == 7) {
+        if (winner == deletes) {
             ASSERT_EQ(Stat("t", "n", &info), BlobResult::kNotFound);
         } else {
             ASSERT_EQ(Stat("t", "n", &info), BlobResult::kDone);
