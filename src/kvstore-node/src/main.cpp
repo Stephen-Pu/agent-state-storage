@@ -388,7 +388,7 @@ int Run(int argc, char** argv) {
     std::unique_ptr<kvcache::node::session::BlobStore>       state_blobs;
     {
         std::string serr;
-        std::string log_path, blob_dir;
+        std::string log_path;
         if (state_dir.empty()) {
             std::fprintf(stderr,
                 "kvstore-node: --state-dir not set; agent state is in memory only\n");
@@ -402,10 +402,10 @@ int Run(int argc, char** argv) {
                 return 1;
             }
             log_path = (std::filesystem::path(state_dir) / "records.log").string();
-            blob_dir = (std::filesystem::path(state_dir) / "blobs").string();
         }
         state_store = kvcache::node::session::OrderedLogStore::Open(log_path, &serr);
-        if (state_store) state_blobs = kvcache::node::session::BlobStore::Open(blob_dir, &serr);
+        if (state_store) state_blobs = kvcache::node::session::BlobStore::Open(
+            state_dir, kvcache::node::session::LogFormat::kV1, &serr);
         if (!state_store || !state_blobs) {
             std::fprintf(stderr, "kvstore-node: agent state: %s\n", serr.c_str());
             kv_ctx_close(ctx);

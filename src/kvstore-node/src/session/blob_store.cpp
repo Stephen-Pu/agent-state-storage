@@ -5,150 +5,36 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
-#include <random>
+#include <functional>
+#include <span>
+#include <utility>
+#include <vector>
 
 #include "b3_facade.h"
 #include "persist/directory.h"
+#include "session/random_id.h"
 
 namespace kvcache::node::session {
 
 namespace {
 
-constexpr const char* kTmpPrefix = ".tmp-";
+namespace fs = std::filesystem;
+
+constexpr char        kTmpPrefix[] = ".tmp-";
+constexpr std::size_t kChunk       = 1u << 20;
 
 std::string Errno(const std::string& what) { return what + ": " + std::strerror(errno); }
 
-// Lets a reader keep its own snapshot of an in-memory blob while a writer
-// replaces it.
-using MemBlob = std::shared_ptr<const std::string>;
+std::span<const uint8_t> Bytes(const char* p, std::size_t n) { return {reinterpret_cast<const uint8_t*>(p), n}; }
 
-}  // namespace
-
-class DiskWriter final : public BlobStore::Writer {
-   public:
-    DiskWriter(int fd, std::string tmp, std::string final_path)
-        : fd_(fd), tmp_(std::move(tmp)), final_(std::move(final_path)) {}
-    ~DiskWriter() override {
-        if (fd_ >= 0) ::close(fd_);
-        if (!committed_) ::unlink(tmp_.c_str());
-    }
-    bool Write(const char* data, std::size_t n, std::string* err) override {
-        if (fd_ < 0) {
-            if (err) *err = "writer is closed";
-            return false;
-        }
-        if (size_ + n > BlobStore::kMaxBlobBytes) {
-            if (err) *err = "blob exceeds the 4 GiB limit";
-            Fail();
-            return false;
-        }
-        while (n > 0) {
-            const ssize_t w = ::write(fd_, data, n);
-            if (w < 0) {
-                if (errno == EINTR) continue;
-                if (err) *err = Errno("write");
-                Fail();
-                return false;
-            }
-            data += w;
-            n -= static_cast<std::size_t>(w);
-            size_ += static_cast<uint64_t>(w);
-        }
-        return true;
-    }
-    bool Commit(std::string* err) override {
-        if (fd_ < 0) {
-            if (err) *err = "writer is closed";
-            return false;
-        }
-        if (::fsync(fd_) != 0) {
-            if (err) *err = Errno("fsync");
-            Fail();
-            return false;
-        }
-        ::close(fd_);
-        fd_ = -1;
-        const auto dir = persist::Directory::Of(final_);
-        if (!dir.IsOpen(err)) return false;
-        if (::rename(tmp_.c_str(), final_.c_str()) != 0) {
-            if (err) *err = Errno("rename");
-            return false;
-        }
-        committed_ = true;
-        return dir.Sync(err);
-    }
-
-   private:
-    void Fail() {
-        if (fd_ >= 0) ::close(fd_);
-        fd_ = -1;
-    }
-    int         fd_;
-    std::string tmp_;
-    std::string final_;
-    uint64_t    size_      = 0;
-    bool        committed_ = false;
-};
-
-class MemWriter final : public BlobStore::Writer {
-   public:
-    MemWriter(BlobStore* store, std::string key) : store_(store), key_(std::move(key)) {}
-    bool Write(const char* data, std::size_t n, std::string* err) override {
-        if (done_) {
-            if (err) *err = "writer is closed";
-            return false;
-        }
-        if (buf_.size() + n > BlobStore::kMaxBlobBytes) {
-            if (err) *err = "blob exceeds the 4 GiB limit";
-            done_ = true;
-            return false;
-        }
-        buf_.append(data, n);
-        return true;
-    }
-    bool Commit(std::string* err) override {
-        if (done_) {
-            if (err) *err = "writer is closed";
-            return false;
-        }
-        done_ = true;
-        std::lock_guard<std::mutex> lk(store_->mu_);
-        store_->mem_[key_] = std::make_shared<const std::string>(std::move(buf_));
-        return true;
-    }
-
-   private:
-    BlobStore*  store_;
-    std::string key_;
-    std::string buf_;
-    bool        done_ = false;
-};
-
-std::unique_ptr<BlobStore> BlobStore::Open(const std::string& dir, std::string* err) {
-    std::unique_ptr<BlobStore> s(new BlobStore());
-    s->dir_ = dir;
-    if (dir.empty()) return s;
-    std::error_code ec;
-    std::filesystem::create_directories(dir, ec);
-    if (ec) {
-        if (err) *err = "create " + dir + ": " + ec.message();
-        return nullptr;
-    }
-    if (!persist::Directory::Of(dir).Sync(err)) return nullptr;
-    // Remove temp files a crash left behind.
-    for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
-        const std::string fname = e.path().filename().string();
-        if (fname.rfind(kTmpPrefix, 0) == 0) std::filesystem::remove(e.path(), ec);
-    }
-    return s;
-}
-
-std::string BlobStore::MemKey(const std::string& tenant, const std::string& name) {
-    std::string k;
+std::string Key(const std::string& tenant, const std::string& name) {
+    std::string    k;
     const uint32_t n = static_cast<uint32_t>(tenant.size());
     k.append(reinterpret_cast<const char*>(&n), sizeof(n));
     k.append(tenant);
@@ -156,116 +42,469 @@ std::string BlobStore::MemKey(const std::string& tenant, const std::string& name
     return k;
 }
 
-std::string BlobStore::PathFor(const std::string& tenant, const std::string& name) const {
-    hash::Hasher h;
-    const std::string key = MemKey(tenant, name);
-    h.Update({reinterpret_cast<const uint8_t*>(key.data()), key.size()});
-    const auto d = h.Finalize256();
-    static const char* kHex = "0123456789abcdef";
-    std::string hex;
-    for (uint8_t b : d) {
+std::string FileName(const std::string& key) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string           hex;
+    for (const uint8_t b : hash::Blake3_256(Bytes(key.data(), key.size()))) {
         hex.push_back(kHex[b >> 4]);
         hex.push_back(kHex[b & 15]);
     }
-    return (std::filesystem::path(dir_) / hex).string();
+    return hex;
 }
-
-std::unique_ptr<BlobStore::Writer> BlobStore::Create(const std::string& tenant,
-                                                     const std::string& name, std::string* err) {
-    if (dir_.empty()) return std::make_unique<MemWriter>(this, MemKey(tenant, name));
-    static std::atomic<uint64_t> seq{0};
-    thread_local std::mt19937_64 rng{std::random_device{}()};
-    const std::string tmp = (std::filesystem::path(dir_) /
-                             (std::string(kTmpPrefix) + std::to_string(seq.fetch_add(1)) + "-" +
-                              std::to_string(rng())))
-                                .string();
-    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
-    if (fd < 0) {
-        if (err) *err = Errno("open " + tmp);
-        return nullptr;
-    }
-    return std::make_unique<DiskWriter>(fd, tmp, PathFor(tenant, name));
+bool IsFileName(const std::string& s) {
+    return s.size() == 64 && s.find_first_not_of("0123456789abcdef") == std::string::npos;
 }
+std::string Path(const std::string& dir, const std::string& key) { return (fs::path(dir) / FileName(key)).string(); }
 
-bool BlobStore::Read(const std::string& tenant, const std::string& name,
-                     const std::function<bool(const char*, std::size_t)>& sink,
-                     std::string* err) const {
-    constexpr std::size_t kChunk = 1u << 20;
-    if (dir_.empty()) {
-        MemBlob blob;
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            auto it = mem_.find(MemKey(tenant, name));
-            if (it == mem_.end()) return false;
-            blob = it->second;
+class Fd {
+   public:
+    Fd() = default;
+    explicit Fd(int fd) : fd_(fd) {}
+    ~Fd() { Close(); }
+    Fd(Fd&& o) noexcept : fd_(std::exchange(o.fd_, -1)) {}
+    Fd& operator=(Fd&& o) noexcept {
+        if (this != &o) {
+            Close();
+            fd_ = std::exchange(o.fd_, -1);
         }
-        for (std::size_t off = 0; off < blob->size() || off == 0; off += kChunk) {
-            const std::size_t n = std::min(kChunk, blob->size() - off);
-            if (n == 0) break;
-            if (!sink(blob->data() + off, n)) {
-                if (err) *err = "read cancelled";
+        return *this;
+    }
+    int  get() const { return fd_; }
+    bool ok() const { return fd_ >= 0; }
+    void Close() {
+        if (fd_ >= 0) ::close(fd_);
+        fd_ = -1;
+    }
+
+   private:
+    int fd_ = -1;
+};
+
+// The file of a blob, and what it says about itself.
+struct OpenBlob {
+    Fd          fd;
+    std::string path;
+    BlobTail    tail;  // of a V1 blob only the size
+    bool        v1 = false;
+
+    BlobInfo Info() const { return {tail.size, tail.version, !v1}; }
+};
+
+BlobResult OpenFile(const std::string& path, bool v1, OpenBlob* b, std::string* err) {
+    b->path = path;
+    b->v1   = v1;
+    b->tail = {};
+    b->fd   = Fd(::open(path.c_str(), O_RDONLY | O_CLOEXEC));
+    if (!b->fd.ok()) {
+        if (errno == ENOENT) return BlobResult::kNotFound;
+        return *err = Errno("open " + path), BlobResult::kError;
+    }
+    if (v1) {
+        struct stat st {};
+        if (::fstat(b->fd.get(), &st) != 0) return *err = Errno("stat " + path), BlobResult::kError;
+        b->tail.size = static_cast<uint64_t>(st.st_size);
+        return BlobResult::kDone;
+    }
+    const auto r = ReadBlobTail(b->fd.get(), &b->tail, err);
+    if (r != BlobResult::kDone) *err = path + ": " + *err;
+    return r;
+}
+
+// kNotFound, kDamaged and kError leave *b without use.
+BlobResult OpenCurrent(const std::string& dir, const std::string& old_dir, bool v1, const std::string& tenant,
+                       const std::string& name, OpenBlob* b, std::string* err) {
+    const std::string key = Key(tenant, name);
+    auto              r   = OpenFile(Path(dir, key), v1, b, err);
+    if (r == BlobResult::kNotFound && !old_dir.empty()) {
+        r = OpenFile(Path(old_dir, key), /*v1=*/true, b, err);
+        // An overwrite can have made the new file and deleted the old one in between.
+        if (r == BlobResult::kNotFound) r = OpenFile(Path(dir, key), v1, b, err);
+    }
+    if (r == BlobResult::kDone && !b->v1 && (b->tail.tenant != tenant || b->tail.name != name)) {
+        return *err = b->path + ": this is the file of another blob", BlobResult::kDamaged;
+    }
+    return r;
+}
+
+// For what was found. "There is a damaged blob" is not "there is none", and its version is unknown.
+bool Holds(const Expect& e, BlobResult found, const std::string& version) {
+    switch (e.kind) {
+        case Expect::kAny: return true;
+        case Expect::kAbsent: return found == BlobResult::kNotFound;
+        case Expect::kVersion: return found == BlobResult::kDone && !version.empty() && version == e.version;
+    }
+    return false;
+}
+
+void RemoveTempFiles(const std::string& dir) {
+    std::error_code ec;
+    for (const auto& e : fs::directory_iterator(dir, ec)) {
+        if (e.path().filename().string().rfind(kTmpPrefix, 0) == 0) fs::remove(e.path(), ec);
+    }
+}
+
+}  // namespace
+
+// ---- Writers ---------------------------------------------------------------
+
+// What both have in common: limits, checksum, and the answer if the blob is not the expected one.
+class BlobWriter : public BlobStore::Writer {
+   public:
+    bool Write(const char* data, std::size_t n, std::string* err) final {
+        if (closed_) return Fail("writer is closed", err);
+        if (tail_.size + n > BlobStore::kMaxBlobBytes) return Fail("blob exceeds the 4 GiB limit", err);
+        if (v2_) hasher_.Update(Bytes(data, n));
+        tail_.size += n;
+        return Put(data, n, err) || (closed_ = true, false);
+    }
+    CommitResult Commit(std::string* err) final {
+        if (closed_) return Fail("writer is closed", err), CommitResult::kUnknown;
+        closed_ = true;
+        if (v2_) tail_.digest = hasher_.Finalize256();
+        if (!Finish(err)) return CommitResult::kUnknown;
+        const std::lock_guard<std::mutex> lk(store_->StripeFor(key_));
+        const auto                        may = store_->MayReplace(tail_, expect_, err);
+        return may == CommitResult::kDone ? Publish(err) : may;
+    }
+
+   protected:
+    BlobWriter(BlobStore* store, bool v2, BlobTail tail, Expect expect)
+        : store_(store), v2_(v2), key_(Key(tail.tenant, tail.name)), tail_(std::move(tail)), expect_(std::move(expect)) {}
+
+    virtual bool         Put(const char* data, std::size_t n, std::string* err) = 0;
+    virtual bool         Finish(std::string* err)  = 0;  // nothing is left but to give it the name
+    virtual CommitResult Publish(std::string* err) = 0;
+
+    BlobStore* const  store_;
+    const bool        v2_;
+    const std::string key_;
+    BlobTail          tail_;
+
+   private:
+    bool Fail(const char* why, std::string* err) {
+        closed_ = true;
+        if (err) *err = why;
+        return false;
+    }
+
+    const Expect expect_;
+    hash::Hasher hasher_;
+    bool         closed_ = false;
+};
+
+class DiskWriter final : public BlobWriter {
+   public:
+    DiskWriter(BlobStore* store, bool v2, BlobTail tail, Expect expect, Fd fd, std::string tmp)
+        : BlobWriter(store, v2, std::move(tail), std::move(expect)), fd_(std::move(fd)), tmp_(std::move(tmp)) {}
+    ~DiskWriter() override {
+        fd_.Close();
+        if (!renamed_) ::unlink(tmp_.c_str());
+    }
+
+   private:
+    bool Put(const char* data, std::size_t n, std::string* err) override {
+        while (n > 0) {
+            const ssize_t w = ::write(fd_.get(), data, n);
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                if (err) *err = Errno("write");
                 return false;
             }
+            data += w;
+            n -= static_cast<std::size_t>(w);
         }
         return true;
     }
-    const std::string path = PathFor(tenant, name);
-    const int fd = ::open(path.c_str(), O_RDONLY);
-    if (fd < 0) {
-        if (errno != ENOENT && err) *err = Errno("open");
-        return false;
-    }
-    std::string buf(kChunk, '\0');
-    bool ok = true;
-    for (;;) {
-        const ssize_t r = ::read(fd, buf.data(), buf.size());
-        if (r < 0 && errno == EINTR) continue;
-        if (r < 0) {
-            if (err) *err = Errno("read");
-            ok = false;
-            break;
+    bool Finish(std::string* err) override {
+        if (v2_) {
+            const std::string tail = EncodeBlobTail(tail_);
+            if (!Put(tail.data(), tail.size(), err)) return false;
         }
-        if (r == 0) break;
-        if (!sink(buf.data(), static_cast<std::size_t>(r))) {
-            if (err) *err = "read cancelled";
-            ok = false;
-            break;
+        if (::fsync(fd_.get()) != 0) {
+            if (err) *err = Errno("fsync");
+            return false;
         }
+        fd_.Close();
+        return true;
     }
-    ::close(fd);
-    return ok;
+    CommitResult Publish(std::string* err) override {
+        const persist::Directory dir(store_->dir_);
+        if (!dir.IsOpen(err)) return CommitResult::kUnknown;
+        if (::rename(tmp_.c_str(), Path(store_->dir_, key_).c_str()) != 0) {
+            if (err) *err = Errno("rename");
+            return CommitResult::kUnknown;
+        }
+        renamed_ = true;
+        if (!dir.Sync(err)) return CommitResult::kUnknown;
+        RemoveOldFile();
+        return CommitResult::kDone;
+    }
+    // Only the new one counts from here on, and a delete takes the old one first. So it
+    // does no harm if the old one stays.
+    void RemoveOldFile() const {
+        if (store_->old_dir_.empty()) return;
+        const std::string old = Path(store_->old_dir_, key_);
+        std::string       why;
+        if (::unlink(old.c_str()) == 0) {
+            if (persist::Directory(store_->old_dir_).Sync(&why)) return;
+        } else {
+            if (errno == ENOENT) return;
+            why = Errno("unlink");
+        }
+        std::fprintf(stderr, "%s: a new blob has replaced it, but it may stay: %s\n", old.c_str(), why.c_str());
+    }
+
+    Fd                fd_;
+    const std::string tmp_;
+    bool              renamed_ = false;
+};
+
+class MemWriter final : public BlobWriter {
+   public:
+    MemWriter(BlobStore* store, bool v2, BlobTail tail, Expect expect)
+        : BlobWriter(store, v2, std::move(tail), std::move(expect)) {}
+
+   private:
+    bool Put(const char* data, std::size_t n, std::string*) override { return buf_.append(data, n), true; }
+    bool Finish(std::string*) override { return true; }
+    CommitResult Publish(std::string*) override {
+        auto                              data = std::make_shared<const std::string>(std::move(buf_));
+        const std::lock_guard<std::mutex> lk(store_->mem_mu_);
+        store_->mem_[key_] = {std::move(data), tail_};
+        return CommitResult::kDone;
+    }
+
+    std::string buf_;
+};
+
+// ---- The store -------------------------------------------------------------
+
+std::unique_ptr<BlobStore> BlobStore::Open(const std::string& state_dir, LogFormat format, std::string* err) {
+    std::unique_ptr<BlobStore> s(new BlobStore());
+    s->format_ = format;
+    if (state_dir.empty()) return s;
+    const bool        v2  = format == LogFormat::kV2;
+    const std::string dir = (fs::path(state_dir) / (v2 ? "blobs2" : "blobs")).string();
+    const std::string old = (fs::path(state_dir) / "blobs").string();
+    std::error_code   ec;
+    fs::create_directories(dir, ec);
+    if (ec) {
+        if (err) *err = "create " + dir + ": " + ec.message();
+        return nullptr;
+    }
+    if (!persist::Directory::Of(dir).Sync(err)) return nullptr;
+    s->dir_ = dir;
+    if (v2 && fs::exists(old, ec)) s->old_dir_ = old;
+    if (ec) {
+        if (err) *err = old + ": " + ec.message();
+        return nullptr;
+    }
+    // What a crash left behind.
+    RemoveTempFiles(s->dir_);
+    if (!s->old_dir_.empty()) RemoveTempFiles(s->old_dir_);
+    return s;
 }
 
-std::optional<uint64_t> BlobStore::Size(const std::string& tenant, const std::string& name,
-                                        std::string* err) const {
-    if (dir_.empty()) {
-        std::lock_guard<std::mutex> lk(mu_);
-        auto it = mem_.find(MemKey(tenant, name));
-        if (it == mem_.end()) return std::nullopt;
-        return it->second->size();
-    }
-    struct stat st {};
-    if (::stat(PathFor(tenant, name).c_str(), &st) != 0) {
-        if (errno != ENOENT && err) *err = Errno("stat");
-        return std::nullopt;
-    }
-    return static_cast<uint64_t>(st.st_size);
+std::mutex& BlobStore::StripeFor(const std::string& key) const {
+    return stripes_[std::hash<std::string>{}(key) % stripes_.size()];
 }
 
-bool BlobStore::Delete(const std::string& tenant, const std::string& name, std::string* err) {
-    if (dir_.empty()) {
-        std::lock_guard<std::mutex> lk(mu_);
-        return mem_.erase(MemKey(tenant, name)) > 0;
+std::unique_ptr<BlobStore::Writer> BlobStore::Create(const std::string& tenant, const std::string& name,
+                                                     const std::string& version, const Expect& expect,
+                                                     std::string* err) {
+    const bool v2 = format_ == LogFormat::kV2;
+    BlobTail   tail;
+    tail.tenant = tenant;
+    tail.name   = name;
+    if (v2) {
+        tail.version = version.empty() ? RandomId() : version;
+        if (tenant.size() + name.size() + tail.version.size() > kMaxNameBytes) {
+            if (err) *err = "the name of the blob is too long";
+            return nullptr;
+        }
     }
-    const auto dir = persist::Directory(dir_);
-    if (!dir.IsOpen(err)) return false;
-    const bool existed = ::unlink(PathFor(tenant, name).c_str()) == 0;
-    if (!existed && errno != ENOENT) {
-        if (err) *err = Errno("unlink");
+    if (dir_.empty()) return std::make_unique<MemWriter>(this, v2, std::move(tail), expect);
+    static std::atomic<uint64_t> seq{0};
+    const std::string tmp = (fs::path(dir_) / (kTmpPrefix + std::to_string(seq.fetch_add(1)) + "-" + RandomId())).string();
+    Fd fd(::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600));
+    if (!fd.ok()) {
+        if (err) *err = Errno("open " + tmp);
+        return nullptr;
+    }
+    return std::make_unique<DiskWriter>(this, v2, std::move(tail), expect, std::move(fd), tmp);
+}
+
+BlobResult BlobStore::Current(const std::string& tenant, const std::string& name, BlobTail* tail,
+                              std::string* err) const {
+    if (dir_.empty()) {
+        const std::lock_guard<std::mutex> lk(mem_mu_);
+        const auto                        it = mem_.find(Key(tenant, name));
+        if (it == mem_.end()) return BlobResult::kNotFound;
+        *tail = it->second.tail;
+        return BlobResult::kDone;
+    }
+    OpenBlob   b;
+    const auto r = OpenCurrent(dir_, old_dir_, format_ == LogFormat::kV1, tenant, name, &b, err);
+    *tail        = std::move(b.tail);
+    return r;
+}
+
+CommitResult BlobStore::MayReplace(const BlobTail& by, const Expect& expect, std::string* err) const {
+    BlobTail    now;
+    std::string why;
+    const auto  found = Current(by.tenant, by.name, &now, &why);
+    // An earlier try of this upload got through. Its name is written again: that try may have
+    // failed before it was safe, and the file may be damaged since.
+    if (found == BlobResult::kDone && !by.version.empty() && now.version == by.version) {
+        if (now.size == by.size && now.digest == by.digest) return CommitResult::kDone;
+        if (err) *err = "there is version " + by.version + " of this blob with other content";
+        return CommitResult::kConflict;
+    }
+    if (found == BlobResult::kError && expect.kind != Expect::kAny) {
+        if (err) *err = why;
+        return CommitResult::kUnknown;
+    }
+    return Holds(expect, found, now.version) ? CommitResult::kDone : CommitResult::kConflict;
+}
+
+BlobResult BlobStore::Stat(const std::string& tenant, const std::string& name, BlobInfo* info, std::string* err) const {
+    std::string mine;
+    if (!err) err = &mine;
+    BlobTail tail;
+    if (dir_.empty()) {
+        const auto r = Current(tenant, name, &tail, err);
+        *info        = {tail.size, tail.version, format_ == LogFormat::kV2};
+        return r;
+    }
+    OpenBlob   b;
+    const auto r = OpenCurrent(dir_, old_dir_, format_ == LogFormat::kV1, tenant, name, &b, err);
+    *info        = b.Info();
+    return r;
+}
+
+BlobResult BlobStore::Read(const std::string& tenant, const std::string& name, BlobInfo* info,
+                           const std::function<bool(const char*, std::size_t)>& sink, std::string* err) const {
+    std::string mine;
+    if (!err) err = &mine;
+    const auto stopped = [&] { return *err = "read cancelled", BlobResult::kStopped; };
+    if (dir_.empty()) {
+        MemBlob b;
+        {
+            const std::lock_guard<std::mutex> lk(mem_mu_);
+            const auto                        it = mem_.find(Key(tenant, name));
+            if (it == mem_.end()) return BlobResult::kNotFound;
+            b = it->second;
+        }
+        *info = {b.tail.size, b.tail.version, format_ == LogFormat::kV2};
+        for (std::size_t off = 0; off < b.data->size(); off += kChunk) {
+            if (!sink(b.data->data() + off, std::min(kChunk, b.data->size() - off))) return stopped();
+        }
+        return BlobResult::kDone;
+    }
+    OpenBlob b;
+    if (const auto r = OpenCurrent(dir_, old_dir_, format_ == LogFormat::kV1, tenant, name, &b, err);
+        r != BlobResult::kDone) {
+        return r;
+    }
+    *info = b.Info();
+    hash::Hasher hasher;
+    std::string  buf(static_cast<std::size_t>(std::min<uint64_t>(kChunk, std::max<uint64_t>(b.tail.size, 1))), '\0');
+    for (uint64_t left = b.tail.size; left > 0;) {
+        const ssize_t n = ::read(b.fd.get(), buf.data(), static_cast<std::size_t>(std::min<uint64_t>(buf.size(), left)));
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) return *err = Errno("read " + b.path), BlobResult::kError;
+        if (n == 0) return *err = b.path + ": the file ends too early", BlobResult::kDamaged;
+        if (!b.v1) hasher.Update(Bytes(buf.data(), static_cast<std::size_t>(n)));
+        if (!sink(buf.data(), static_cast<std::size_t>(n))) return stopped();
+        left -= static_cast<uint64_t>(n);
+    }
+    if (!b.v1 && hasher.Finalize256() != b.tail.digest) {
+        return *err = b.path + ": the content is not what was written", BlobResult::kDamaged;
+    }
+    return BlobResult::kDone;
+}
+
+CommitResult BlobStore::Delete(const std::string& tenant, const std::string& name, const Expect& expect, bool* existed,
+                               std::string* err) {
+    *existed              = false;
+    const std::string key = Key(tenant, name);
+    const std::lock_guard<std::mutex> lk(StripeFor(key));
+    if (expect.kind != Expect::kAny) {
+        BlobTail    now;
+        std::string why;
+        const auto  found = Current(tenant, name, &now, &why);
+        if (found == BlobResult::kError) {
+            if (err) *err = why;
+            return CommitResult::kUnknown;
+        }
+        if (found != BlobResult::kNotFound && !Holds(expect, found, now.version)) return CommitResult::kConflict;
+    }
+    if (dir_.empty()) {
+        const std::lock_guard<std::mutex> mem(mem_mu_);
+        *existed = mem_.erase(key) > 0;
+        return CommitResult::kDone;
+    }
+    // Both directories first: one that cannot be opened stops the delete before it begins.
+    const persist::Directory dir(dir_);
+    if (!dir.IsOpen(err)) return CommitResult::kUnknown;
+    const auto remove = [&](const std::string& from, const persist::Directory& d) {
+        if (::unlink(Path(from, key).c_str()) == 0) {
+            *existed = true;
+        } else if (errno != ENOENT) {
+            if (err) *err = Errno("unlink");
+            return false;
+        }
+        // Also when there was no file: an earlier delete may have failed here.
+        return d.Sync(err);
+    };
+    if (!old_dir_.empty()) {
+        const persist::Directory old(old_dir_);
+        if (!old.IsOpen(err) || !remove(old_dir_, old)) return CommitResult::kUnknown;
+    }
+    return remove(dir_, dir) ? CommitResult::kDone : CommitResult::kUnknown;
+}
+
+bool BlobStore::ForEach(const std::string& tenant, const std::function<void(const std::string&, const BlobInfo&)>& fn,
+                        std::string* err) const {
+    if (format_ == LogFormat::kV1) {
+        if (err) *err = "blobs of the old format do not tell whose they are";
         return false;
     }
-    // Also when there was no blob: an earlier delete may have failed here.
-    return dir.Sync(err) && existed;
+    std::vector<std::pair<std::string, BlobInfo>> found;
+    std::size_t                                   unread = 0;
+    std::string                                   first;
+    const auto cannot_read = [&](const std::string& why) {
+        if (unread++ == 0) first = why;
+    };
+    if (dir_.empty()) {
+        const std::lock_guard<std::mutex> lk(mem_mu_);
+        for (const auto& [key, b] : mem_) {
+            if (b.tail.tenant == tenant) found.emplace_back(b.tail.name, BlobInfo{b.tail.size, b.tail.version, true});
+        }
+    } else {
+        std::error_code ec;
+        fs::directory_iterator it(dir_, ec);
+        for (; !ec && it != fs::directory_iterator(); it.increment(ec)) {
+            const std::string file = it->path().filename().string();
+            if (!IsFileName(file)) continue;
+            OpenBlob    b;
+            std::string why;
+            const auto  r = OpenFile(it->path().string(), /*v1=*/false, &b, &why);
+            if (r == BlobResult::kNotFound) continue;  // deleted since
+            if (r != BlobResult::kDone) {
+                cannot_read(why);
+            } else if (FileName(Key(b.tail.tenant, b.tail.name)) != file) {
+                cannot_read(b.path + ": this is the file of another blob");
+            } else if (b.tail.tenant == tenant) {
+                found.emplace_back(b.tail.name, b.Info());
+            }
+        }
+        if (ec) cannot_read(dir_ + ": " + ec.message());
+    }
+    for (const auto& [name, info] : found) fn(name, info);
+    if (unread == 0) return true;
+    if (err) *err = std::to_string(unread) + " cannot be read, the first one: " + first;
+    return false;
 }
 
 }  // namespace kvcache::node::session

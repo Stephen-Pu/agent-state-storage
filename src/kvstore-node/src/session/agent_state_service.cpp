@@ -344,7 +344,7 @@ Status AgentStateServiceImpl::PutBlob(Ctx* ctx, ::grpc::ServerReader<asv1::PutBl
     if (auto st = ResolveTenant(ctx, requested, &tenant); !st.ok()) return st;
     if (chunk.name().empty()) return Invalid("blob name is required");
     std::string err;
-    auto w = blobs_->Create(tenant, chunk.name(), &err);
+    auto w = blobs_->Create(tenant, chunk.name(), /*version=*/"", Expect{}, &err);
     if (!w) return Internal("create blob", err);
     uint64_t size = 0;
     do {
@@ -356,7 +356,7 @@ Status AgentStateServiceImpl::PutBlob(Ctx* ctx, ::grpc::ServerReader<asv1::PutBl
     } while (reader->Read(&chunk));
     if (ctx->IsCancelled()) return {StatusCode::CANCELLED, "client cancelled the upload"};
     if (auto st = MayGoOn(ctx, requested, tenant); !st.ok()) return st;
-    if (!w->Commit(&err)) return Internal("commit blob", err);
+    if (w->Commit(&err) != CommitResult::kDone) return Internal("commit blob", err);
     resp->set_size(size);
     return Status::OK;
 }
@@ -368,9 +368,10 @@ Status AgentStateServiceImpl::GetBlob(Ctx* ctx, const asv1::GetBlobRequest* req,
     if (req->name().empty()) return Invalid("blob name is required");
     std::string err;
     asv1::BlobChunk chunk;
+    BlobInfo        info;
     Status          may = Status::OK;
-    const bool ok = blobs_->Read(
-        tenant, req->name(),
+    const auto result = blobs_->Read(
+        tenant, req->name(), &info,
         [&](const char* p, std::size_t n) {
             may = MayGoOn(ctx, req->tenant(), tenant);
             if (!may.ok()) return false;
@@ -379,10 +380,8 @@ Status AgentStateServiceImpl::GetBlob(Ctx* ctx, const asv1::GetBlobRequest* req,
         },
         &err);
     if (!may.ok()) return may;
-    if (!ok) {
-        if (err.empty()) return {StatusCode::NOT_FOUND, "no such blob"};
-        return Internal("read blob", err);
-    }
+    if (result == BlobResult::kNotFound) return {StatusCode::NOT_FOUND, "no such blob"};
+    if (result != BlobResult::kDone) return Internal("read blob", err);
     return Status::OK;
 }
 
@@ -391,11 +390,12 @@ Status AgentStateServiceImpl::StatBlob(Ctx* ctx, const asv1::StatBlobRequest* re
     std::string tenant;
     if (auto st = ResolveTenant(ctx, req->tenant(), &tenant); !st.ok()) return st;
     std::string err;
-    if (auto size = blobs_->Size(tenant, req->name(), &err)) {
-        resp->set_exists(true);
-        resp->set_size(*size);
-    }
-    if (!err.empty()) return Internal("stat blob", err);
+    BlobInfo    info;
+    const auto  result = blobs_->Stat(tenant, req->name(), &info, &err);
+    if (result == BlobResult::kNotFound) return Status::OK;
+    if (result != BlobResult::kDone) return Internal("stat blob", err);
+    resp->set_exists(true);
+    resp->set_size(info.size);
     return Status::OK;
 }
 
@@ -404,8 +404,11 @@ Status AgentStateServiceImpl::DeleteBlob(Ctx* ctx, const asv1::DeleteBlobRequest
     std::string tenant;
     if (auto st = ResolveTenant(ctx, req->tenant(), &tenant); !st.ok()) return st;
     std::string err;
-    resp->set_existed(blobs_->Delete(tenant, req->name(), &err));
-    if (!err.empty()) return Internal("delete blob", err);
+    bool        existed = false;
+    if (blobs_->Delete(tenant, req->name(), Expect{}, &existed, &err) != CommitResult::kDone) {
+        return Internal("delete blob", err);
+    }
+    resp->set_existed(existed);
     return Status::OK;
 }
 

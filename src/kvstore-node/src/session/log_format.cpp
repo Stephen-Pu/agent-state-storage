@@ -6,6 +6,7 @@
 #include <cstring>
 
 #include "persist/crc32.h"
+#include "persist/little_endian.h"
 #include "persist/torn_tail.h"
 
 namespace kvcache::node::session {
@@ -13,6 +14,10 @@ namespace kvcache::node::session {
 namespace {
 
 using persist::Crc32;
+using persist::GetU32;
+using persist::GetU64;
+using persist::PutU32;
+using persist::PutU64;
 
 constexpr std::size_t kV1MinRecord = 12;  // length, count, checksum
 constexpr std::size_t kFileHeader  = 64;
@@ -27,18 +32,6 @@ constexpr uint32_t kDev         = 0x80000000u;
 constexpr uint32_t kRecMagic    = 0x43E5B2A7u;
 constexpr uint8_t  kTypeBatch   = 1;
 constexpr uint32_t kKnown       = 0;  // features
-
-void PutU32(std::string* out, uint32_t v) {
-    for (int i = 0; i < 4; ++i) out->push_back(static_cast<char>((v >> (8 * i)) & 0xFF));
-}
-void PutU64(std::string* out, uint64_t v) {
-    for (int i = 0; i < 8; ++i) out->push_back(static_cast<char>((v >> (8 * i)) & 0xFF));
-}
-uint32_t GetU32(const uint8_t* p) {
-    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
-           (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
-}
-uint64_t GetU64(const uint8_t* p) { return GetU32(p) | (static_cast<uint64_t>(GetU32(p + 4)) << 32); }
 
 void PutCrc(std::string* out, std::size_t from) {
     PutU32(out, Crc32(reinterpret_cast<const uint8_t*>(out->data()) + from, out->size() - from));
