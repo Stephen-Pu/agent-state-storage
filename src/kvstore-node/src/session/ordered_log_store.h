@@ -9,12 +9,17 @@
 //
 // The bytes on disk are described in log_format.h.
 //
-// The log is rewritten from the live map (temp file + fsync + rename) once it
-// exceeds max(compact_min_bytes, 2 x live bytes). It then ends with a record of
-// no mutations, so that live data is never in the last one. An empty path keeps
-// everything in memory only.
+// A thread rewrites the log from the live map once it is longer than compact_min_bytes and
+// twice what the live data takes. Writes go on meanwhile: the thread copies the map part by
+// part, and after each part it adds the batches that were committed since. Every batch sets
+// or deletes whole values, so the last change of a key always comes last in the new file.
+// At the end, with the lock: the rest, fsync, rename. The new log ends with a record of no
+// mutations, so that live data is never in the last one. An empty path keeps everything in
+// memory only.
 #pragma once
 
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -22,12 +27,16 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "session/log_format.h"
 #include "session/state_store.h"
+#include "session/turn_lock.h"
 
 namespace kvcache::node::session {
+
+class NewLog;
 
 class OrderedLogStore : public StateStore {
    public:
@@ -59,6 +68,12 @@ class OrderedLogStore : public StateStore {
     std::vector<KV>            Scan(const ScanOptions& o, bool* has_more) const override;
     std::size_t                DeletePrefix(const std::string& prefix, std::string* err) override;
 
+    // Waits for a compaction that begins after this call, so what was deleted before is not in
+    // the log file any more. On failure the log stays as it is.
+    bool CompactNow(std::string* err);
+    // One is running or about to.
+    bool CompactionRunning() const;
+
     std::size_t LiveBytes() const;  // sum of key + value sizes in the map
     std::size_t LogBytes() const;   // current log file size; 0 in memory
 
@@ -72,9 +87,14 @@ class OrderedLogStore : public StateStore {
     bool CommitLocked(const std::vector<Mutation>& batch, std::string* err);
     bool AppendLocked(const std::vector<Mutation>& batch, std::string* err);
     void ApplyToMapLocked(const std::vector<Mutation>& batch);
-    bool MaybeCompactLocked(std::string* err);
+    void WaitForRoom(std::unique_lock<TurnLock>& lk);
 
-    mutable std::mutex mu_;
+    void CompactorLoop();
+    bool Compact(std::string* err);
+    bool CopyLive(NewLog& to, std::string* err);
+    std::vector<std::vector<Mutation>> TakePendingLocked();
+
+    mutable TurnLock   mu_;
     Map                map_;
     std::string        path_;
     LogFormat          format_ = LogFormat::kV1;
@@ -85,6 +105,20 @@ class OrderedLogStore : public StateStore {
     std::size_t        log_bytes_         = 0;
     std::size_t        live_bytes_        = 0;
     std::size_t        compact_min_bytes_ = kDefaultCompactMinBytes;
+
+    // Of the compaction. Each request has a number; one run serves all that came before it.
+    std::thread                 compactor_;
+    std::condition_variable_any wake_;      // the thread: there is a request, or stop_
+    std::condition_variable_any finished_;  // CompactNow
+    std::condition_variable_any room_;      // see WaitForRoom
+    uint64_t                    requested_ = 0;
+    uint64_t                    served_    = 0;
+    std::string                 last_error_;  // of the last run; empty = it went well
+    std::chrono::steady_clock::time_point not_before_{};  // after a failure
+    bool                                  stop_      = false;
+    bool                                  recording_ = false;  // commits go to pending_, too
+    std::vector<std::vector<Mutation>>    pending_;
+    std::size_t                           pending_bytes_ = 0;
 };
 
 }  // namespace kvcache::node::session

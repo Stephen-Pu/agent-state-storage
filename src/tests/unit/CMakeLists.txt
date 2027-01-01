@@ -122,6 +122,7 @@ kvcache_add_test(test_art_snapshot     prefix/art_snapshot_test.cpp     ${NODE_P
 kvcache_add_test(test_art_wal          prefix/art_wal_test.cpp          ${NODE_PREFIX_SRCS})
 kvcache_add_test(test_state_wal        persist/state_wal_test.cpp       ${NODE_PERSIST_SRCS})
 kvcache_add_test(test_log_format       session/log_format_test.cpp      ${NODE_SESSION_LOG_SRCS})
+kvcache_add_test(test_turn_lock        session/turn_lock_test.cpp)
 kvcache_add_test(test_ordered_log_store session/ordered_log_store_test.cpp
                  ${NODE_SESSION_LOG_SRCS})
 kvcache_add_test(test_log_read_error   persist/log_read_error_test.cpp
@@ -140,6 +141,9 @@ target_link_libraries(test_dir_sync_error PRIVATE ${CMAKE_DL_LIBS})
 kvcache_add_test(test_log_lock_race    persist/log_lock_race_test.cpp
                  ${NODE_SESSION_LOG_SRCS})
 target_link_libraries(test_log_lock_race PRIVATE ${CMAKE_DL_LIBS})
+kvcache_add_test(test_log_compaction   persist/log_compaction_test.cpp
+                 ${NODE_SESSION_LOG_SRCS})
+target_link_libraries(test_log_compaction PRIVATE ${CMAKE_DL_LIBS})
 kvcache_add_test(test_blob_store       session/blob_store_test.cpp
                  ${KVCACHE_NODE_SRC}/session/blob_store.cpp)
 kvcache_add_test(test_rocksdb_store    meta/rocksdb_store_test.cpp      ${NODE_META_SRCS})

@@ -11,10 +11,12 @@
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <filesystem>
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>
 
 #include "persist/state_wal.h"
 #include "session/blob_store.h"
@@ -68,9 +70,11 @@ class DirSyncError : public ::testing::Test {
     }
     bool Put(OrderedLogStore& s, int i) {
         err_.clear();
-        return s.Apply({{Mutation::kPut, "n", std::to_string(i)},
-                        {Mutation::kPut, "pad", std::string(100, 'p')}},
-                       &err_);
+        const bool ok = s.Apply({{Mutation::kPut, "n", std::to_string(i)},
+                                 {Mutation::kPut, "pad", std::string(100, 'p')}},
+                                &err_);
+        while (s.CompactionRunning()) std::this_thread::sleep_for(std::chrono::microseconds(50));
+        return ok;
     }
     ino_t LogFile() {
         struct stat st {};
@@ -169,10 +173,13 @@ TEST_P(SessionLogDirSyncError, NoCompactionWhenTheDirectoryCannotBeOpened) {
     ASSERT_EQ(::chmod(dir_.c_str(), 0300), 0);
     for (int i = 0; i < 100; ++i) ASSERT_TRUE(Put(*s, i)) << err_;
     EXPECT_EQ(LogFile(), before);
+    EXPECT_FALSE(s->CompactNow(&err_));
+    EXPECT_NE(err_.find(dir_), std::string::npos) << err_;
     ASSERT_EQ(::chmod(dir_.c_str(), 0700), 0);
     EXPECT_FALSE(fs::exists(log_ + ".compact"));
     ASSERT_TRUE(Put(*s, 100)) << err_;
-    EXPECT_NE(LogFile(), before) << "compacted once it is possible";
+    ASSERT_TRUE(s->CompactNow(&err_)) << err_;
+    EXPECT_NE(LogFile(), before);
     s.reset();
     s = OpenLog();
     ASSERT_NE(s, nullptr) << err_;
