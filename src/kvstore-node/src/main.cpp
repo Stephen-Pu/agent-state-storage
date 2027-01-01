@@ -26,7 +26,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <filesystem>
 #include <fstream>
 #include <memory>
 #include <sstream>
@@ -59,7 +58,7 @@
 #include "security/identity_check.h"
 #include "security/identity_gate.h"
 #include "session/agent_state_service.h"
-#include "session/ordered_log_store.h"
+#include "session/state_dir.h"
 #include "routing/hrw.h"
 #endif
 
@@ -74,6 +73,14 @@ void Usage(const char* argv0) {
         "       [--regulated-mode] [--boundary-allow RULE ...]\n"
         "       [--cold-base-url URL]\n"
         "       [--state-dir DIR]\n"
+        "       [--state-format 1|2]  of an empty DIR (default: 1). 2 is still in\n"
+        "       development: a later version may not be able to read it\n"
+        "       [--upgrade-state]  bring DIR from format 1 to 2. Make a backup first:\n"
+        "       there is no way back once the node has written\n"
+        "       [--old-blob-names FILE]  with a line \"<tenant><TAB><name>\" for each blob\n"
+        "       that format 1 left, to give these an owner and a checksum\n"
+        "       [--new-store-id]  only give DIR a new identity and end. Needed after\n"
+        "       DIR was restored from a backup\n"
         "       [--only-listed-tenants]  only the identities of KVCACHE_CLUSTER_NAME in\n"
         "       etcd get in, and only to the data that they are listed for. Needs mTLS\n"
         "environment: KVCACHE_TLS_PEER_NAME, the name in the certificates of other\n"
@@ -140,6 +147,8 @@ int Run(int argc, char** argv) {
     kvcache::node::runtime::RegulatedFlags reg_flags;
     std::string cold_base_url;
     std::string state_dir;  // M1 — agentstate.v1 durability
+    std::string state_format = "1", old_blob_names;
+    bool        upgrade_state = false, new_store_id = false;
     // A flag, so that a node too old to know it does not start and let everybody in.
     bool only_listed = false;
     for (int i = 1; i < argc; ++i) {
@@ -171,6 +180,16 @@ int Run(int argc, char** argv) {
         }
         if (TryFlag(i, argc, argv, "--cold-base-url",   &cold_base_url))    continue;
         if (TryFlag(i, argc, argv, "--state-dir",       &state_dir))        continue;
+        if (TryFlag(i, argc, argv, "--state-format",    &state_format))     continue;
+        if (TryFlag(i, argc, argv, "--old-blob-names",  &old_blob_names))   continue;
+        if (std::strcmp(argv[i], "--upgrade-state") == 0) {
+            upgrade_state = true;
+            continue;
+        }
+        if (std::strcmp(argv[i], "--new-store-id") == 0) {
+            new_store_id = true;
+            continue;
+        }
         if (std::strcmp(argv[i], "-h") == 0 ||
             std::strcmp(argv[i], "--help") == 0) {
             Usage(argv[0]);
@@ -180,6 +199,28 @@ int Run(int argc, char** argv) {
         Usage(argv[0]);
         return 2;
     }
+    if (state_format != "1" && state_format != "2") {
+        std::fprintf(stderr, "kvstore-node: --state-format is '%s', not 1 or 2\n", state_format.c_str());
+        return 2;
+    }
+    if (state_dir.empty() && (upgrade_state || new_store_id || !old_blob_names.empty())) {
+        std::fprintf(stderr,
+            "kvstore-node: --upgrade-state, --old-blob-names and --new-store-id need --state-dir\n");
+        return 2;
+    }
+#if defined(KVCACHE_HAVE_GRPC)
+    if (new_store_id) {
+        std::string serr;
+        const auto  id = kvcache::node::session::StateDir::NewStoreId(state_dir, &serr);
+        if (!id) {
+            std::fprintf(stderr, "kvstore-node: --new-store-id: %s\n", serr.c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "kvstore-node: %s has the store id %s now. Start the node without --new-store-id\n",
+                     state_dir.c_str(), id->c_str());
+        return 0;
+    }
+#endif
     if (!tls_ca.empty() && !tls_cert.empty() && !tls_key.empty()) {
         std::fprintf(stderr,
             "kvstore-node: mTLS configured (ca=%s cert=%s key=%s)\n",
@@ -384,36 +425,22 @@ int Run(int argc, char** argv) {
     grpc_opts.tls_key_pem_path  = tls_key;
     // M1 — agentstate.v1 (items, records, blobs) on the same listener.
     // Durable under --state-dir; in memory only without it.
-    std::unique_ptr<kvcache::node::session::OrderedLogStore> state_store;
-    std::unique_ptr<kvcache::node::session::BlobStore>       state_blobs;
-    {
-        std::string serr;
-        std::string log_path;
-        if (state_dir.empty()) {
-            std::fprintf(stderr,
-                "kvstore-node: --state-dir not set; agent state is in memory only\n");
-        } else {
-            std::error_code ec;
-            std::filesystem::create_directories(state_dir, ec);
-            if (ec) {
-                std::fprintf(stderr, "kvstore-node: --state-dir %s: %s\n",
-                             state_dir.c_str(), ec.message().c_str());
-                kv_ctx_close(ctx);
-                return 1;
-            }
-            log_path = (std::filesystem::path(state_dir) / "records.log").string();
-        }
-        state_store = kvcache::node::session::OrderedLogStore::Open(log_path, &serr);
-        if (state_store) state_blobs = kvcache::node::session::BlobStore::Open(
-            state_dir, kvcache::node::session::LogFormat::kV1, &serr);
-        if (!state_store || !state_blobs) {
-            std::fprintf(stderr, "kvstore-node: agent state: %s\n", serr.c_str());
-            kv_ctx_close(ctx);
-            return 1;
-        }
+    if (state_dir.empty()) {
+        std::fprintf(stderr, "kvstore-node: --state-dir not set; agent state is in memory only\n");
     }
-    kvcache::node::session::AgentStateServiceImpl agent_state(state_store.get(),
-                                                              state_blobs.get());
+    kvcache::node::session::StateDirOptions state_opts;
+    if (state_format == "2") state_opts.create = kvcache::node::session::LogFormat::kV2;
+    state_opts.upgrade        = upgrade_state;
+    state_opts.old_blob_names = old_blob_names;
+    std::string serr;
+    const auto  state = kvcache::node::session::StateDir::Open(state_dir, state_opts, &serr);
+    if (!state) {
+        std::fprintf(stderr, "kvstore-node: agent state: %s\n", serr.c_str());
+        kv_ctx_close(ctx);
+        return 1;
+    }
+    for (const auto& note : state->notes) std::fprintf(stderr, "kvstore-node: %s\n", note.c_str());
+    kvcache::node::session::AgentStateServiceImpl agent_state(state->store.get(), state->blobs.get());
     if (!tls_ca.empty() && !tls_cert.empty() && !tls_key.empty()) {
         // The listener requires client certs: take the tenant from them.
         agent_state.EnableCertTenant(nullptr);

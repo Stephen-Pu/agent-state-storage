@@ -22,6 +22,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -37,6 +38,11 @@
 namespace kvcache::node::session {
 
 class NewLog;
+
+// Writes a log to `path`, over what is there: the batches of `next` until it returns false.
+// Then all of it is on the disk, but its name may not be.
+bool WriteLog(const std::string& path, LogFormat format, const std::function<bool(std::vector<Mutation>*)>& next,
+              std::string* err);
 
 class OrderedLogStore : public StateStore {
    public:

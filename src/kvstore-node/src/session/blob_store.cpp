@@ -236,24 +236,9 @@ class DiskWriter final : public BlobWriter {
         }
         renamed_ = true;
         if (!dir.Sync(err)) return CommitResult::kUnknown;
-        RemoveOldFile();
+        store_->RemoveOldFile(key_);
         return CommitResult::kDone;
     }
-    // Only the new one counts from here on, and a delete takes the old one first. So it
-    // does no harm if the old one stays.
-    void RemoveOldFile() const {
-        if (store_->old_dir_.empty()) return;
-        const std::string old = Path(store_->old_dir_, key_);
-        std::string       why;
-        if (::unlink(old.c_str()) == 0) {
-            if (persist::Directory(store_->old_dir_).Sync(&why)) return;
-        } else {
-            if (errno == ENOENT) return;
-            why = Errno("unlink");
-        }
-        std::fprintf(stderr, "%s: a new blob has replaced it, but it may stay: %s\n", old.c_str(), why.c_str());
-    }
-
     Fd                fd_;
     const std::string tmp_;
     bool              renamed_ = false;
@@ -332,6 +317,21 @@ std::unique_ptr<BlobStore::Writer> BlobStore::Create(const std::string& tenant, 
         return nullptr;
     }
     return std::make_unique<DiskWriter>(this, v2, std::move(tail), expect, std::move(fd), tmp);
+}
+
+// Only the new one counts from here on, and a delete takes the old one first. So it
+// does no harm if the old one stays.
+void BlobStore::RemoveOldFile(const std::string& key) const {
+    if (old_dir_.empty()) return;
+    const std::string old = Path(old_dir_, key);
+    std::string       why;
+    if (::unlink(old.c_str()) == 0) {
+        if (persist::Directory(old_dir_).Sync(&why)) return;
+    } else {
+        if (errno == ENOENT) return;
+        why = Errno("unlink");
+    }
+    std::fprintf(stderr, "%s: a new blob has replaced it, but it may stay: %s\n", old.c_str(), why.c_str());
 }
 
 BlobResult BlobStore::Current(const std::string& tenant, const std::string& name, BlobTail* tail,
@@ -462,6 +462,39 @@ CommitResult BlobStore::Delete(const std::string& tenant, const std::string& nam
         if (!old.IsOpen(err) || !remove(old_dir_, old)) return CommitResult::kUnknown;
     }
     return remove(dir_, dir) ? CommitResult::kDone : CommitResult::kUnknown;
+}
+
+OldBlobs BlobStore::NameOldBlobs(const std::vector<std::pair<std::string, std::string>>& names) {
+    OldBlobs out;
+    for (const auto& [tenant, name] : names) {
+        std::string why;
+        BlobInfo    info;
+        auto        r = Stat(tenant, name, &info, &why);
+        if (r == BlobResult::kNotFound) {
+            ++out.missing;
+            continue;
+        }
+        if (r == BlobResult::kDone && !info.checked) {
+            std::string not_written;
+            const auto  w = Create(tenant, name, "", Expect{}, &not_written);
+            r             = Read(tenant, name, &info,
+                                 [&](const char* p, std::size_t n) { return w && w->Write(p, n, &not_written); }, &why);
+            if (!not_written.empty()) why = not_written;
+            if (r == BlobResult::kDone && (!w || w->Commit(&why) != CommitResult::kDone)) r = BlobResult::kError;
+        } else if (r == BlobResult::kDone) {
+            RemoveOldFile(Key(tenant, name));
+        }
+        if (r == BlobResult::kDone) {
+            ++out.checked;
+        } else if (out.failed++ == 0) {
+            out.why = why;
+        }
+    }
+    std::error_code ec;
+    if (!old_dir_.empty()) {
+        for (const auto& e : fs::directory_iterator(old_dir_, ec)) out.left += IsFileName(e.path().filename().string());
+    }
+    return out;
 }
 
 bool BlobStore::ForEach(const std::string& tenant, const std::function<void(const std::string&, const BlobInfo&)>& fn,

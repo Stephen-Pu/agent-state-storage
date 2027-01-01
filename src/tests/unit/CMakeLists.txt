@@ -149,6 +149,10 @@ kvcache_add_test(test_log_compaction   persist/log_compaction_test.cpp
 target_link_libraries(test_log_compaction PRIVATE ${CMAKE_DL_LIBS})
 kvcache_add_test(test_blob_store       session/blob_store_test.cpp
                  ${NODE_SESSION_BLOB_SRCS})
+kvcache_add_test(test_state_dir        session/state_dir_test.cpp
+                 ${NODE_SESSION_LOG_SRCS} ${NODE_SESSION_BLOB_SRCS}
+                 ${KVCACHE_NODE_SRC}/session/state_dir.cpp)
+target_link_libraries(test_state_dir PRIVATE ${CMAKE_DL_LIBS})
 kvcache_add_test(test_rocksdb_store    meta/rocksdb_store_test.cpp      ${NODE_META_SRCS})
 if(KVCACHE_ENABLE_ROCKSDB)
     target_link_libraries(test_rocksdb_store PRIVATE RocksDB::rocksdb)
