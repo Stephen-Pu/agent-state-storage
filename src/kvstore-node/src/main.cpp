@@ -466,11 +466,15 @@ int Run(int argc, char** argv) {
     for (const auto& note : state->notes) std::fprintf(stderr, "kvstore-node: %s\n", note.c_str());
     kvcache::node::session::AgentStateServiceImpl agent_state(*state);
     const auto idle = std::chrono::milliseconds(static_cast<int64_t>(idle_hours * 3600 * 1000));
-    const kvcache::node::session::Every forget_idle_writers(std::chrono::minutes(10), [&state, idle] {
+    const kvcache::node::session::Every forget_what_is_old(std::chrono::minutes(10), [&state, idle] {
         std::string err;
         const auto  n = state->sessions->DropIdleWriters(idle, &err);
         if (n > 0) std::fprintf(stderr, "kvstore-node: %zu writers of sessions were idle and are forgotten\n", n);
         if (!err.empty()) std::fprintf(stderr, "kvstore-node: idle writers: %s\n", err.c_str());
+        if (!state->deleted) return;
+        const auto deleted = state->deleted->Forget(idle, &err);
+        if (deleted > 0) std::fprintf(stderr, "kvstore-node: %zu names of deleted blobs are forgotten\n", deleted);
+        if (!err.empty()) std::fprintf(stderr, "kvstore-node: deleted blobs: %s\n", err.c_str());
     });
     if (!tls_ca.empty() && !tls_cert.empty() && !tls_key.empty()) {
         // The listener requires client certs: take the tenant from them.

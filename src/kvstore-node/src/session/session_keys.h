@@ -7,6 +7,8 @@
 //   'I'  S | u64be generation | u64be number     V2: an item
 //   'H'  S                                       V2: SessionHead
 //   'W'  S | writer                              V2: WriterReceipt
+//   'E'                                          V2: how many blobs were deleted, see DeletedNames
+//   'T'  BLAKE3 of the name of a blob            V2: when it was deleted last
 #pragma once
 
 #include <array>
@@ -44,6 +46,20 @@ inline std::string EncodeKey(const std::string& tenant, char kind, std::string_v
     k.push_back(kind);
     k.append(rest);
     return k;
+}
+
+// The next tenant after `*tenant`, in the order of the keys. Nothing if there is none.
+inline std::optional<std::string> NextTenant(const StateStore& store, const std::optional<std::string>& tenant) {
+    ScanOptions o;
+    o.limit     = 1;
+    o.keys_only = true;
+    if (tenant) o.start_after = EncodeKey(*tenant, '\xff', "");  // no kind comes after this
+    bool       more = false;
+    const auto next = store.Scan(o, &more);
+    if (next.empty()) return std::nullopt;
+    const std::string_view key(next[0].key);
+    const std::size_t      n = static_cast<std::size_t>(GetU64BE(std::string(4, '\0') + std::string(key.substr(0, 4))));
+    return std::string(key.substr(4, n));
 }
 
 // The key of a session's only entry of that kind, or what the keys of all of them start with.

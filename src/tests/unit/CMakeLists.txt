@@ -29,7 +29,8 @@ set(NODE_PERSIST_SRCS
 
 set(NODE_SESSION_BLOB_SRCS
     ${KVCACHE_NODE_SRC}/session/blob_format.cpp
-    ${KVCACHE_NODE_SRC}/session/blob_store.cpp)
+    ${KVCACHE_NODE_SRC}/session/blob_store.cpp
+    ${KVCACHE_NODE_SRC}/session/deleted_names.cpp)
 set(NODE_SESSION_TREE_SRCS
     ${KVCACHE_NODE_SRC}/session/session_tree.cpp
     ${KVCACHE_NODE_SRC}/session/sessions_v1.cpp)
@@ -129,6 +130,8 @@ kvcache_add_test(test_art_wal          prefix/art_wal_test.cpp          ${NODE_P
 kvcache_add_test(test_state_wal        persist/state_wal_test.cpp       ${NODE_PERSIST_SRCS})
 kvcache_add_test(test_log_format       session/log_format_test.cpp      ${NODE_SESSION_LOG_SRCS})
 kvcache_add_test(test_turn_lock        session/turn_lock_test.cpp)
+kvcache_add_test(test_late_upload     session/late_upload_test.cpp
+                 ${NODE_SESSION_LOG_SRCS} ${NODE_SESSION_BLOB_SRCS})
 kvcache_add_test(test_every            session/every_test.cpp)
 kvcache_add_test(test_ordered_log_store session/ordered_log_store_test.cpp
                  ${NODE_SESSION_LOG_SRCS})

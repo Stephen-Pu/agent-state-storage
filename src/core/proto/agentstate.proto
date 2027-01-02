@@ -39,6 +39,14 @@
 //   content-differs  FAILED_PRECONDITION: another request had this number
 //   old-format       FAILED_PRECONDITION: the directory has format 1
 //   unknown-outcome  INTERNAL: the change was made or not. Repeat the request
+//
+// Blobs have no numbers, but a version each (format 2, too). To be able to
+// repeat an upload, the client makes up a version, and says in each copy what
+// the blob is to replace: a version, or nothing, with `absent_since` of
+// StatBlob. A copy that comes late is then refused with `conflict`, also if
+// the blob was deleted in the meantime. An upload that is refused may have
+// been carried out before, by an earlier copy: StatBlob tells which version
+// is there, but not what was there in between.
 syntax = "proto3";
 package agentstate.v1;
 
@@ -80,14 +88,16 @@ service AgentState {
   // The first chunk carries tenant and name. The blob replaces any blob of
   // the same name only once the whole stream has arrived. After an error the
   // name may have the old blob or the new one. Sending the blob again settles
-  // it, but also replaces what another client stored there in the meantime.
+  // it, but also replaces what another client stored there in the meantime,
+  // unless the request says what it is to replace.
   rpc PutBlob(stream PutBlobChunk) returns (PutBlobResponse);
-  // NOT_FOUND when absent.
+  // NOT_FOUND when absent. DATA_LOSS when it is damaged, which may turn out only
+  // at the end of the content. Format 1 does not notice damage.
   rpc GetBlob(GetBlobRequest) returns (stream BlobChunk);
   rpc StatBlob(StatBlobRequest) returns (StatBlobResponse);
   // After an error the blob may be gone or not. A second request settles it,
   // but also deletes what another client stored under the name in the meantime:
-  // retry only when no one else writes it.
+  // retry only when no one else writes it, or with expect_version.
   rpc DeleteBlob(DeleteBlobRequest) returns (DeleteBlobResponse);
 }
 
@@ -208,18 +218,35 @@ message DeleteRecordPrefixRequest {
 }
 message DeleteRecordPrefixResponse { uint64 removed = 1; }
 
+// All but the data only in the first chunk. `name` must not begin with a zero
+// byte in format 2.
 message PutBlobChunk {
   string tenant = 1;
   string name = 2;
   bytes data = 3;
+  // Of this content, for good; at most 256 bytes. Empty = the node makes one up.
+  // If it is there already, with the same content, the upload has succeeded.
+  string version = 4;
+  // Only if the blob has this version, else `conflict`.
+  string expect_version = 5;
+  // Only if there is no such blob, and none was deleted since StatBlob gave this
+  // number, else `conflict`. Use the same number in each copy. After a day it may
+  // be refused without need: then ask again. Needs `agentstate-store`.
+  uint64 absent_since = 6;
 }
-message PutBlobResponse { uint64 size = 1; }
+message PutBlobResponse {
+  uint64 size = 1;
+  string version = 2;  // format 2 only
+}
 
 message GetBlobRequest {
   string tenant = 1;
   string name = 2;
 }
-message BlobChunk { bytes data = 1; }
+message BlobChunk {
+  bytes data = 1;
+  string version = 2;  // in the first chunk, which comes for an empty blob, too. Format 2 only
+}
 
 message StatBlobRequest {
   string tenant = 1;
@@ -228,10 +255,16 @@ message StatBlobRequest {
 message StatBlobResponse {
   bool exists = 1;
   uint64 size = 2;
+  string version = 3;       // empty for a blob that format 1 has left
+  uint64 absent_since = 4;  // if there is none, for an upload. Format 2 only
+  bool unchecked = 5;       // the blob has no checksum: format 1 has written it
 }
 
 message DeleteBlobRequest {
   string tenant = 1;
   string name = 2;
+  // Only if the blob has this version, else `conflict`. If there is none, that is
+  // no error. A blob that format 1 has left has none: `old-format`.
+  string expect_version = 3;
 }
 message DeleteBlobResponse { bool existed = 1; }

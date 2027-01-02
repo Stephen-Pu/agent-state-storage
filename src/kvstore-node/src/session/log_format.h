@@ -41,7 +41,7 @@ enum class LogFormat : uint8_t { kV1 = 1, kV2 = 2 };
 // final one does not open them. Nor does a development version open those of another one:
 // each change of the format gets the next number.
 inline constexpr bool     kV2IsFinal     = false;
-inline constexpr uint32_t kV2DevRevision = 2;  // 0 had no marks, 1 had the items of V1
+inline constexpr uint32_t kV2DevRevision = 3;  // 0 had no marks, 1 had the items of V1, 2 forgot deleted blobs
 
 struct LogHeader {
     uint64_t epoch    = 1;

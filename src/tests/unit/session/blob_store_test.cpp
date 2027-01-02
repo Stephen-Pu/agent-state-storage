@@ -583,6 +583,19 @@ TEST_P(BlobFiles, AFailedDeleteOfTheOldFileKeepsTheNewOne) {
     EXPECT_TRUE(Files().empty());
 }
 
+// It may be written to, but not be opened to sync it.
+TEST_P(BlobFiles, ADirectoryThatCannotBeSyncedKeepsItsBlobs) {
+    if (::geteuid() == 0) GTEST_SKIP() << "permissions do not stop root";
+    PutOld("t", "n", "old");
+    for (const char* d : {"/blobs", "/blobs2"}) {
+        ASSERT_EQ(::chmod((dir_ + d).c_str(), 0300), 0);
+        EXPECT_EQ(Delete("t", "n"), CommitResult::kUnknown);
+        EXPECT_NE(err_, "");
+        ASSERT_EQ(::chmod((dir_ + d).c_str(), 0700), 0);
+        EXPECT_EQ(Get("t", "n"), "old");
+    }
+}
+
 TEST_P(BlobFiles, WhatACrashLeftIsRemoved) {
     PutOld("t", "n", "old");
     WriteFile(fs::path(dir_) / "blobs" / ".tmp-1-2", "x");

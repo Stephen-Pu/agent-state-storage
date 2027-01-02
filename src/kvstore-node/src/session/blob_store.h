@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "session/blob_format.h"
+#include "session/deleted_names.h"
 #include "session/log_format.h"
 #include "session/state_store.h"
 
@@ -44,10 +45,12 @@ struct Expect {
     enum Kind {
         kAny,
         kAbsent,
+        kAbsentSince,  // and was not deleted after DeletedNames had this count
         kVersion,  // the blob with this version; never one without
     };
     Kind        kind = kAny;
-    std::string version;
+    std::string version{};
+    uint64_t    count = 0;
 };
 
 // What became of the blobs that V1 left.
@@ -77,7 +80,9 @@ class BlobStore {
         virtual CommitResult Commit(std::string* err) = 0;
     };
 
-    static std::unique_ptr<BlobStore> Open(const std::string& state_dir, LogFormat format, std::string* err);
+    // `deleted` is borrowed, and hears of each delete. Without it kAbsentSince never holds.
+    static std::unique_ptr<BlobStore> Open(const std::string& state_dir, LogFormat format, std::string* err,
+                                           DeletedNames* deleted = nullptr);
 
     // `version` names this content for good; "" = make one up. V1 keeps none. Nothing with
     // *err set if it cannot be written.
@@ -119,12 +124,15 @@ class BlobStore {
     BlobStore() = default;
 
     std::mutex& StripeFor(const std::string& key) const;
+    CommitResult Holds(const Expect& e, const BlobTail& now, BlobResult found, const std::string& tenant,
+                       const std::string& name, std::string* err) const;
     // With the lock of its stripe. kDone = the change can be made; else the answer.
     CommitResult MayReplace(const BlobTail& by, const Expect& expect, std::string* err) const;
     void         RemoveOldFile(const std::string& key) const;
     BlobResult   Current(const std::string& tenant, const std::string& name, BlobTail* tail, std::string* err) const;
 
-    LogFormat   format_ = LogFormat::kV1;
+    LogFormat     format_  = LogFormat::kV1;
+    DeletedNames* deleted_ = nullptr;
     std::string dir_;      // empty = in memory
     std::string old_dir_;  // where V1 left blobs; empty = nowhere
     mutable std::array<std::mutex, 64> stripes_;  // one change of a blob at a time

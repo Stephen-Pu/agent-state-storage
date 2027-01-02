@@ -33,8 +33,10 @@ class AgentStateServiceImpl final : public asv1::AgentState::Service {
    public:
     static constexpr std::size_t kMaxValueBytes = 4u << 20;
     static constexpr uint32_t    kMaxScanPage   = 1000;
+    static constexpr std::size_t kMaxBlobVersionBytes = 256;
+    static constexpr std::size_t kMaxBlobNameBytes    = 60u << 10;  // V2: tenant and name together
     // Payload per GetItems / ScanRecords page (at least one entry is sent).
-    static constexpr std::size_t kMaxPageBytes  = Sessions::kMaxPageBytes;
+    static constexpr std::size_t kMaxPageBytes = Sessions::kMaxPageBytes;
 
     // `state` is borrowed and must outlive the service.
     explicit AgentStateServiceImpl(const StateDir& state);
@@ -79,6 +81,12 @@ class AgentStateServiceImpl final : public asv1::AgentState::Service {
     // The same for a call about a session that may have a number.
     template <class Request>
     Status EnterSession(Ctx* ctx, const Request& req, SessionName* s, WriteId* id = nullptr) const;
+    // The same for a call about a blob. `conditions`: it uses what only format 2 has.
+    Status EnterBlob(Ctx* ctx, const std::string& requested, const std::string& name, bool conditions,
+                     std::string* tenant) const;
+    // What the client hears if a blob could not be changed.
+    Status NotChanged(Ctx* ctx, const std::string& what, CommitResult result, const std::string& tenant,
+                      const std::string& name, const Expect& expect, const std::string& err) const;
     Status ResolveTenant(Ctx* ctx, const std::string& requested, std::string* tenant) const;
     Status ByList(Ctx* ctx, const std::string& requested, std::string* tenant) const;
     // For a call that takes long: whether the client would still get `tenant`.
@@ -87,6 +95,7 @@ class AgentStateServiceImpl final : public asv1::AgentState::Service {
     StateStore* const                   store_;
     Sessions* const                     sessions_;
     BlobStore* const                    blobs_;
+    const DeletedNames* const           deleted_;  // nullptr = format 1
     const std::string                   store_id_;
     std::atomic<bool>                   cert_tenant_{false};
     const security::MtlsRegistry*       registry_ = nullptr;

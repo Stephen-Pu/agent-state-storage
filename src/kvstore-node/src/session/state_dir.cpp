@@ -232,8 +232,10 @@ std::optional<StateDir> StateDir::Open(const std::string& dir, const StateDirOpt
     if (dir.empty()) {
         s.format = create;
         s.store  = OrderedLogStore::Open("", s.format, err);
-        s.blobs  = BlobStore::Open("", s.format, err);
-        if (!s.store || !s.blobs || (s.format == LogFormat::kV2 && !NewId(&s, err))) return std::nullopt;
+        if (!s.store || (s.format == LogFormat::kV2 && !NewId(&s, err))) return std::nullopt;
+        if (s.format == LogFormat::kV2) s.deleted = std::make_unique<DeletedNames>(s.store.get());
+        s.blobs = BlobStore::Open("", s.format, err, s.deleted.get());
+        if (!s.blobs) return std::nullopt;
         s.sessions = SessionsIn(s.store.get(), s.format);
         return s;
     }
@@ -287,7 +289,8 @@ std::optional<StateDir> StateDir::Open(const std::string& dir, const StateDirOpt
         }
     }
     s.sessions = SessionsIn(s.store.get(), s.format);
-    s.blobs    = BlobStore::Open(dir, s.format, err);
+    if (s.format == LogFormat::kV2) s.deleted = std::make_unique<DeletedNames>(s.store.get());
+    s.blobs = BlobStore::Open(dir, s.format, err, s.deleted.get());
     if (!s.blobs) return std::nullopt;
     if (s.format == LogFormat::kV2) NoteBlobs(s.blobs->NameOldBlobs(names), o.old_blob_names, names.size(), dir, &s);
     return s;
