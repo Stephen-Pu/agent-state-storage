@@ -605,7 +605,8 @@ TEST_P(SessionTreeTest, AForkIsACopy) {
     EXPECT_TRUE(tree->Fork(kS, to, &copied).ok());
     EXPECT_EQ(Items(*tree, to), (Strings{"a", "b"}));
     EXPECT_GT(Page(*tree, 0, 0, to).seqs.front(), last);
-    EXPECT_EQ(Append(*tree, {"e"}, {}, nullptr, to), Page(*tree, 0, 0, to).seqs.back() + 1);
+    const uint64_t next = Append(*tree, {"e"}, {}, nullptr, to);
+    EXPECT_EQ(Page(*tree, 0, 0, to).seqs.back() + 1, next);
 
     EXPECT_TRUE(tree->Fork({"acme", "no such session"}, {"acme", "x"}, &copied).ok());
     EXPECT_EQ(copied, 0u);
