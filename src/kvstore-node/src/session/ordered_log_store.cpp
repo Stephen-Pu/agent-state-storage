@@ -668,7 +668,7 @@ std::vector<KV> OrderedLogStore::Scan(const ScanOptions& o, bool* has_more) cons
             more = true;
             return false;
         }
-        out.push_back({it->first, it->second});
+        out.push_back({it->first, o.keys_only ? std::string() : it->second});
         bytes += n;
         return true;
     };

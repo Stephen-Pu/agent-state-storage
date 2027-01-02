@@ -1,12 +1,12 @@
 // M1 — agentstate.v1 service over a real in-process gRPC server.
 #include "session/agent_state_service.h"
-#include "session/ordered_log_store.h"
 
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <gtest/gtest.h>
 #include <grpcpp/grpcpp.h>
+#include <grpcpp/generic/generic_stub.h>
 #include <grpcpp/security/credentials.h>
 
 #include <chrono>
@@ -15,6 +15,7 @@
 #include <fstream>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
@@ -32,29 +33,31 @@
 namespace asv1 = ::agentstate::v1;
 using kvcache::node::grpc_server::GrpcServer;
 using kvcache::node::session::AgentStateServiceImpl;
-using kvcache::node::session::BlobStore;
 using kvcache::node::session::CommitResult;
 using kvcache::node::session::LogFormat;
-using kvcache::node::session::OrderedLogStore;
+using kvcache::node::session::StateDir;
 
 namespace {
 
-class AgentStateServiceTest : public ::testing::Test {
+// A client of M1 finds no difference between the two formats.
+class AgentStateServiceTest : public ::testing::TestWithParam<LogFormat> {
    protected:
+    virtual void ChangeState() {}
     void SetUp() override {
         std::string err;
-        store_ = OrderedLogStore::Open("", &err);
-        blobs_ = BlobStore::Open("", LogFormat::kV1, &err);
-        ASSERT_TRUE(store_ && blobs_) << err;
-        svc_ = std::make_unique<AgentStateServiceImpl>(store_.get(), blobs_.get());
+        state_ = StateDir::Open("", {.create = GetParam(), .upgrade = false, .old_blob_names = {}}, &err);
+        ASSERT_TRUE(state_) << err;
+        ChangeState();
+        svc_ = std::make_unique<AgentStateServiceImpl>(*state_);
         ::grpc::ServerBuilder b;
+        b.SetMaxReceiveMessageSize(-1);
         int port = 0;
         b.AddListeningPort("127.0.0.1:0", ::grpc::InsecureServerCredentials(), &port);
         b.RegisterService(svc_.get());
         server_ = b.BuildAndStart();
         ASSERT_TRUE(server_);
-        stub_ = asv1::AgentState::NewStub(::grpc::CreateChannel(
-            "127.0.0.1:" + std::to_string(port), ::grpc::InsecureChannelCredentials()));
+        channel_ = ::grpc::CreateChannel("127.0.0.1:" + std::to_string(port), ::grpc::InsecureChannelCredentials());
+        stub_    = asv1::AgentState::NewStub(channel_);
     }
     void TearDown() override {
         if (server_) server_->Shutdown();
@@ -118,16 +121,52 @@ class AgentStateServiceTest : public ::testing::Test {
         return out;
     }
 
-    std::unique_ptr<OrderedLogStore>             store_;
-    std::unique_ptr<BlobStore>                   blobs_;
+    std::optional<StateDir>                      state_;
     std::unique_ptr<AgentStateServiceImpl>       svc_;
+    std::shared_ptr<::grpc::Channel>             channel_;
     std::unique_ptr<::grpc::Server>              server_;
     std::unique_ptr<asv1::AgentState::Stub>        stub_;
 };
 
 }  // namespace
 
-TEST_F(AgentStateServiceTest, AppendGetPopClear) {
+// What M2 added, over the wire.
+class NumberedCalls : public AgentStateServiceTest {
+   protected:
+    struct Outcome {
+        ::grpc::StatusCode code = ::grpc::StatusCode::OK;
+        std::string        reason, message;
+        bool operator==(const Outcome& o) const { return code == o.code && reason == o.reason; }
+    };
+    friend std::ostream& operator<<(std::ostream& out, const Outcome& o) {
+        return out << o.code << " " << o.reason << " (" << o.message << ")";
+    }
+    template <class Req, class Resp>
+    Outcome Call(::grpc::Status (asv1::AgentState::Stub::*method)(::grpc::ClientContext*, const Req&, Resp*), Req req,
+                 Resp* resp, const std::optional<std::string>& store) {
+        ::grpc::ClientContext ctx;
+        req.set_tenant("t");
+        if (store) ctx.AddMetadata("agentstate-store", *store);
+        return Seen((stub_.get()->*method)(&ctx, req, resp), ctx);
+    }
+    static Outcome Seen(const ::grpc::Status& st, const ::grpc::ClientContext& ctx) {
+        Outcome o{st.error_code(), "", st.error_message()};
+        for (const auto& [k, v] : ctx.GetServerTrailingMetadata()) {
+            if (std::string(k.data(), k.size()) == "agentstate-reason") o.reason.append(v.data(), v.size());
+        }
+        return o;
+    }
+    using S = asv1::AgentState::Stub;
+};
+constexpr auto kOk      = ::grpc::StatusCode::OK;
+constexpr auto kRefused = ::grpc::StatusCode::FAILED_PRECONDITION;
+constexpr auto kAborted = ::grpc::StatusCode::ABORTED;
+constexpr auto kInvalid = ::grpc::StatusCode::INVALID_ARGUMENT;
+
+INSTANTIATE_TEST_SUITE_P(, AgentStateServiceTest, ::testing::Values(LogFormat::kV1, LogFormat::kV2),
+                         [](const auto& p) { return p.param == LogFormat::kV1 ? "V1" : "V2"; });
+
+TEST_P(AgentStateServiceTest, AppendGetPopClear) {
     uint64_t next = 0;
     ASSERT_TRUE(Append("t", "s1", {"a", "b"}, &next).ok());
     EXPECT_EQ(next, 3u);
@@ -167,20 +206,329 @@ TEST_F(AgentStateServiceTest, AppendGetPopClear) {
     }
 }
 
-TEST_F(AgentStateServiceTest, GetItemsLimitReturnsLatestInOrder) {
+INSTANTIATE_TEST_SUITE_P(, NumberedCalls, ::testing::Values(LogFormat::kV2), [](const auto&) { return "V2"; });
+
+TEST_P(NumberedCalls, AnswersAndRefusals) {
+    asv1::OpenWriterRequest open;
+    open.set_session("s");
+    asv1::OpenWriterResponse w;
+    ASSERT_EQ(Call(&S::OpenWriter, open, &w, {}), (Outcome{}));
+    EXPECT_EQ(w.store(), state_->store_id);
+    EXPECT_EQ(w.generation(), 1u);
+
+    asv1::AppendItemsRequest append;
+    append.set_session("s");
+    append.add_items("a");
+    append.add_items("b");
+    append.set_writer(w.writer());
+    append.set_number(1);
+    for (int copy = 0; copy < 2; ++copy) {
+        asv1::AppendItemsResponse resp;
+        ASSERT_EQ(Call(&S::AppendItems, append, &resp, w.store()), (Outcome{}));
+        EXPECT_EQ(resp.next_seq(), 3u);
+    }
+    asv1::AppendItemsResponse none;
+    append.add_items("c");
+    EXPECT_EQ(Call(&S::AppendItems, append, &none, w.store()), (Outcome{kRefused, "content-differs", ""}));
+    append.set_number(3);
+    EXPECT_EQ(Call(&S::AppendItems, append, &none, w.store()), (Outcome{kRefused, "number-gap", ""}));
+    append.set_writer("nobody");
+    EXPECT_EQ(Call(&S::AppendItems, append, &none, w.store()), (Outcome{kRefused, "stale-writer", ""}));
+
+    asv1::GetItemsRequest get;
+    get.set_session("s");
+    asv1::GetItemsResponse items;
+    ASSERT_EQ(Call(&S::GetItems, get, &items, w.store()), (Outcome{}));
+    EXPECT_EQ(items.generation(), 1u);
+    EXPECT_EQ(std::vector<uint64_t>(items.seqs().begin(), items.seqs().end()), (std::vector<uint64_t>{1, 2}));
+    EXPECT_EQ(items.first_seq(), 1u);
+
+    asv1::PopItemRequest pop;
+    pop.set_session("s");
+    pop.set_writer(w.writer());
+    pop.set_number(2);
+    pop.set_expect_seq(1);
+    asv1::PopItemResponse popped;
+    EXPECT_EQ(Call(&S::PopItem, pop, &popped, w.store()), (Outcome{kAborted, "conflict", ""}));
+    pop.set_number(3);
+    pop.set_expect_seq(2);
+    for (int copy = 0; copy < 2; ++copy) {
+        asv1::PopItemResponse resp;
+        ASSERT_EQ(Call(&S::PopItem, pop, &resp, w.store()), (Outcome{}));
+        EXPECT_TRUE(resp.found());
+        EXPECT_EQ(resp.seq(), 2u);
+        EXPECT_EQ(resp.item(), "");
+    }
+    asv1::PopItemRequest any;  // without a number it may have the item
+    any.set_session("s");
+    ASSERT_EQ(Call(&S::PopItem, any, &popped, {}), (Outcome{}));
+    EXPECT_EQ(popped.item(), "a");
+    EXPECT_EQ(popped.seq(), 1u);
+
+    asv1::ClearSessionRequest clear;
+    clear.set_session("s");
+    clear.set_writer(w.writer());
+    clear.set_number(4);
+    clear.set_expect_generation(1);
+    for (int copy = 0; copy < 2; ++copy) {
+        asv1::ClearSessionResponse resp;
+        ASSERT_EQ(Call(&S::ClearSession, clear, &resp, w.store()), (Outcome{}));
+        EXPECT_EQ(resp.removed(), 0u);
+        EXPECT_EQ(resp.generation(), 2u);
+    }
+    clear.set_number(5);
+    asv1::ClearSessionResponse cleared;
+    EXPECT_EQ(Call(&S::ClearSession, clear, &cleared, w.store()), (Outcome{kAborted, "conflict", ""}));
+
+    asv1::GetSessionRequest  session;
+    asv1::GetSessionResponse info;
+    session.set_session("s");
+    ASSERT_EQ(Call(&S::GetSession, session, &info, {}), (Outcome{}));
+    EXPECT_TRUE(info.exists());
+    EXPECT_EQ(info.generation(), 2u);
+    EXPECT_EQ(info.last_seq(), 0u);
+    EXPECT_EQ(info.store(), state_->store_id);
+    append.clear_writer();
+    append.clear_number();
+    ASSERT_EQ(Call(&S::AppendItems, append, &none, {}), (Outcome{}));
+    ASSERT_EQ(Call(&S::GetSession, session, &info, {}), (Outcome{}));
+    EXPECT_EQ(info.last_seq(), 5u);
+}
+
+TEST_P(NumberedCalls, AnIncompleteNumberIsInvalid) {
+    asv1::OpenWriterRequest  open;
+    asv1::OpenWriterResponse w;
+    EXPECT_EQ(Call(&S::OpenWriter, open, &w, {}).code, kInvalid);
+    open.set_session("s");
+    ASSERT_EQ(Call(&S::OpenWriter, open, &w, {}).code, kOk);
+
+    const auto all = [&](const std::string& writer, uint64_t number, std::optional<std::string> store) {
+        asv1::AppendItemsRequest   a;
+        asv1::PopItemRequest       p;
+        asv1::ClearSessionRequest  c;
+        asv1::AppendItemsResponse  ar;
+        asv1::PopItemResponse      pr;
+        asv1::ClearSessionResponse cr;
+        for (auto* m : std::initializer_list<google::protobuf::Message*>{&a, &p, &c}) {
+            const auto* d = m->GetDescriptor();
+            const auto* r = m->GetReflection();
+            r->SetString(m, d->FindFieldByName("session"), "s");
+            r->SetString(m, d->FindFieldByName("writer"), writer);
+            r->SetUInt64(m, d->FindFieldByName("number"), number);
+        }
+        p.set_expect_seq(1);
+        EXPECT_EQ(Call(&S::AppendItems, a, &ar, store).code, kInvalid);
+        EXPECT_EQ(Call(&S::PopItem, p, &pr, store).code, kInvalid);
+        EXPECT_EQ(Call(&S::ClearSession, c, &cr, store).code, kInvalid);
+    };
+    all(w.writer(), 0, w.store());
+    all("", 1, w.store());
+    all(w.writer(), 1, {});  // for all we know it is the writer of another store
+
+    asv1::PopItemRequest p;
+    p.set_session("s");
+    p.set_writer(w.writer());
+    p.set_number(1);
+    asv1::PopItemResponse pr;
+    EXPECT_EQ(Call(&S::PopItem, p, &pr, w.store()).code, kInvalid);
+}
+
+// Every call there is, so that a new one is not forgotten.
+TEST_P(AgentStateServiceTest, NoCallWorksOnAnotherStore) {
+    ::grpc::GenericStub stub(channel_);
+    const auto*         service = asv1::GetItemsRequest::descriptor()->file()->FindServiceByName("AgentState");
+    ASSERT_NE(service, nullptr);
+    const std::string other(32, '0');
+    for (int i = 0; i < service->method_count(); ++i) {
+        for (const bool right : {false, true}) {
+            const std::string name = "/agentstate.v1.AgentState/" + std::string(service->method(i)->name());
+            SCOPED_TRACE(name);
+            ASSERT_EQ(service->method(i)->input_type()->FindFieldByName("tenant")->number(), 1);
+            ::grpc::CompletionQueue cq;
+            const auto              step = [&] {
+                void* tag = nullptr;
+                bool  ok  = false;
+                return cq.Next(&tag, &ok) && ok;
+            };
+            ::grpc::ClientContext ctx;
+            ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(30));
+            ctx.AddMetadata("agentstate-store", right ? state_->store_id : other);
+            auto call = stub.PrepareCall(&ctx, name, &cq);
+            call->StartCall(nullptr);
+            ASSERT_TRUE(step());
+            ::grpc::Slice only_the_tenant("\x0a\x01t", 3);
+            call->WriteLast(::grpc::ByteBuffer(&only_the_tenant, 1), ::grpc::WriteOptions(), nullptr);
+            step();
+            ::grpc::ByteBuffer answer;  // must be read first if there is one
+            do call->Read(&answer, nullptr);
+            while (step());
+            ::grpc::Status st;
+            call->Finish(&st, nullptr);
+            ASSERT_TRUE(step());
+            std::string reason;
+            const auto& trailing = ctx.GetServerTrailingMetadata();
+            if (const auto it = trailing.find("agentstate-reason"); it != trailing.end()) {
+                reason.assign(it->second.data(), it->second.size());
+            }
+            EXPECT_NE(st.error_code(), ::grpc::StatusCode::DEADLINE_EXCEEDED);
+            EXPECT_EQ(reason == "other-store", !right) << st.error_message();
+            if (!right) {
+                EXPECT_EQ(st.error_code(), ::grpc::StatusCode::FAILED_PRECONDITION);
+            }
+        }
+    }
+    EXPECT_GE(service->method_count(), 15);
+}
+
+TEST_P(NumberedCalls, ASessionThatIsNotThere) {
+    asv1::GetSessionRequest  req;
+    asv1::GetSessionResponse info;
+    EXPECT_EQ(Call(&S::GetSession, req, &info, {}).code, kInvalid);
+    req.set_session("s");
+    ASSERT_EQ(Call(&S::GetSession, req, &info, {}), (Outcome{}));
+    EXPECT_FALSE(info.exists());
+}
+
+namespace {
+// Refuses each call for the reason that the test wants.
+struct Refuses final : kvcache::node::session::Sessions {
+    using Name   = kvcache::node::session::SessionName;
+    using Id     = kvcache::node::session::WriteId;
+    using Answer = kvcache::node::session::Answer;
+
+    explicit Refuses(const kvcache::node::session::Reason* r) : reason(r) {}
+    Answer No() const { return {*reason, "why it is"}; }
+    Answer OpenWriter(const Name&, std::string*, uint64_t*) override { return No(); }
+    Answer Get(const Name&, kvcache::node::session::SessionInfo*) const override { return No(); }
+    Answer Append(const Name&, const std::vector<std::string_view>&, const Id&, uint64_t*) override { return No(); }
+    Answer Items(const Name&, std::size_t, uint64_t, kvcache::node::session::ItemPage*) const override { return No(); }
+    Answer Pop(const Name&, uint64_t, const Id&, kvcache::node::session::Popped*) override { return No(); }
+    Answer Clear(const Name&, uint64_t, const Id&, kvcache::node::session::Cleared*) override { return No(); }
+    Answer Fork(const Name&, const Name&, uint64_t*) override { return No(); }
+    std::size_t DropIdleWriters(std::chrono::milliseconds, std::string*) override { return 0; }
+
+    const kvcache::node::session::Reason* reason;
+};
+}  // namespace
+
+class RefusedCalls : public NumberedCalls {
+   protected:
+    void ChangeState() override { state_->sessions = std::make_unique<Refuses>(&reason_); }
+    kvcache::node::session::Reason reason_ = kvcache::node::session::Reason::kNone;
+};
+INSTANTIATE_TEST_SUITE_P(, RefusedCalls, ::testing::Values(LogFormat::kV2), [](const auto&) { return "V2"; });
+
+TEST_P(RefusedCalls, EachReasonHasItsCodeAndName) {
+    using R = kvcache::node::session::Reason;
+    const std::vector<std::pair<R, Outcome>> all = {
+        {R::kConflict, {kAborted, "conflict", ""}},
+        {R::kStaleWriter, {kRefused, "stale-writer", ""}},
+        {R::kNumberGap, {kRefused, "number-gap", ""}},
+        {R::kContentDiffers, {kRefused, "content-differs", ""}},
+        {R::kOtherStore, {kRefused, "other-store", ""}},
+        {R::kOldFormat, {kRefused, "old-format", ""}},
+        {R::kUnknownOutcome, {::grpc::StatusCode::INTERNAL, "unknown-outcome", ""}},
+        {R::kNotEmpty, {kRefused, "", ""}},
+        {R::kDamaged, {::grpc::StatusCode::DATA_LOSS, "", ""}},
+        {static_cast<R>(99), {::grpc::StatusCode::INTERNAL, "", ""}},  // of a later version, in a receipt
+    };
+    for (const auto& [reason, want] : all) {
+        reason_ = reason;
+        const auto call = [&](auto method, auto req, auto resp) {
+            if constexpr (requires { req.set_session("s"); }) {
+                req.set_session("s");
+            } else {
+                req.set_source("s");
+                req.set_target("t");
+            }
+            const Outcome got = Call(method, req, &resp, {});
+            EXPECT_EQ(got, want) << req.GetTypeName();
+            if (reason != static_cast<R>(99)) {
+                EXPECT_NE(got.message.find("why it is"), std::string::npos) << got;
+            }
+        };
+        call(&S::OpenWriter, asv1::OpenWriterRequest(), asv1::OpenWriterResponse());
+        call(&S::GetSession, asv1::GetSessionRequest(), asv1::GetSessionResponse());
+        call(&S::AppendItems, asv1::AppendItemsRequest(), asv1::AppendItemsResponse());
+        call(&S::GetItems, asv1::GetItemsRequest(), asv1::GetItemsResponse());
+        call(&S::PopItem, asv1::PopItemRequest(), asv1::PopItemResponse());
+        call(&S::ClearSession, asv1::ClearSessionRequest(), asv1::ClearSessionResponse());
+        call(&S::ForkSession, asv1::ForkSessionRequest(), asv1::ForkSessionResponse());
+    }
+}
+
+TEST_P(AgentStateServiceTest, WrongArgumentsAreInvalid) {
+    const std::string limit(AgentStateServiceImpl::kMaxValueBytes, 'x');
+    EXPECT_EQ(Append("t", "s", {"a", limit + "x"}).error_code(), kInvalid);
+    EXPECT_TRUE(Append("t", "s", {limit}).ok());
+    for (const auto& [source, target] : {std::pair{"s", "s"}, {"s", ""}, {"", "s"}}) {
+        ::grpc::ClientContext    ctx;
+        asv1::ForkSessionRequest req;
+        req.set_tenant("t");
+        req.set_source(source);
+        req.set_target(target);
+        asv1::ForkSessionResponse resp;
+        EXPECT_EQ(stub_->ForkSession(&ctx, req, &resp).error_code(), kInvalid);
+    }
+}
+
+class OnAnOldDirectory : public NumberedCalls {};
+INSTANTIATE_TEST_SUITE_P(, OnAnOldDirectory, ::testing::Values(LogFormat::kV1), [](const auto&) { return "V1"; });
+
+TEST_P(OnAnOldDirectory, NewCallsSayOldFormat) {
+    ASSERT_TRUE(Append("t", "s", {"a"}).ok());
+    const Outcome            old{kRefused, "old-format", ""};
+    asv1::OpenWriterRequest  open;
+    asv1::OpenWriterResponse w;
+    open.set_session("s");
+    EXPECT_EQ(Call(&S::OpenWriter, open, &w, {}), old);
+    asv1::GetSessionRequest  session;
+    asv1::GetSessionResponse info;
+    session.set_session("s");
+    EXPECT_EQ(Call(&S::GetSession, session, &info, {}), old);
+    asv1::PopItemRequest  pop;
+    asv1::PopItemResponse popped;
+    pop.set_session("s");
+    pop.set_expect_seq(1);
+    EXPECT_EQ(Call(&S::PopItem, pop, &popped, {}), old);
+    asv1::ClearSessionRequest  clear;
+    asv1::ClearSessionResponse cleared;
+    clear.set_session("s");
+    clear.set_expect_generation(1);
+    EXPECT_EQ(Call(&S::ClearSession, clear, &cleared, {}), old);
+    asv1::AppendItemsRequest  append;
+    asv1::AppendItemsResponse appended;
+    append.set_session("s");
+    append.add_items("b");
+    append.set_writer("w");
+    append.set_number(1);
+    EXPECT_EQ(Call(&S::AppendItems, append, &appended, ""), old);
+    pop.clear_expect_seq();
+    EXPECT_EQ(Items("t", "s"), (std::vector<std::string>{"a"}));
+
+    asv1::GetItemsRequest  get;
+    asv1::GetItemsResponse items;
+    get.set_session("s");
+    ASSERT_EQ(Call(&S::GetItems, get, &items, {}), (Outcome{}));
+    EXPECT_EQ(items.first_seq(), 1u);
+    EXPECT_EQ(items.generation(), 0u);
+    EXPECT_EQ(items.seqs_size(), 0);
+}
+
+TEST_P(AgentStateServiceTest, GetItemsLimitReturnsLatestInOrder) {
     ASSERT_TRUE(Append("t", "s", {"1", "2", "3", "4", "5"}).ok());
     EXPECT_EQ(Items("t", "s", 2), (std::vector<std::string>{"4", "5"}));
     EXPECT_EQ(Items("t", "s", 9), (std::vector<std::string>{"1", "2", "3", "4", "5"}));
 }
 
-TEST_F(AgentStateServiceTest, SessionNamesThatArePrefixesDoNotMix) {
+TEST_P(AgentStateServiceTest, SessionNamesThatArePrefixesDoNotMix) {
     ASSERT_TRUE(Append("t", "s", {"short"}).ok());
     ASSERT_TRUE(Append("t", "s1", {"long"}).ok());
     EXPECT_EQ(Items("t", "s"), (std::vector<std::string>{"short"}));
     EXPECT_EQ(Items("t", "s1"), (std::vector<std::string>{"long"}));
 }
 
-TEST_F(AgentStateServiceTest, ForkCopiesAndRefusesNonEmptyTarget) {
+TEST_P(AgentStateServiceTest, ForkCopiesAndRefusesNonEmptyTarget) {
     ASSERT_TRUE(Append("t", "src", {"a", "b"}).ok());
     {
         ::grpc::ClientContext ctx;
@@ -207,7 +555,7 @@ TEST_F(AgentStateServiceTest, ForkCopiesAndRefusesNonEmptyTarget) {
     }
 }
 
-TEST_F(AgentStateServiceTest, RecordsBatchScanAndDeletePrefix) {
+TEST_P(AgentStateServiceTest, RecordsBatchScanAndDeletePrefix) {
     ASSERT_TRUE(Write("t", {{"cp/1", "a"}, {"cp/2", "b"}, {"cp/3", "c"}, {"w/1", "d"}}).ok());
     ASSERT_TRUE(Write("t", {{"cp/4", "e"}}, {"cp/1"}).ok());
 
@@ -245,7 +593,7 @@ TEST_F(AgentStateServiceTest, RecordsBatchScanAndDeletePrefix) {
     EXPECT_EQ(Keys(Scan("t", "")), (std::vector<std::string>{"w/1"}));
 }
 
-TEST_F(AgentStateServiceTest, ScanIsCappedPerPage) {
+TEST_P(AgentStateServiceTest, ScanIsCappedPerPage) {
     std::vector<std::pair<std::string, std::string>> puts;
     for (int i = 0; i < 1200; ++i) {
         char k[16];
@@ -261,7 +609,7 @@ TEST_F(AgentStateServiceTest, ScanIsCappedPerPage) {
     EXPECT_FALSE(rest.has_more());
 }
 
-TEST_F(AgentStateServiceTest, BlobStreamRoundTrip) {
+TEST_P(AgentStateServiceTest, BlobStreamRoundTrip) {
     std::string data(3u << 20, '\0');
     for (std::size_t i = 0; i < data.size(); ++i) data[i] = static_cast<char>(i * 7);
     {
@@ -325,13 +673,13 @@ TEST_F(AgentStateServiceTest, BlobStreamRoundTrip) {
     }
 }
 
-TEST_F(AgentStateServiceTest, MissingTenantIsInvalidArgument) {
+TEST_P(AgentStateServiceTest, MissingTenantIsInvalidArgument) {
     EXPECT_EQ(Append("", "s", {"x"}).error_code(), ::grpc::StatusCode::INVALID_ARGUMENT);
     EXPECT_EQ(Write("", {{"k", "v"}}).error_code(), ::grpc::StatusCode::INVALID_ARGUMENT);
     EXPECT_EQ(Append("t", "", {"x"}).error_code(), ::grpc::StatusCode::INVALID_ARGUMENT);
 }
 
-TEST_F(AgentStateServiceTest, TenantsAreIsolated) {
+TEST_P(AgentStateServiceTest, TenantsAreIsolated) {
     ASSERT_TRUE(Append("alice", "s", {"a-secret"}).ok());
     ASSERT_TRUE(Append("bob", "s", {"b"}).ok());
     ASSERT_TRUE(Write("alice", {{"key", "alice-value"}}).ok());
@@ -349,7 +697,7 @@ TEST_F(AgentStateServiceTest, TenantsAreIsolated) {
     EXPECT_EQ(resp.found_size(), 0);
 }
 
-TEST_F(AgentStateServiceTest, ConcurrentAppendsKeepEveryItem) {
+TEST_P(AgentStateServiceTest, ConcurrentAppendsKeepEveryItem) {
     constexpr int kThreads = 8, kPer = 200;
     std::vector<std::thread> ts;
     for (int t = 0; t < kThreads; ++t) {
@@ -375,7 +723,7 @@ TEST_F(AgentStateServiceTest, ConcurrentAppendsKeepEveryItem) {
     }
 }
 
-TEST_F(AgentStateServiceTest, OversizeValueIsRejected) {
+TEST_P(AgentStateServiceTest, OversizeValueIsRejected) {
     // Just over the per-value limit but under gRPC's default receive limit
     // would be ideal; the limit and gRPC's default are both 4 MiB, so accept
     // either rejection path.
@@ -387,7 +735,7 @@ TEST_F(AgentStateServiceTest, OversizeValueIsRejected) {
     EXPECT_TRUE(Keys(Scan("t", "")).empty());
 }
 
-TEST_F(AgentStateServiceTest, GetItemsPagesByBytes) {
+TEST_P(AgentStateServiceTest, GetItemsPagesByBytes) {
     std::vector<std::string> all;
     for (int i = 0; i < 6; ++i) {
         all.push_back(std::string(1500 * 1024, static_cast<char>('a' + i)));
@@ -416,7 +764,7 @@ TEST_F(AgentStateServiceTest, GetItemsPagesByBytes) {
     EXPECT_EQ(got, all);
 }
 
-TEST_F(AgentStateServiceTest, ScanPageIsCappedByBytes) {
+TEST_P(AgentStateServiceTest, ScanPageIsCappedByBytes) {
     for (int i = 0; i < 6; ++i) {
         ASSERT_TRUE(Write("t", {{"big/" + std::to_string(i), std::string(1500 * 1024, 'x')}}).ok());
     }
@@ -452,10 +800,9 @@ TEST(AgentStateServiceDisk, FailedBlobDeleteOrStatIsAnError) {
     const std::string dir = (std::filesystem::temp_directory_path() /
                              ("agent_state_disk_" + std::to_string(::getpid()))).string();
     std::string err;
-    auto store = OrderedLogStore::Open("", &err);
-    auto blobs = BlobStore::Open(dir, LogFormat::kV1, &err);
-    ASSERT_NE(blobs, nullptr) << err;
-    AgentStateServiceImpl svc(store.get(), blobs.get());
+    const auto state = StateDir::Open(dir, {}, &err);
+    ASSERT_TRUE(state) << err;
+    AgentStateServiceImpl svc(*state);
     ::grpc::ServerBuilder b;
     int port = 0;
     b.AddListeningPort("127.0.0.1:0", ::grpc::InsecureServerCredentials(), &port);
@@ -486,7 +833,7 @@ TEST(AgentStateServiceDisk, FailedBlobDeleteOrStatIsAnError) {
         return st;
     };
 
-    auto w = blobs->Create("t", "n", "", {}, &err);
+    auto w = state->blobs->Create("t", "n", "", {}, &err);
     ASSERT_TRUE(w && w->Write("x", 1, &err) && w->Commit(&err) == CommitResult::kDone) << err;
     bool there = false;
     ::chmod((dir + "/blobs").c_str(), 0500);
@@ -529,9 +876,9 @@ TEST(AgentStateServiceTls, TlsTenantComesFromCertificate) {
                    "/ca.key -CAcreateserial -days 30 -out " + d + "/client.crt"));
 
     std::string err;
-    auto store = OrderedLogStore::Open("", &err);
-    auto blobs = BlobStore::Open("", LogFormat::kV1, &err);
-    AgentStateServiceImpl svc(store.get(), blobs.get());
+    const auto state = StateDir::Open("", {}, &err);
+    ASSERT_TRUE(state) << err;
+    AgentStateServiceImpl svc(*state);
     svc.EnableCertTenant(nullptr);
     kvcache::node::security::MtlsRegistry  list;
     std::vector<std::string>               differences;
@@ -610,10 +957,9 @@ struct OnlyListedTls : ::testing::Test {
         if (!ca.Ok()) GTEST_SKIP() << "openssl(1) not on PATH";
         ASSERT_TRUE(ca.Make("acme", "acme"));
         std::string err;
-        store = OrderedLogStore::Open("", &err);
-        blobs = BlobStore::Open(ca.Path("state"), LogFormat::kV1, &err);
-        ASSERT_TRUE(store && blobs) << err;
-        svc = std::make_unique<AgentStateServiceImpl>(store.get(), blobs.get());
+        state = StateDir::Open(ca.Path("state"), {}, &err);
+        ASSERT_TRUE(state) << err;
+        svc = std::make_unique<AgentStateServiceImpl>(*state);
         svc->EnableCertTenant(nullptr);
         svc->SetIdentityGate(&gate);
         server = std::make_unique<GrpcServer>(ca.Listener(), svc.get());
@@ -692,8 +1038,7 @@ struct OnlyListedTls : ::testing::Test {
     TestCa                                 ca;
     security::MtlsRegistry                 list;
     security::IdentityGate                 gate{&list};
-    std::unique_ptr<OrderedLogStore>       store;
-    std::unique_ptr<BlobStore>             blobs;
+    std::optional<StateDir>                state;
     std::unique_ptr<AgentStateServiceImpl> svc;
     std::unique_ptr<GrpcServer>            server;
     std::unique_ptr<asv1::AgentState::Stub> stub;
@@ -701,7 +1046,7 @@ struct OnlyListedTls : ::testing::Test {
 
 }  // namespace
 
-TEST_F(AgentStateServiceTest, WithoutACertificateNobodyIsListed) {
+TEST_P(AgentStateServiceTest, WithoutACertificateNobodyIsListed) {
     security::MtlsRegistry list;
     security::IdentityGate gate(&list);
     svc_->SetIdentityGate(&gate);
@@ -754,7 +1099,7 @@ TEST_F(OnlyListedTls, AnUploadIsLookedAtAgainBeforeItCounts) {
 TEST_F(OnlyListedTls, ADownloadEndsWithTheIdentity) {
     List("acme-data");
     std::string err;
-    auto        w = blobs->Create("acme-data", "b", "", {}, &err);
+    auto        w = state->blobs->Create("acme-data", "b", "", {}, &err);
     ASSERT_TRUE(w) << err;
     const std::string mib(1 << 20, 'x');
     for (int i = 0; i < 64; ++i) ASSERT_TRUE(w->Write(mib.data(), mib.size(), &err)) << err;
@@ -785,9 +1130,9 @@ TEST(AgentStateServiceWiring, TwoServicesShareOnePort) {
     kvcache::node::grpc_server::NodeDataServiceImpl node_data(kctx);
 
     std::string err;
-    auto store = OrderedLogStore::Open("", &err);
-    auto blobs = BlobStore::Open("", LogFormat::kV1, &err);
-    AgentStateServiceImpl agent_state(store.get(), blobs.get());
+    const auto state = StateDir::Open("", {}, &err);
+    ASSERT_TRUE(state) << err;
+    AgentStateServiceImpl agent_state(*state);
 
     GrpcServer::Options o;
     o.bind_host = "127.0.0.1";

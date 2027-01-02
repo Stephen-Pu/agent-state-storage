@@ -37,13 +37,14 @@ enum class CommitResult {
 };
 
 struct ScanOptions {
-    std::string prefix;
-    std::string start_after;  // exclusive; empty = from the start of the prefix
-    std::string end_before;   // exclusive; empty = to the end of the prefix
+    std::string prefix{};
+    std::string start_after{};  // exclusive; empty = from the start of the prefix
+    std::string end_before{};   // exclusive; empty = to the end of the prefix
     std::size_t limit     = 0;  // 0 = no limit
     std::size_t max_bytes = 0;  // stop once keys + values would exceed this; 0 = no cap.
                                 // At least one entry is always returned.
     bool        reverse   = false;
+    bool        keys_only = false;  // leave the values empty
 };
 
 struct KV {

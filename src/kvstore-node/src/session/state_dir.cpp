@@ -13,6 +13,9 @@
 #include "persist/directory.h"
 #include "session/ordered_log_store.h"
 #include "session/random_id.h"
+#include "session/session_keys.h"
+#include "session/session_tree.h"
+#include "session/sessions_v1.h"
 
 namespace kvcache::node::session {
 
@@ -86,9 +89,45 @@ bool ReadNames(const std::string& path, Names* names, std::string* err) {
     return in.eof() || FailErrno(err, path);
 }
 
+// Gives the entries of V1 the keys of V2. Takes them in the order of their keys, so the items
+// of a session come one after the other.
+class Converter {
+   public:
+    void Take(KV kv, std::vector<Mutation>* out) {
+        // u32be length | tenant | kind | rest
+        const std::size_t kind = 4 + static_cast<std::size_t>(GetU64BE(std::string(4, '\0') + kv.key.substr(0, 4)));
+        if (kv.key.at(kind) == 'I') {
+            std::string session = kv.key.substr(0, kv.key.size() - 8);
+            const auto  number  = NumberOf(kv.key);
+            if (session != session_) Finish(out);
+            kv.key = session;
+            PutU64BE(&kv.key, SessionHead{}.generation);
+            PutU64BE(&kv.key, number);
+            session_ = std::move(session);
+            kind_    = kind;
+            last_    = number;
+        }
+        out->push_back({Mutation::kPut, std::move(kv.key), std::move(kv.value)});
+    }
+    void Finish(std::vector<Mutation>* out) {
+        if (session_.empty()) return;
+        SessionHead head;
+        head.next_seq   = last_ + 1;
+        session_[kind_] = 'H';
+        out->push_back({Mutation::kPut, std::move(session_), EncodeHead(head)});
+        session_.clear();
+    }
+
+   private:
+    std::string session_;  // what the keys of its items start with
+    std::size_t kind_ = 0;
+    uint64_t    last_ = 0;
+};
+
 bool WriteUpgraded(const OrderedLogStore& old, const std::string& path, std::size_t* entries, std::string* err) {
     std::string last;
     bool        more = true;
+    Converter   converter;
     return WriteLog(path, LogFormat::kV2, [&](std::vector<Mutation>* batch) {
         batch->clear();
         if (!more) return false;
@@ -96,11 +135,13 @@ bool WriteUpgraded(const OrderedLogStore& old, const std::string& path, std::siz
         o.start_after = last;
         o.limit       = kPartEntries;
         o.max_bytes   = kPartBytes;
-        for (auto& kv : old.Scan(o, &more)) batch->push_back({Mutation::kPut, std::move(kv.key), std::move(kv.value)});
-        if (batch->empty()) return false;
-        last = batch->back().key;
-        *entries += batch->size();
-        return true;
+        for (auto& kv : old.Scan(o, &more)) {
+            last = kv.key;
+            ++*entries;
+            converter.Take(std::move(kv), batch);
+        }
+        if (!more) converter.Finish(batch);
+        return !batch->empty();
     }, err);
 }
 
@@ -162,6 +203,11 @@ bool KeepOldVersionsOut(const Paths& p, There in_place, std::string* err) {
     return persist::Directory(p.dir).Sync(err);
 }
 
+std::unique_ptr<Sessions> SessionsIn(StateStore* store, LogFormat format) {
+    if (format == LogFormat::kV1) return std::make_unique<SessionsV1>(store);
+    return std::make_unique<SessionTree>(store);
+}
+
 void NoteBlobs(const OldBlobs& b, const std::string& list, std::size_t listed, const std::string& dir, StateDir* s) {
     if (!list.empty()) {
         std::string note = list + ": " + std::to_string(b.checked) + " of " + std::to_string(listed) +
@@ -188,6 +234,7 @@ std::optional<StateDir> StateDir::Open(const std::string& dir, const StateDirOpt
         s.store  = OrderedLogStore::Open("", s.format, err);
         s.blobs  = BlobStore::Open("", s.format, err);
         if (!s.store || !s.blobs || (s.format == LogFormat::kV2 && !NewId(&s, err))) return std::nullopt;
+        s.sessions = SessionsIn(s.store.get(), s.format);
         return s;
     }
 
@@ -239,7 +286,8 @@ std::optional<StateDir> StateDir::Open(const std::string& dir, const StateDirOpt
             return std::nullopt;
         }
     }
-    s.blobs = BlobStore::Open(dir, s.format, err);
+    s.sessions = SessionsIn(s.store.get(), s.format);
+    s.blobs    = BlobStore::Open(dir, s.format, err);
     if (!s.blobs) return std::nullopt;
     if (s.format == LogFormat::kV2) NoteBlobs(s.blobs->NameOldBlobs(names), o.old_blob_names, names.size(), dir, &s);
     return s;

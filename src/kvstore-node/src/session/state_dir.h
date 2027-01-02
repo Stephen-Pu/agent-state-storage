@@ -24,6 +24,7 @@
 
 #include "session/blob_store.h"
 #include "session/log_format.h"
+#include "session/sessions.h"
 #include "session/state_store.h"
 
 namespace kvcache::node::session {
@@ -39,6 +40,7 @@ struct StateDirOptions {
 struct StateDir {
     LogFormat                   format = LogFormat::kV1;
     std::unique_ptr<StateStore> store;
+    std::unique_ptr<Sessions>   sessions;  // in `store`
     std::unique_ptr<BlobStore>  blobs;
     std::string                 store_id;  // 32 hex digits; "" in V1
     std::vector<std::string>    notes;     // for the administrator

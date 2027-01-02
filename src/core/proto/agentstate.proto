@@ -16,6 +16,29 @@
 // 64 MiB; a blob at most 4 GiB, streamed in chunks of at most 1 MiB.
 // GetItems and ScanRecords pages stop at about 4 MiB of payload (always at
 // least one entry) and set has_more.
+//
+// Requests that can be repeated (needs a state directory of format 2):
+// A client opens a writer for a session and numbers the changes that it makes
+// with it 1, 2, 3, ... It sends the next one only after the answer to the last
+// one. If an answer is lost, it sends the same request with the same number
+// again, as often as it takes: the change is made once, and each copy gets the
+// same answer. This also holds for a refusal with the reason `conflict`: the
+// number is used up, and a late copy can do nothing. Such a request also names
+// the store that the writer belongs to, in the metadata `agentstate-store`.
+// Other calls may do so, too, and then end with `other-store` if this is
+// another one, for example an empty volume in its place.
+//
+// Why a request was refused is in the trailing metadata `agentstate-reason`:
+//   conflict         ABORTED: the session is not as the request expects it
+//   other-store      FAILED_PRECONDITION
+//   stale-writer     FAILED_PRECONDITION: the session was cleared by someone
+//                    else, or the writer was idle for too long (a day, unless
+//                    the node is set otherwise). Open a new one. Whether its
+//                    last request was carried out is not known any more
+//   number-gap       FAILED_PRECONDITION: neither the last number nor the next
+//   content-differs  FAILED_PRECONDITION: another request had this number
+//   old-format       FAILED_PRECONDITION: the directory has format 1
+//   unknown-outcome  INTERNAL: the change was made or not. Repeat the request
 syntax = "proto3";
 package agentstate.v1;
 
@@ -23,6 +46,10 @@ option go_package = "github.com/Stephen-Pu/agent-state-storage/gen/agentstate/v1
 
 service AgentState {
   // ---- Items ---------------------------------------------------------------
+  // A new writer for the session, which is made if it is not there. If the
+  // answer is lost, ask for another one.
+  rpc OpenWriter(OpenWriterRequest) returns (OpenWriterResponse);
+  rpc GetSession(GetSessionRequest) returns (GetSessionResponse);
   // Append items to the end of a session. Returns the sequence number the
   // next appended item will get.
   rpc AppendItems(AppendItemsRequest) returns (AppendItemsResponse);
@@ -32,6 +59,7 @@ service AgentState {
   rpc GetItems(GetItemsRequest) returns (GetItemsResponse);
   // Remove and return the latest item.
   rpc PopItem(PopItemRequest) returns (PopItemResponse);
+  // Remove all items. Writers of others are stale after this.
   rpc ClearSession(ClearSessionRequest) returns (ClearSessionResponse);
   // Copy every item of `source` into `target`, which must be empty
   // (FAILED_PRECONDITION otherwise).
@@ -63,10 +91,33 @@ service AgentState {
   rpc DeleteBlob(DeleteBlobRequest) returns (DeleteBlobResponse);
 }
 
+message OpenWriterRequest {
+  string tenant = 1;
+  string session = 2;
+}
+message OpenWriterResponse {
+  string writer = 1;
+  string store = 2;       // for the metadata `agentstate-store`
+  uint64 generation = 3;  // of the session; each ClearSession starts a new one
+}
+
+message GetSessionRequest {
+  string tenant = 1;
+  string session = 2;
+}
+message GetSessionResponse {
+  bool exists = 1;
+  string store = 2;
+  uint64 generation = 3;
+  uint64 last_seq = 4;  // of the latest item that is there, 0 = none
+}
+
 message AppendItemsRequest {
   string tenant = 1;
   string session = 2;
   repeated bytes items = 3;
+  string writer = 4;
+  uint64 number = 5;  // of this request, from 1. Only with a writer
 }
 message AppendItemsResponse { uint64 next_seq = 1; }
 
@@ -80,22 +131,38 @@ message GetItemsResponse {
   repeated bytes items = 1;
   bool has_more = 2;    // older items remain before first_seq
   uint64 first_seq = 3; // sequence number of items[0]
+  // Only of a directory of format 2. There a session never uses a sequence
+  // number twice, also after PopItem and ClearSession.
+  uint64 generation = 4;
+  repeated uint64 seqs = 5;  // of each item
 }
 
 message PopItemRequest {
   string tenant = 1;
   string session = 2;
+  string writer = 3;
+  uint64 number = 4;
+  // Only if this is the latest item, else `conflict`. Needed with a writer,
+  // so read the item first. The answer does not repeat it.
+  uint64 expect_seq = 5;
 }
 message PopItemResponse {
   bool found = 1;
   bytes item = 2;
+  uint64 seq = 3;  // format 2 only
 }
 
 message ClearSessionRequest {
   string tenant = 1;
   string session = 2;
+  uint64 expect_generation = 3;  // 0 = any, else `conflict` if it is another one
+  string writer = 4;
+  uint64 number = 5;
 }
-message ClearSessionResponse { uint64 removed = 1; }
+message ClearSessionResponse {
+  uint64 removed = 1;
+  uint64 generation = 2;  // the new one; 0 if there was no session, or in format 1
+}
 
 message ForkSessionRequest {
   string tenant = 1;

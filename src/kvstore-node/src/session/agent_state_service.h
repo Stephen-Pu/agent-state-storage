@@ -1,10 +1,7 @@
 // M1 — agentstate.v1.AgentState gRPC service: items, records and blobs.
 //
-// All state lives in one StateStore key space plus a BlobStore. Every
-// key starts with the tenant (EncodeKey), so tenants never share a key and a
-// client never sees another tenant's prefix:
-//   item    EncodeKey(tenant, 'I', u32be len | session | u64be seq)
-//   record  EncodeKey(tenant, 'R', user key)
+// All state lives in one StateStore key space plus a BlobStore, see
+// session_keys.h. What items can do is in Sessions.
 //
 // Tenant: by default the request's `tenant` field (required). After
 // EnableCertTenant() the tenant is resolved from the client certificate
@@ -12,18 +9,15 @@
 // PERMISSION_DENIED, and an empty request tenant means "the cert's tenant".
 #pragma once
 
-#include <array>
 #include <atomic>
 #include <cstdint>
-#include <mutex>
 #include <string>
 #include <string_view>
 
 #include <grpcpp/grpcpp.h>
 
 #include "agentstate.grpc.pb.h"
-#include "session/blob_store.h"
-#include "session/state_store.h"
+#include "session/state_dir.h"
 
 namespace kvcache::node::security {
 class IdentityCheck;
@@ -40,10 +34,10 @@ class AgentStateServiceImpl final : public asv1::AgentState::Service {
     static constexpr std::size_t kMaxValueBytes = 4u << 20;
     static constexpr uint32_t    kMaxScanPage   = 1000;
     // Payload per GetItems / ScanRecords page (at least one entry is sent).
-    static constexpr std::size_t kMaxPageBytes  = 4u << 20;
+    static constexpr std::size_t kMaxPageBytes  = Sessions::kMaxPageBytes;
 
-    // Both stores are borrowed and must outlive the service.
-    AgentStateServiceImpl(StateStore* store, BlobStore* blobs);
+    // `state` is borrowed and must outlive the service.
+    explicit AgentStateServiceImpl(const StateDir& state);
 
     // Resolve the tenant from the client certificate from now on. Call only
     // when the server requires client certificates. `registry` may be null.
@@ -57,11 +51,11 @@ class AgentStateServiceImpl final : public asv1::AgentState::Service {
     // the list gives it. Without mTLS nobody gets in. Set it before the server takes calls.
     void SetIdentityGate(const security::IdentityGate* gate) { gate_ = gate; }
 
-    static std::string EncodeKey(const std::string& tenant, char kind, std::string_view rest);
-
     using Ctx    = ::grpc::ServerContext;
     using Status = ::grpc::Status;
 
+    Status OpenWriter(Ctx*, const asv1::OpenWriterRequest*, asv1::OpenWriterResponse*) override;
+    Status GetSession(Ctx*, const asv1::GetSessionRequest*, asv1::GetSessionResponse*) override;
     Status AppendItems(Ctx*, const asv1::AppendItemsRequest*, asv1::AppendItemsResponse*) override;
     Status GetItems(Ctx*, const asv1::GetItemsRequest*, asv1::GetItemsResponse*) override;
     Status PopItem(Ctx*, const asv1::PopItemRequest*, asv1::PopItemResponse*) override;
@@ -80,22 +74,24 @@ class AgentStateServiceImpl final : public asv1::AgentState::Service {
     Status DeleteBlob(Ctx*, const asv1::DeleteBlobRequest*, asv1::DeleteBlobResponse*) override;
 
    private:
-    static constexpr std::size_t kStripes = 64;
-
+    // What every call does first: the tenant, and whether the client means this store.
+    Status Enter(Ctx* ctx, const std::string& requested, std::string* tenant) const;
+    // The same for a call about a session that may have a number.
+    template <class Request>
+    Status EnterSession(Ctx* ctx, const Request& req, SessionName* s, WriteId* id = nullptr) const;
     Status ResolveTenant(Ctx* ctx, const std::string& requested, std::string* tenant) const;
     Status ByList(Ctx* ctx, const std::string& requested, std::string* tenant) const;
     // For a call that takes long: whether the client would still get `tenant`.
     Status MayGoOn(Ctx* ctx, const std::string& requested, const std::string& tenant) const;
-    std::mutex& StripeFor(const std::string& tenant, const std::string& session);
-    std::string ItemPrefix(const std::string& tenant, const std::string& session) const;
 
-    StateStore*                         store_;
-    BlobStore*                          blobs_;
+    StateStore* const                   store_;
+    Sessions* const                     sessions_;
+    BlobStore* const                    blobs_;
+    const std::string                   store_id_;
     std::atomic<bool>                   cert_tenant_{false};
     const security::MtlsRegistry*       registry_ = nullptr;
     security::IdentityCheck*            identity_check_ = nullptr;
     const security::IdentityGate*       gate_ = nullptr;
-    std::array<std::mutex, kStripes>    stripes_;
 };
 
 }  // namespace kvcache::node::session

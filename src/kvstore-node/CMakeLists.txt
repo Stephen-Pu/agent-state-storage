@@ -35,6 +35,8 @@ set(NODE_CORE_SRCS
     src/session/blob_format.cpp
     src/session/blob_store.cpp
     src/session/state_dir.cpp
+    src/session/session_tree.cpp
+    src/session/sessions_v1.cpp
     # ingest
     src/ingest/mutable_buffer.cpp
     src/ingest/watermark.cpp
