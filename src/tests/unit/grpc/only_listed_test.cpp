@@ -422,10 +422,9 @@ TEST_F(OnlyListedKv, AReadEndsWithTheIdentity) {
 TEST_F(OnlyListedKv, NoCallIsLeftOut) {
     ListAll();
     std::string err;
-    auto        store = kvcache::node::session::OrderedLogStore::Open("", &err);
-    auto        blobs = kvcache::node::session::BlobStore::Open("", kvcache::node::session::LogFormat::kV1, &err);
-    ASSERT_TRUE(store && blobs) << err;
-    kvcache::node::session::AgentStateServiceImpl sessions(store.get(), blobs.get());
+    const auto  state = kvcache::node::session::StateDir::Open("", {}, &err);
+    ASSERT_TRUE(state) << err;
+    kvcache::node::session::AgentStateServiceImpl sessions(*state);
     sessions.EnableCertTenant(nullptr);
     sessions.SetIdentityGate(&gate);
     const auto kv = Service();

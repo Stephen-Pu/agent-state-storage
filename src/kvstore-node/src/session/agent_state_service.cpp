@@ -1,13 +1,13 @@
 // AgentStateServiceImpl — see agent_state_service.h.
 #include "session/agent_state_service.h"
 
-#include <algorithm>
-#include <functional>
+#include <utility>
 #include <vector>
 
 #include "grpc/refusal.h"
 #include "security/identity_check.h"
 #include "security/mtls.h"
+#include "session/session_keys.h"
 
 namespace kvcache::node::session {
 
@@ -15,20 +15,6 @@ namespace {
 
 using ::grpc::Status;
 using ::grpc::StatusCode;
-
-void PutU32BE(std::string* out, uint32_t v) {
-    for (int i = 3; i >= 0; --i) out->push_back(static_cast<char>((v >> (8 * i)) & 0xFF));
-}
-
-void PutU64BE(std::string* out, uint64_t v) {
-    for (int i = 7; i >= 0; --i) out->push_back(static_cast<char>((v >> (8 * i)) & 0xFF));
-}
-
-uint64_t GetU64BE(std::string_view s) {
-    uint64_t v = 0;
-    for (char c : s) v = (v << 8) | static_cast<uint8_t>(c);
-    return v;
-}
 
 // The client certificate as the mTLS layer sees it; same extraction as the
 // NodeData service so both resolve the same tenant for the same cert.
@@ -55,25 +41,64 @@ Status Internal(const std::string& what, const std::string& err) {
     return {StatusCode::INTERNAL, what + ": " + err};
 }
 
+// For programs, which should not have to read the message.
+constexpr char kReason[] = "agentstate-reason";
+constexpr char kStore[]  = "agentstate-store";
+
+Status ToStatus(::grpc::ServerContext* ctx, const std::string& what, const Answer& a) {
+    const auto refuse = [&](StatusCode code, const char* reason) {
+        ctx->AddTrailingMetadata(kReason, reason);
+        return Status(code, what + ": " + a.why);
+    };
+    switch (a.reason) {
+        case Reason::kNone:           return Status::OK;
+        case Reason::kConflict:       return refuse(StatusCode::ABORTED, "conflict");
+        case Reason::kStaleWriter:    return refuse(StatusCode::FAILED_PRECONDITION, "stale-writer");
+        case Reason::kNumberGap:      return refuse(StatusCode::FAILED_PRECONDITION, "number-gap");
+        case Reason::kContentDiffers: return refuse(StatusCode::FAILED_PRECONDITION, "content-differs");
+        case Reason::kOtherStore:     return refuse(StatusCode::FAILED_PRECONDITION, "other-store");
+        case Reason::kOldFormat:      return refuse(StatusCode::FAILED_PRECONDITION, "old-format");
+        case Reason::kUnknownOutcome: return refuse(StatusCode::INTERNAL, "unknown-outcome");
+        case Reason::kNotEmpty:       return {StatusCode::FAILED_PRECONDITION, a.why};
+        case Reason::kDamaged:        return {StatusCode::DATA_LOSS, what + ": " + a.why};
+    }
+    return Internal(what, "a receipt has a reason that this version does not know");
+}
+
 }  // namespace
 
-AgentStateServiceImpl::AgentStateServiceImpl(StateStore* store, BlobStore* blobs)
-    : store_(store), blobs_(blobs) {}
+AgentStateServiceImpl::AgentStateServiceImpl(const StateDir& state)
+    : store_(state.store.get()), sessions_(state.sessions.get()), blobs_(state.blobs.get()), store_id_(state.store_id) {}
 
 void AgentStateServiceImpl::EnableCertTenant(const security::MtlsRegistry* registry) {
     registry_ = registry;
     cert_tenant_.store(true, std::memory_order_release);
 }
 
-std::string AgentStateServiceImpl::EncodeKey(const std::string& tenant, char kind,
-                                             std::string_view rest) {
-    std::string k;
-    k.reserve(4 + tenant.size() + 1 + rest.size());
-    PutU32BE(&k, static_cast<uint32_t>(tenant.size()));
-    k.append(tenant);
-    k.push_back(kind);
-    k.append(rest);
-    return k;
+Status AgentStateServiceImpl::Enter(Ctx* ctx, const std::string& requested, std::string* tenant) const {
+    if (auto st = ResolveTenant(ctx, requested, tenant); !st.ok()) return st;
+    const auto [from, to] = ctx->client_metadata().equal_range(kStore);
+    for (auto it = from; it != to; ++it) {
+        if (std::string_view(it->second.data(), it->second.size()) != store_id_) {
+            return ToStatus(ctx, "agentstate-store", {Reason::kOtherStore, "this is another store than the one that the client knows"});
+        }
+    }
+    return Status::OK;
+}
+
+template <class Request>
+Status AgentStateServiceImpl::EnterSession(Ctx* ctx, const Request& req, SessionName* s, WriteId* id) const {
+    if (auto st = Enter(ctx, req.tenant(), &s->tenant); !st.ok()) return st;
+    if (req.session().empty()) return Invalid("session is required");
+    s->session = req.session();
+    if constexpr (requires { req.writer(); }) {
+        if (req.writer().empty() != (req.number() == 0)) return Invalid("writer and number go together");
+        if (!req.writer().empty() && ctx->client_metadata().count(kStore) == 0) {
+            return Invalid("a request of a writer needs the metadata agentstate-store");
+        }
+        *id = {req.writer(), req.number()};
+    }
+    return Status::OK;
 }
 
 Status AgentStateServiceImpl::ResolveTenant(Ctx* ctx, const std::string& requested,
@@ -119,148 +144,107 @@ Status AgentStateServiceImpl::MayGoOn(Ctx* ctx, const std::string& requested,
     return Status::OK;
 }
 
-std::mutex& AgentStateServiceImpl::StripeFor(const std::string& tenant,
-                                             const std::string& session) {
-    const std::size_t h = std::hash<std::string>{}(tenant) * 31 + std::hash<std::string>{}(session);
-    return stripes_[h % kStripes];
-}
-
-std::string AgentStateServiceImpl::ItemPrefix(const std::string& tenant,
-                                              const std::string& session) const {
-    std::string rest;
-    PutU32BE(&rest, static_cast<uint32_t>(session.size()));
-    rest.append(session);
-    return EncodeKey(tenant, 'I', rest);
-}
-
 // ---- Items ----------------------------------------------------------------
+
+Status AgentStateServiceImpl::OpenWriter(Ctx* ctx, const asv1::OpenWriterRequest* req,
+                                         asv1::OpenWriterResponse* resp) {
+    SessionName s;
+    if (auto st = EnterSession(ctx, *req, &s); !st.ok()) return st;
+    uint64_t   generation = 0;
+    const auto a          = sessions_->OpenWriter(s, resp->mutable_writer(), &generation);
+    if (!a.ok()) return ToStatus(ctx, "open writer", a);
+    resp->set_store(store_id_);
+    resp->set_generation(generation);
+    return Status::OK;
+}
+
+Status AgentStateServiceImpl::GetSession(Ctx* ctx, const asv1::GetSessionRequest* req,
+                                         asv1::GetSessionResponse* resp) {
+    SessionName s;
+    if (auto st = EnterSession(ctx, *req, &s); !st.ok()) return st;
+    SessionInfo info;
+    if (const auto a = sessions_->Get(s, &info); !a.ok()) return ToStatus(ctx, "get session", a);
+    resp->set_exists(info.exists);
+    resp->set_store(store_id_);
+    resp->set_generation(info.generation);
+    resp->set_last_seq(info.last_seq);
+    return Status::OK;
+}
 
 Status AgentStateServiceImpl::AppendItems(Ctx* ctx, const asv1::AppendItemsRequest* req,
                                           asv1::AppendItemsResponse* resp) {
-    std::string tenant;
-    if (auto st = ResolveTenant(ctx, req->tenant(), &tenant); !st.ok()) return st;
-    if (req->session().empty()) return Invalid("session is required");
+    SessionName s;
+    WriteId     id;
+    if (auto st = EnterSession(ctx, *req, &s, &id); !st.ok()) return st;
     for (const auto& item : req->items()) {
         if (item.size() > kMaxValueBytes) return Invalid("item exceeds 4 MiB");
     }
-    const std::string prefix = ItemPrefix(tenant, req->session());
-    std::lock_guard<std::mutex> lk(StripeFor(tenant, req->session()));
-    ScanOptions last;
-    last.prefix  = prefix;
-    last.limit   = 1;
-    last.reverse = true;
-    bool more    = false;
-    const auto tail = store_->Scan(last, &more);
-    uint64_t seq =
-        tail.empty() ? 1 : GetU64BE(std::string_view(tail[0].key).substr(prefix.size())) + 1;
-    std::vector<Mutation> batch;
-    batch.reserve(req->items_size());
-    for (const auto& item : req->items()) {
-        std::string key = prefix;
-        PutU64BE(&key, seq++);
-        batch.push_back({Mutation::kPut, std::move(key), item});
-    }
-    std::string err;
-    if (!store_->Apply(batch, &err)) return Internal("append", err);
-    resp->set_next_seq(seq);
-    return Status::OK;
+    uint64_t next_seq = 0;
+    const auto a = sessions_->Append(s, {req->items().begin(), req->items().end()}, id, &next_seq);
+    resp->set_next_seq(next_seq);
+    return ToStatus(ctx, "append", a);
 }
 
 Status AgentStateServiceImpl::GetItems(Ctx* ctx, const asv1::GetItemsRequest* req,
                                        asv1::GetItemsResponse* resp) {
-    std::string tenant;
-    if (auto st = ResolveTenant(ctx, req->tenant(), &tenant); !st.ok()) return st;
-    if (req->session().empty()) return Invalid("session is required");
-    ScanOptions o;
-    o.prefix    = ItemPrefix(tenant, req->session());
-    o.limit     = req->limit();
-    o.max_bytes = kMaxPageBytes;
-    o.reverse   = true;  // newest first, then flipped to oldest first
-    if (req->before_seq() != 0) {
-        o.end_before = o.prefix;
-        PutU64BE(&o.end_before, req->before_seq());
+    SessionName s;
+    if (auto st = EnterSession(ctx, *req, &s); !st.ok()) return st;
+    ItemPage page;
+    if (const auto a = sessions_->Items(s, req->limit(), req->before_seq(), &page); !a.ok()) {
+        return ToStatus(ctx, "get items", a);
     }
-    bool more = false;
-    auto kvs  = store_->Scan(o, &more);
-    std::reverse(kvs.begin(), kvs.end());
-    if (!kvs.empty()) {
-        resp->set_first_seq(GetU64BE(std::string_view(kvs[0].key).substr(o.prefix.size())));
+    if (!page.seqs.empty()) resp->set_first_seq(page.seqs[0]);
+    resp->set_has_more(page.has_more);
+    for (auto& item : page.items) resp->add_items(std::move(item));
+    if (page.generation != 0) {
+        resp->set_generation(page.generation);
+        resp->mutable_seqs()->Add(page.seqs.begin(), page.seqs.end());
     }
-    resp->set_has_more(more);
-    for (auto& kv : kvs) resp->add_items(std::move(kv.value));
     return Status::OK;
 }
 
 Status AgentStateServiceImpl::PopItem(Ctx* ctx, const asv1::PopItemRequest* req,
                                       asv1::PopItemResponse* resp) {
-    std::string tenant;
-    if (auto st = ResolveTenant(ctx, req->tenant(), &tenant); !st.ok()) return st;
-    if (req->session().empty()) return Invalid("session is required");
-    std::lock_guard<std::mutex> lk(StripeFor(tenant, req->session()));
-    ScanOptions o;
-    o.prefix  = ItemPrefix(tenant, req->session());
-    o.limit   = 1;
-    o.reverse = true;
-    bool more = false;
-    auto kvs  = store_->Scan(o, &more);
-    if (kvs.empty()) {
-        resp->set_found(false);
-        return Status::OK;
-    }
-    std::string err;
-    if (!store_->Apply({{Mutation::kDel, kvs[0].key, {}}}, &err)) return Internal("pop", err);
-    resp->set_found(true);
-    resp->set_item(std::move(kvs[0].value));
+    SessionName s;
+    WriteId     id;
+    if (auto st = EnterSession(ctx, *req, &s, &id); !st.ok()) return st;
+    // Its receipt would have to keep the item, for the case that this answer is lost.
+    if (id.given() && req->expect_seq() == 0) return Invalid("a pop with a writer needs expect_seq");
+    Popped popped;
+    if (const auto a = sessions_->Pop(s, req->expect_seq(), id, &popped); !a.ok()) return ToStatus(ctx, "pop", a);
+    resp->set_found(popped.found);
+    resp->set_seq(popped.seq);
+    resp->set_item(std::move(popped.item));
     return Status::OK;
 }
 
 Status AgentStateServiceImpl::ClearSession(Ctx* ctx, const asv1::ClearSessionRequest* req,
                                            asv1::ClearSessionResponse* resp) {
-    std::string tenant;
-    if (auto st = ResolveTenant(ctx, req->tenant(), &tenant); !st.ok()) return st;
-    if (req->session().empty()) return Invalid("session is required");
-    std::lock_guard<std::mutex> lk(StripeFor(tenant, req->session()));
-    std::string err;
-    const std::size_t n = store_->DeletePrefix(ItemPrefix(tenant, req->session()), &err);
-    if (!err.empty()) return Internal("clear", err);
-    resp->set_removed(n);
+    SessionName s;
+    WriteId     id;
+    if (auto st = EnterSession(ctx, *req, &s, &id); !st.ok()) return st;
+    Cleared cleared;
+    if (const auto a = sessions_->Clear(s, req->expect_generation(), id, &cleared); !a.ok()) {
+        return ToStatus(ctx, "clear", a);
+    }
+    resp->set_removed(cleared.removed);
+    resp->set_generation(cleared.generation);
     return Status::OK;
 }
 
 Status AgentStateServiceImpl::ForkSession(Ctx* ctx, const asv1::ForkSessionRequest* req,
                                           asv1::ForkSessionResponse* resp) {
     std::string tenant;
-    if (auto st = ResolveTenant(ctx, req->tenant(), &tenant); !st.ok()) return st;
+    if (auto st = Enter(ctx, req->tenant(), &tenant); !st.ok()) return st;
     if (req->source().empty() || req->target().empty()) {
         return Invalid("source and target are required");
     }
     if (req->source() == req->target()) return Invalid("source and target must differ");
-    // Lock both sessions in address order so two opposite forks cannot deadlock.
-    std::mutex* a = &StripeFor(tenant, req->source());
-    std::mutex* b = &StripeFor(tenant, req->target());
-    if (b < a) std::swap(a, b);
-    std::unique_lock<std::mutex> la(*a);
-    std::unique_lock<std::mutex> lb;
-    if (b != a) lb = std::unique_lock<std::mutex>(*b);
-
-    const std::string src = ItemPrefix(tenant, req->source());
-    const std::string dst = ItemPrefix(tenant, req->target());
-    bool more = false;
-    ScanOptions probe;
-    probe.prefix = dst;
-    probe.limit  = 1;
-    if (!store_->Scan(probe, &more).empty()) {
-        return {StatusCode::FAILED_PRECONDITION, "target session is not empty"};
+    uint64_t copied = 0;
+    if (const auto a = sessions_->Fork({tenant, req->source()}, {tenant, req->target()}, &copied); !a.ok()) {
+        return ToStatus(ctx, "fork", a);
     }
-    ScanOptions all;
-    all.prefix = src;
-    std::vector<Mutation> batch;
-    for (auto& kv : store_->Scan(all, &more)) {
-        batch.push_back({Mutation::kPut, dst + kv.key.substr(src.size()), std::move(kv.value)});
-    }
-    std::string err;
-    if (!store_->Apply(batch, &err)) return Internal("fork", err);
-    resp->set_copied(batch.size());
+    resp->set_copied(copied);
     return Status::OK;
 }
 
@@ -269,7 +253,7 @@ Status AgentStateServiceImpl::ForkSession(Ctx* ctx, const asv1::ForkSessionReque
 Status AgentStateServiceImpl::WriteRecords(Ctx* ctx, const asv1::WriteRecordsRequest* req,
                                            asv1::WriteRecordsResponse*) {
     std::string tenant;
-    if (auto st = ResolveTenant(ctx, req->tenant(), &tenant); !st.ok()) return st;
+    if (auto st = Enter(ctx, req->tenant(), &tenant); !st.ok()) return st;
     std::vector<Mutation> batch;
     batch.reserve(req->puts_size() + req->deletes_size());
     for (const auto& r : req->puts()) {
@@ -288,7 +272,7 @@ Status AgentStateServiceImpl::WriteRecords(Ctx* ctx, const asv1::WriteRecordsReq
 Status AgentStateServiceImpl::GetRecords(Ctx* ctx, const asv1::GetRecordsRequest* req,
                                          asv1::GetRecordsResponse* resp) {
     std::string tenant;
-    if (auto st = ResolveTenant(ctx, req->tenant(), &tenant); !st.ok()) return st;
+    if (auto st = Enter(ctx, req->tenant(), &tenant); !st.ok()) return st;
     for (const auto& k : req->keys()) {
         if (auto v = store_->Get(EncodeKey(tenant, 'R', k))) {
             auto* r = resp->add_found();
@@ -302,7 +286,7 @@ Status AgentStateServiceImpl::GetRecords(Ctx* ctx, const asv1::GetRecordsRequest
 Status AgentStateServiceImpl::ScanRecords(Ctx* ctx, const asv1::ScanRecordsRequest* req,
                                           asv1::ScanRecordsResponse* resp) {
     std::string tenant;
-    if (auto st = ResolveTenant(ctx, req->tenant(), &tenant); !st.ok()) return st;
+    if (auto st = Enter(ctx, req->tenant(), &tenant); !st.ok()) return st;
     const std::string base = EncodeKey(tenant, 'R', "");
     ScanOptions o;
     o.prefix = base + req->prefix();
@@ -325,7 +309,7 @@ Status AgentStateServiceImpl::DeleteRecordPrefix(Ctx* ctx,
                                                  const asv1::DeleteRecordPrefixRequest* req,
                                                  asv1::DeleteRecordPrefixResponse* resp) {
     std::string tenant;
-    if (auto st = ResolveTenant(ctx, req->tenant(), &tenant); !st.ok()) return st;
+    if (auto st = Enter(ctx, req->tenant(), &tenant); !st.ok()) return st;
     std::string err;
     const std::size_t n = store_->DeletePrefix(EncodeKey(tenant, 'R', req->prefix()), &err);
     if (!err.empty()) return Internal("delete", err);
@@ -341,7 +325,7 @@ Status AgentStateServiceImpl::PutBlob(Ctx* ctx, ::grpc::ServerReader<asv1::PutBl
     if (!reader->Read(&chunk)) return Invalid("empty blob stream");
     std::string tenant;
     const std::string requested = chunk.tenant();
-    if (auto st = ResolveTenant(ctx, requested, &tenant); !st.ok()) return st;
+    if (auto st = Enter(ctx, requested, &tenant); !st.ok()) return st;
     if (chunk.name().empty()) return Invalid("blob name is required");
     std::string err;
     auto w = blobs_->Create(tenant, chunk.name(), /*version=*/"", Expect{}, &err);
@@ -364,7 +348,7 @@ Status AgentStateServiceImpl::PutBlob(Ctx* ctx, ::grpc::ServerReader<asv1::PutBl
 Status AgentStateServiceImpl::GetBlob(Ctx* ctx, const asv1::GetBlobRequest* req,
                                       ::grpc::ServerWriter<asv1::BlobChunk>* writer) {
     std::string tenant;
-    if (auto st = ResolveTenant(ctx, req->tenant(), &tenant); !st.ok()) return st;
+    if (auto st = Enter(ctx, req->tenant(), &tenant); !st.ok()) return st;
     if (req->name().empty()) return Invalid("blob name is required");
     std::string err;
     asv1::BlobChunk chunk;
@@ -388,7 +372,7 @@ Status AgentStateServiceImpl::GetBlob(Ctx* ctx, const asv1::GetBlobRequest* req,
 Status AgentStateServiceImpl::StatBlob(Ctx* ctx, const asv1::StatBlobRequest* req,
                                        asv1::StatBlobResponse* resp) {
     std::string tenant;
-    if (auto st = ResolveTenant(ctx, req->tenant(), &tenant); !st.ok()) return st;
+    if (auto st = Enter(ctx, req->tenant(), &tenant); !st.ok()) return st;
     std::string err;
     BlobInfo    info;
     const auto  result = blobs_->Stat(tenant, req->name(), &info, &err);
@@ -402,7 +386,7 @@ Status AgentStateServiceImpl::StatBlob(Ctx* ctx, const asv1::StatBlobRequest* re
 Status AgentStateServiceImpl::DeleteBlob(Ctx* ctx, const asv1::DeleteBlobRequest* req,
                                          asv1::DeleteBlobResponse* resp) {
     std::string tenant;
-    if (auto st = ResolveTenant(ctx, req->tenant(), &tenant); !st.ok()) return st;
+    if (auto st = Enter(ctx, req->tenant(), &tenant); !st.ok()) return st;
     std::string err;
     bool        existed = false;
     if (blobs_->Delete(tenant, req->name(), Expect{}, &existed, &err) != CommitResult::kDone) {

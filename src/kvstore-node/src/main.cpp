@@ -58,6 +58,7 @@
 #include "security/identity_check.h"
 #include "security/identity_gate.h"
 #include "session/agent_state_service.h"
+#include "session/every.h"
 #include "session/state_dir.h"
 #include "routing/hrw.h"
 #endif
@@ -84,6 +85,8 @@ void Usage(const char* argv0) {
         "       [--drop-damaged-end]  only for a DIR that the node refuses because the\n"
         "       end of its log is damaged: give up what was there, give DIR a new\n"
         "       identity and end. Make a copy of DIR first\n"
+        "       [--writer-idle-hours N]  how long a client can repeat a request whose\n"
+        "       answer it has not got (default: 24). Needs format 2\n"
         "       [--only-listed-tenants]  only the identities of KVCACHE_CLUSTER_NAME in\n"
         "       etcd get in, and only to the data that they are listed for. Needs mTLS\n"
         "environment: KVCACHE_TLS_PEER_NAME, the name in the certificates of other\n"
@@ -150,7 +153,7 @@ int Run(int argc, char** argv) {
     kvcache::node::runtime::RegulatedFlags reg_flags;
     std::string cold_base_url;
     std::string state_dir;  // M1 — agentstate.v1 durability
-    std::string state_format = "1", old_blob_names;
+    std::string state_format = "1", old_blob_names, writer_idle_hours = "24";
     bool        upgrade_state = false, new_store_id = false, drop_damaged_end = false;
     // A flag, so that a node too old to know it does not start and let everybody in.
     bool only_listed = false;
@@ -185,6 +188,7 @@ int Run(int argc, char** argv) {
         if (TryFlag(i, argc, argv, "--state-dir",       &state_dir))        continue;
         if (TryFlag(i, argc, argv, "--state-format",    &state_format))     continue;
         if (TryFlag(i, argc, argv, "--old-blob-names",  &old_blob_names))   continue;
+        if (TryFlag(i, argc, argv, "--writer-idle-hours", &writer_idle_hours)) continue;
         if (std::strcmp(argv[i], "--upgrade-state") == 0) {
             upgrade_state = true;
             continue;
@@ -208,6 +212,12 @@ int Run(int argc, char** argv) {
     }
     if (state_format != "1" && state_format != "2") {
         std::fprintf(stderr, "kvstore-node: --state-format is '%s', not 1 or 2\n", state_format.c_str());
+        return 2;
+    }
+    char*        end        = nullptr;
+    const double idle_hours = std::strtod(writer_idle_hours.c_str(), &end);
+    if (writer_idle_hours.empty() || *end != '\0' || !(idle_hours > 0 && idle_hours <= 1e6)) {
+        std::fprintf(stderr, "kvstore-node: --writer-idle-hours is '%s', not a number of hours\n", writer_idle_hours.c_str());
         return 2;
     }
     if (state_dir.empty() && (upgrade_state || new_store_id || drop_damaged_end || !old_blob_names.empty())) {
@@ -454,7 +464,14 @@ int Run(int argc, char** argv) {
         return 1;
     }
     for (const auto& note : state->notes) std::fprintf(stderr, "kvstore-node: %s\n", note.c_str());
-    kvcache::node::session::AgentStateServiceImpl agent_state(state->store.get(), state->blobs.get());
+    kvcache::node::session::AgentStateServiceImpl agent_state(*state);
+    const auto idle = std::chrono::milliseconds(static_cast<int64_t>(idle_hours * 3600 * 1000));
+    const kvcache::node::session::Every forget_idle_writers(std::chrono::minutes(10), [&state, idle] {
+        std::string err;
+        const auto  n = state->sessions->DropIdleWriters(idle, &err);
+        if (n > 0) std::fprintf(stderr, "kvstore-node: %zu writers of sessions were idle and are forgotten\n", n);
+        if (!err.empty()) std::fprintf(stderr, "kvstore-node: idle writers: %s\n", err.c_str());
+    });
     if (!tls_ca.empty() && !tls_cert.empty() && !tls_key.empty()) {
         // The listener requires client certs: take the tenant from them.
         agent_state.EnableCertTenant(nullptr);

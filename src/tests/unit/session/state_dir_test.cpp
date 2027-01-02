@@ -93,6 +93,34 @@ std::string Key(const std::string& tenant, const std::string& rest) {
     return std::string("\0\0\0", 3) + static_cast<char>(tenant.size()) + tenant + rest;
 }
 
+std::string U64(uint64_t v) {
+    std::string out;
+    for (int i = 7; i >= 0; --i) out.push_back(static_cast<char>(v >> (8 * i)));
+    return out;
+}
+std::string OldItem(const std::string& tenant, const std::string& session, uint64_t number) {
+    return Key(tenant, std::string("I\0\0\0", 4) + static_cast<char>(session.size()) + session + U64(number));
+}
+// What the upgrade should make of it: items belong to generation 1, and each session has a
+// head that knows the next number.
+Content Upgraded(const Content& old) {
+    Content out;
+    for (const auto& [key, value] : old) {
+        const std::size_t kind = 4 + static_cast<std::size_t>(key[3]);
+        if (key[kind] != 'I') {
+            out[key] = value;
+            continue;
+        }
+        const std::string session = key.substr(0, key.size() - 8), number = key.substr(key.size() - 8);
+        out[session + U64(1) + number] = value;
+        std::string head = session, next = number;
+        head[kind] = 'H';
+        for (std::size_t i = 7; ++next[i] == 0; --i) {}
+        out[head] = U64(1) + next + U64(0);  // the last item of the session comes last
+    }
+    return out;
+}
+
 Content All(const StateStore& s) {
     Content out;
     for (auto& kv : s.Scan({}, nullptr)) out.emplace(kv.key, kv.value);
@@ -151,9 +179,13 @@ class StateDirTest : public ::testing::Test {
         auto s = OpenAt(dir);
         EXPECT_TRUE(s && s->format == kV1) << err_;
         std::vector<Mutation> batch;
-        for (int i = 0; i < 2500; ++i) {
-            batch.push_back({Mutation::kPut, Key("acme", "I" + std::to_string(i)), std::string(i % 7, 'v')});
-        }
+        const auto items = [&](const std::string& tenant, const std::string& session, uint64_t n) {
+            for (uint64_t i = 1; i <= n; ++i) batch.push_back({Mutation::kPut, OldItem(tenant, session, i), std::string(i % 7, 'v')});
+        };
+        items("acme", "long", 1500);
+        for (int i = 0; i < 1000; ++i) items("acme", "s" + std::to_string(i), 1);
+        items("acme", "RIH", 2);
+        items("zzz", "at the end", 256);
         batch.push_back({Mutation::kPut, Key("acme", std::string("Rzero\0byte", 10)), std::string("a\0b", 3)});
         batch.push_back({Mutation::kPut, Key("other", "Rlarge"), std::string(3 << 20, 'x')});
         batch.push_back({Mutation::kPut, Key("other", "Rgone"), "deleted again"});
@@ -281,7 +313,7 @@ TEST_F(StateDirTest, TheUpgradeKeepsEverything) {
         auto s = Open(o);
         ASSERT_TRUE(s) << err_;
         EXPECT_EQ(s->format, kV2);
-        EXPECT_EQ(OfTenants(*s->store), all);
+        EXPECT_EQ(OfTenants(*s->store), s->format == kV2 ? Upgraded(all) : all);
         EXPECT_EQ(s->store_id.size(), 32u);
         EXPECT_TRUE(id.empty() || s->store_id == id);
         id = s->store_id;
@@ -293,6 +325,41 @@ TEST_F(StateDirTest, TheUpgradeKeepsEverything) {
     std::set<std::string> names;
     for (const auto& e : fs::directory_iterator(dir_)) names.insert(e.path().filename().string());
     EXPECT_EQ(names, (std::set<std::string>{"blobs", "blobs2", "records.log", "records.log.v1", "state.log"}));
+}
+
+// The two ways to look at sessions see the same.
+TEST_F(StateDirTest, TheUpgradeKeepsTheSessions) {
+    const SessionName s1{"acme", "s1"}, s2{"acme", "s2"}, none{"acme", "emptied"};
+    uint64_t          next = 0;
+    Popped            popped;
+    {
+        auto s = Open();
+        ASSERT_TRUE(s && s->format == kV1) << err_;
+        ASSERT_TRUE(s->sessions->Append(s1, {"a", "b", "c"}, {}, &next).ok());
+        ASSERT_TRUE(s->sessions->Append(s2, {"x"}, {}, &next).ok());
+        ASSERT_TRUE(s->sessions->Append(none, {"gone"}, {}, &next).ok());
+        ASSERT_TRUE(s->sessions->Pop(none, 0, {}, &popped).ok());
+        std::string writer;
+        uint64_t    generation = 0;
+        EXPECT_EQ(s->sessions->OpenWriter(s1, &writer, &generation).reason, Reason::kOldFormat);
+    }
+    auto s = Open(kUpgrade);
+    ASSERT_TRUE(s && s->format == kV2) << err_;
+    ItemPage page;
+    ASSERT_TRUE(s->sessions->Items(s1, 0, 0, &page).ok());
+    EXPECT_EQ(page.items, (std::vector<std::string>{"a", "b", "c"}));
+    EXPECT_EQ(page.seqs, (std::vector<uint64_t>{1, 2, 3}));
+    EXPECT_EQ(page.generation, 1u);
+    std::string writer;
+    uint64_t    generation = 0;
+    ASSERT_TRUE(s->sessions->OpenWriter(s1, &writer, &generation).ok());
+    ASSERT_TRUE(s->sessions->Append(s1, {"d"}, {writer, 1}, &next).ok());
+    EXPECT_EQ(next, 5u);
+    SessionInfo info;
+    ASSERT_TRUE(s->sessions->Get(s2, &info).ok());
+    EXPECT_EQ(info.last_seq, 1u);
+    ASSERT_TRUE(s->sessions->Get(none, &info).ok());
+    EXPECT_FALSE(info.exists);
 }
 
 // Damage to the last record can look like an append that did not finish. So none of the data
@@ -412,7 +479,7 @@ TEST_F(StateDirTest, ADirectoryInUseIsNotUpgraded) {
     auto s = Open(kUpgrade);
     ASSERT_TRUE(s) << err_;
     EXPECT_EQ(s->store->Get(Key("acme", "Rlate")), "v");
-    EXPECT_EQ(OfTenants(*s->store).size(), all.size() + 1);
+    EXPECT_EQ(OfTenants(*s->store).size(), Upgraded(all).size() + 1);
 }
 
 // Two nodes find an upgrade that was interrupted. While one still looks, the other one
@@ -479,7 +546,7 @@ TEST_F(StateDirTest, AnInterruptedUpgradeIsRepeated) {
         }
         // Without the flag nothing is upgraded, and nothing is hidden.
         if (auto s = OpenAt(copy(dir_, "without_flag"))) {
-            EXPECT_EQ(OfTenants(*s->store), all);
+            EXPECT_EQ(OfTenants(*s->store), s->format == kV2 ? Upgraded(all) : all);
             EXPECT_FALSE(fs::exists(root_ / "without_flag/state.log.tmp"));
             ended_as.insert(s->format == kV1 ? "old" : "new");
         } else {
@@ -489,7 +556,7 @@ TEST_F(StateDirTest, AnInterruptedUpgradeIsRepeated) {
         auto s = Open(kUpgrade);
         ASSERT_TRUE(s) << err_;
         EXPECT_EQ(s->format, kV2);
-        EXPECT_EQ(OfTenants(*s->store), all);
+        EXPECT_EQ(OfTenants(*s->store), s->format == kV2 ? Upgraded(all) : all);
         EXPECT_EQ(s->store_id.size(), 32u);
         EXPECT_EQ(GetBlob(*s, "acme", "ws"), "workspace");
         EXPECT_EQ(ReadFile(dir_ / "records.log.v1"), log);
@@ -520,7 +587,7 @@ TEST_F(StateDirTest, AFailedStepOfTheUpgradeIsReported) {
             auto s = Open(kUpgrade);
             g_step = nullptr;
             if (s) {
-                EXPECT_EQ(OfTenants(*s->store), all) << failed;
+                EXPECT_EQ(OfTenants(*s->store), s->format == kV2 ? Upgraded(all) : all) << failed;
                 if (failed.empty()) break;  // that was the last one
             } else {
                 ++failures;
@@ -538,7 +605,7 @@ TEST_F(StateDirTest, AFailedStepOfTheUpgradeIsReported) {
         }
         auto s = Open(kUpgrade);
         ASSERT_TRUE(s) << failed << ": " << err_;
-        EXPECT_EQ(OfTenants(*s->store), all) << failed;
+        EXPECT_EQ(OfTenants(*s->store), s->format == kV2 ? Upgraded(all) : all) << failed;
         EXPECT_EQ(ReadFile(dir_ / "records.log.v1"), log) << failed;
     }
     EXPECT_GT(failures, 8);
