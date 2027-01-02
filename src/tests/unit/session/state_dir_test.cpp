@@ -4,6 +4,8 @@
 // them, to let it fail, or to note what has reached the disk by then.
 #include "session/state_dir.h"
 
+#include "session/session_keys.h"
+
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -232,6 +234,21 @@ TEST_F(StateDirTest, AnEmptyDirectoryGetsTheChosenFormat) {
         bool checked = false;
         EXPECT_EQ(GetBlob(*s, "t", "b", &checked), "data");
         EXPECT_TRUE(checked);
+    }
+}
+
+TEST_F(StateDirTest, ItsLogHearsOfDeletedBlobs) {
+    for (const std::string& where : {std::string(), dir_.string()}) {
+        const auto s = StateDir::Open(where, {.create = LogFormat::kV2, .upgrade = false, .old_blob_names = {}}, &err_);
+        ASSERT_TRUE(s) << err_;
+        auto w = s->blobs->Create("acme", "b", "", {}, &err_);
+        ASSERT_TRUE(w && w->Commit(&err_) == CommitResult::kDone) << err_;
+        w.reset();
+        bool existed = false;
+        ASSERT_EQ(s->blobs->Delete("acme", "b", {}, &existed, &err_), CommitResult::kDone);
+        EXPECT_EQ(s->deleted->Count("acme", &err_), 2u);
+        bool more = false;
+        EXPECT_EQ(s->store->Scan({.prefix = kvcache::node::session::EncodeKey("acme", 'T', "")}, &more).size(), 1u);
     }
 }
 

@@ -38,20 +38,6 @@ std::array<uint8_t, 32> DigestOf(char kind, uint64_t expected) {
 
 Answer Damaged(const std::string& what) { return {Reason::kDamaged, what + " cannot be read"}; }
 
-// The next tenant after `*tenant`, in the order of the keys. Nothing if there is none.
-std::optional<std::string> NextTenant(const StateStore& store, const std::optional<std::string>& tenant) {
-    ScanOptions o;
-    o.limit     = 1;
-    o.keys_only = true;
-    if (tenant) o.start_after = EncodeKey(*tenant, '\xff', "");  // no kind comes after this
-    bool       more = false;
-    const auto next = store.Scan(o, &more);
-    if (next.empty()) return std::nullopt;
-    const std::string_view key(next[0].key);
-    const std::size_t      n = static_cast<std::size_t>(GetU64BE(std::string(4, '\0') + std::string(key.substr(0, 4))));
-    return std::string(key.substr(4, n));
-}
-
 }  // namespace
 
 // ---- Values ---------------------------------------------------------------
@@ -92,10 +78,6 @@ std::optional<WriterReceipt> DecodeReceipt(std::string_view s) {
 // ---- SessionTree ----------------------------------------------------------
 
 SessionTree::SessionTree(StateStore* store, Clock now) : store_(store), now_(std::move(now)) {}
-
-int64_t SessionTree::SystemTime() {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
-}
 
 std::mutex& SessionTree::StripeFor(const SessionName& s) {
     return stripes_[std::hash<std::string>{}(SessionKey(s, 'H')) % kStripes];

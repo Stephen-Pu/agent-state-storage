@@ -39,6 +39,9 @@ struct [[nodiscard]] Answer {
 
     bool ok() const { return reason == Reason::kNone; }
 };
+inline Answer OldFormat() {
+    return {Reason::kOldFormat, "the state directory has the old format. --upgrade-state brings it to the new one"};
+}
 
 // Without a writer a request cannot be told from a second copy of it.
 struct WriteId {

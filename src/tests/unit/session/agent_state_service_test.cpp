@@ -28,6 +28,7 @@
 #include "node.grpc.pb.h"
 #include "security/identity_check.h"
 #include "security/identity_gate.h"
+#include "session/session_keys.h"
 #include "../tls_certs.h"
 
 namespace asv1 = ::agentstate::v1;
@@ -42,10 +43,11 @@ namespace {
 // A client of M1 finds no difference between the two formats.
 class AgentStateServiceTest : public ::testing::TestWithParam<LogFormat> {
    protected:
-    virtual void ChangeState() {}
+    virtual std::string Dir() { return ""; }  // in memory
+    virtual void        ChangeState() {}
     void SetUp() override {
         std::string err;
-        state_ = StateDir::Open("", {.create = GetParam(), .upgrade = false, .old_blob_names = {}}, &err);
+        state_ = StateDir::Open(Dir(), {.create = GetParam(), .upgrade = false, .old_blob_names = {}}, &err);
         ASSERT_TRUE(state_) << err;
         ChangeState();
         svc_ = std::make_unique<AgentStateServiceImpl>(*state_);
@@ -410,6 +412,334 @@ struct Refuses final : kvcache::node::session::Sessions {
     const kvcache::node::session::Reason* reason;
 };
 }  // namespace
+
+class BlobCalls : public NumberedCalls {
+   protected:
+    // `first` says what the first chunk says, and may have data.
+    Outcome Put(asv1::PutBlobChunk first, const std::optional<std::string>& store = {}, std::string* version = nullptr,
+                const std::vector<std::string>& more = {}) {
+        ::grpc::ClientContext ctx;
+        if (store) ctx.AddMetadata("agentstate-store", *store);
+        asv1::PutBlobResponse resp;
+        auto                  w = stub_->PutBlob(&ctx, &resp);
+        first.set_tenant("t");
+        bool        ok   = w->Write(first);
+        std::size_t size = first.data().size();
+        for (const auto& m : more) {
+            asv1::PutBlobChunk c;
+            c.set_data(m);
+            size += m.size();
+            ok = ok && w->Write(c);
+        }
+        w->WritesDone();
+        const auto st = w->Finish();
+        if (st.ok()) EXPECT_EQ(resp.size(), size);
+        if (version) *version = resp.version();
+        return Seen(st, ctx);
+    }
+    static asv1::PutBlobChunk Chunk(const std::string& data, const std::string& version = "") {
+        asv1::PutBlobChunk c;
+        c.set_name("n");
+        c.set_data(data);
+        c.set_version(version);
+        return c;
+    }
+    asv1::PutBlobChunk Absent(const std::string& data, uint64_t since, const std::string& version = "") {
+        auto c = Chunk(data, version);
+        c.set_absent_since(since);
+        return c;
+    }
+    asv1::PutBlobChunk Instead(const std::string& data, const std::string& of) {
+        auto c = Chunk(data);
+        c.set_expect_version(of);
+        return c;
+    }
+    Outcome Stat(asv1::StatBlobResponse* resp, const std::string& name = "n") {
+        asv1::StatBlobRequest req;
+        req.set_name(name);
+        resp->Clear();
+        return Call(&S::StatBlob, req, resp, {});
+    }
+    uint64_t Since() {
+        asv1::StatBlobResponse resp;
+        EXPECT_EQ(Stat(&resp), (Outcome{}));
+        EXPECT_FALSE(resp.exists());
+        return resp.absent_since();
+    }
+    Outcome Get(std::string* data, std::string* version = nullptr, const std::string& name = "n") {
+        ::grpc::ClientContext ctx;
+        asv1::GetBlobRequest  req;
+        req.set_tenant("t");
+        req.set_name(name);
+        auto r = stub_->GetBlob(&ctx, req);
+        data->clear();
+        asv1::BlobChunk c;
+        for (int n = 0; r->Read(&c); ++n) {
+            *data += c.data();
+            EXPECT_TRUE(n == 0 || c.version().empty());
+            if (n == 0 && version) *version = c.version();
+        }
+        const auto st = r->Finish();
+        return Seen(st, ctx);
+    }
+    std::string Text() {
+        std::string data;
+        const auto  o = Get(&data);
+        return o.code == ::grpc::StatusCode::NOT_FOUND ? "(none)" : o.code == kOk ? data : "(error) " + o.message;
+    }
+    Outcome Delete(bool* existed, const std::string& expect = "", const std::string& name = "n") {
+        asv1::DeleteBlobRequest  req;
+        asv1::DeleteBlobResponse resp;
+        req.set_name(name);
+        req.set_expect_version(expect);
+        const auto o = Call(&S::DeleteBlob, req, &resp, {});
+        *existed     = resp.existed();
+        return o;
+    }
+    const Outcome kLost{kAborted, "conflict", ""};
+};
+INSTANTIATE_TEST_SUITE_P(, BlobCalls, ::testing::Values(LogFormat::kV2), [](const auto&) { return "V2"; });
+
+TEST_P(BlobCalls, EveryBlobHasAVersion) {
+    std::string made_up, version, data;
+    ASSERT_EQ(Put(Chunk("a"), {}, &made_up), (Outcome{}));
+    EXPECT_EQ(made_up.size(), 32u);
+    asv1::StatBlobResponse stat;
+    ASSERT_EQ(Stat(&stat), (Outcome{}));
+    EXPECT_TRUE(stat.exists());
+    EXPECT_EQ(stat.size(), 1u);
+    EXPECT_EQ(stat.version(), made_up);
+    EXPECT_EQ(stat.absent_since(), 0u);
+    EXPECT_FALSE(stat.unchecked());
+    ASSERT_EQ(Get(&data, &version), (Outcome{}));
+    EXPECT_EQ(version, made_up);
+
+    const std::string big(3u << 20, 'x');  // more than one chunk to read
+    ASSERT_EQ(Put(Chunk("1", "mine"), {}, &version, {big, "2"}), (Outcome{}));
+    EXPECT_EQ(version, "mine");
+    ASSERT_EQ(Get(&data, &version), (Outcome{}));
+    EXPECT_EQ(version, "mine");
+    EXPECT_EQ(data, "1" + big + "2");
+
+    ASSERT_EQ(Put(Chunk("", "nothing in it")), (Outcome{}));
+    ASSERT_EQ(Get(&data, &version), (Outcome{}));
+    EXPECT_EQ(version, "nothing in it");
+    EXPECT_EQ(data, "");
+}
+
+TEST_P(BlobCalls, ARetriedUploadDoesNotReplaceAnotherOne) {
+    const auto& store = state_->store_id;
+    const auto  first = Absent("A", Since(), "a");
+    ASSERT_EQ(Put(first, store), (Outcome{}));
+    ASSERT_EQ(Put(first, store), (Outcome{}));  // the answer was lost
+    EXPECT_EQ(Put(Chunk("other", "a")), kLost);
+    EXPECT_EQ(Put(Absent("B", 1), store), kLost);
+    auto second = Instead("B", "a");
+    second.set_version("b");
+    ASSERT_EQ(Put(second), (Outcome{}));
+    EXPECT_EQ(Put(first, store), kLost);
+    ASSERT_EQ(Put(second), (Outcome{}));
+    std::string c;
+    ASSERT_EQ(Put(Instead("C", "b"), {}, &c), (Outcome{}));
+    EXPECT_EQ(Put(second), kLost);
+    EXPECT_EQ(Text(), "C");
+}
+
+TEST_P(BlobCalls, ALateUploadDoesNotBringADeletedBlobBack) {
+    const auto& store = state_->store_id;
+    const auto  late  = Absent("B", Since(), "b");
+    ASSERT_EQ(Put(late, store), (Outcome{}));
+    bool existed = false;
+    ASSERT_EQ(Delete(&existed), (Outcome{}));
+    EXPECT_TRUE(existed);
+    EXPECT_EQ(Put(late, store), kLost);
+    EXPECT_EQ(Text(), "(none)");
+    ASSERT_EQ(Put(Absent("C", Since()), store), (Outcome{}));
+    EXPECT_EQ(Put(late, store), kLost);
+    EXPECT_EQ(Text(), "C");
+}
+
+TEST_P(BlobCalls, ARetriedDeleteLeavesTheNewBlob) {
+    ASSERT_EQ(Put(Chunk("A", "a")), (Outcome{}));
+    bool existed = false;
+    EXPECT_EQ(Delete(&existed, "b"), kLost);
+    ASSERT_EQ(Delete(&existed, "a"), (Outcome{}));
+    EXPECT_TRUE(existed);
+    ASSERT_EQ(Delete(&existed, "a"), (Outcome{}));
+    EXPECT_FALSE(existed);
+    ASSERT_EQ(Put(Chunk("B", "b")), (Outcome{}));
+    EXPECT_EQ(Delete(&existed, "a"), kLost);
+    EXPECT_EQ(Text(), "B");
+}
+
+TEST_P(BlobCalls, WrongConditionsAreInvalid) {
+    const auto& store = state_->store_id;
+    EXPECT_EQ(Put(Absent("A", 1), {}).code, kInvalid);  // for all we know it was another store
+    EXPECT_EQ(Put(Absent("A", 1), std::string(32, '0')), (Outcome{kRefused, "other-store", ""}));
+    auto both = Absent("A", 1);
+    both.set_expect_version("a");
+    EXPECT_EQ(Put(both, store).code, kInvalid);
+    EXPECT_EQ(Put(Chunk("A", std::string(257, 'v'))).code, kInvalid);
+    auto unnamed = Chunk("A");
+    unnamed.clear_name();
+    EXPECT_EQ(Put(unnamed).code, kInvalid);
+    EXPECT_EQ(Text(), "(none)");
+    EXPECT_EQ(Put(Chunk("A", std::string(256, 'v'))), (Outcome{}));
+}
+
+// Those of the node itself are for workspaces.
+TEST_P(BlobCalls, NamesStartingWithZeroAreRefused) {
+    const std::string zero("\0ws/1", 5), longest(AgentStateServiceImpl::kMaxBlobNameBytes - 1, 'n');
+    std::string       data;
+    bool              existed = false;
+    asv1::StatBlobResponse stat;
+    for (const auto& name : {zero, longest + "n"}) {
+        auto c = Chunk("A");
+        c.set_name(name);
+        EXPECT_EQ(Put(c).code, kInvalid);
+        EXPECT_EQ(Get(&data, nullptr, name).code, kInvalid);
+        EXPECT_EQ(Stat(&stat, name).code, kInvalid);
+        EXPECT_EQ(Delete(&existed, "", name).code, kInvalid);
+    }
+    auto c = Chunk("A", std::string(256, 'v'));
+    c.set_name(longest);
+    EXPECT_EQ(Put(c), (Outcome{}));
+    EXPECT_EQ(Stat(&stat, longest), (Outcome{}));
+    EXPECT_TRUE(stat.exists());
+}
+
+class BlobCallsOnDisk : public BlobCalls {
+   protected:
+    std::string Dir() override {
+        dir_ = std::filesystem::temp_directory_path() / ("agent_state_blobs_" + std::to_string(::getpid()));
+        std::filesystem::remove_all(dir_);
+        if (GetParam() == LogFormat::kV2) {  // with a blob that format 1 has left
+            std::string err;
+            auto        old = StateDir::Open(dir_.string(), {}, &err);
+            auto        w   = old->blobs->Create("t", "old", "", {}, &err);
+            EXPECT_TRUE(w->Write("O", 1, &err) && w->Commit(&err) == CommitResult::kDone) << err;
+            old.reset();
+            EXPECT_TRUE(StateDir::Open(dir_.string(), {.create = LogFormat::kV2, .upgrade = true, .old_blob_names = {}}, &err)) << err;
+        }
+        return dir_.string();
+    }
+    void TearDown() override {
+        BlobCalls::TearDown();
+        for (const auto* d : {"blobs", "blobs2"}) ::chmod((dir_ / d).c_str(), 0700);
+        std::filesystem::remove_all(dir_);
+    }
+    std::filesystem::path dir_;
+};
+INSTANTIATE_TEST_SUITE_P(, BlobCallsOnDisk, ::testing::Values(LogFormat::kV1, LogFormat::kV2),
+                         [](const auto& p) { return p.param == LogFormat::kV1 ? "V1" : "V2"; });
+
+TEST_P(BlobCallsOnDisk, DamageIsDataLoss) {
+    if (GetParam() == LogFormat::kV1) GTEST_SKIP() << "does not notice it";
+    ASSERT_EQ(Put(Chunk("A", "a")), (Outcome{}));
+    const auto  file = std::filesystem::directory_iterator(dir_ / "blobs2")->path();
+    std::string data;
+    std::fstream(file, std::ios::in | std::ios::out) << "B";  // in the content
+    const Outcome lost{::grpc::StatusCode::DATA_LOSS, "", ""};
+    asv1::StatBlobResponse stat;
+    EXPECT_EQ(Get(&data), lost);
+    EXPECT_EQ(Stat(&stat), (Outcome{}));
+    std::filesystem::resize_file(file, std::filesystem::file_size(file) - 1);
+    EXPECT_EQ(Get(&data), lost);
+    EXPECT_EQ(Stat(&stat), lost);
+    EXPECT_EQ(Put(Instead("B", "a")), kLost);
+    EXPECT_EQ(Put(Absent("B", 1), state_->store_id), kLost);
+    EXPECT_EQ(Put(Chunk("B")), (Outcome{}));
+    EXPECT_EQ(Text(), "B");
+}
+
+TEST_P(BlobCallsOnDisk, AnUnknownOutcomeSaysSo) {
+    if (::geteuid() == 0) GTEST_SKIP() << "permissions do not stop root";
+    ASSERT_EQ(Put(Chunk("A")), (Outcome{}));
+    const auto blobs = dir_ / (GetParam() == LogFormat::kV1 ? "blobs" : "blobs2");
+    ::chmod(blobs.c_str(), 0500);
+    bool existed = false;
+    const Outcome unknown{::grpc::StatusCode::INTERNAL, "unknown-outcome", ""};
+    EXPECT_EQ(Delete(&existed), unknown);
+    ::chmod(blobs.c_str(), 0700);
+    EXPECT_EQ(Text(), "A");
+
+    // The directory goes while an upload is on its way.
+    ::grpc::ClientContext ctx;
+    asv1::PutBlobResponse resp;
+    auto                  w = stub_->PutBlob(&ctx, &resp);
+    auto                  c = Chunk("B");
+    c.set_tenant("t");
+    ASSERT_TRUE(w->Write(c));
+    const auto uploads = [&] {
+        int n = 0;
+        for (const auto& f : std::filesystem::directory_iterator(blobs)) n += f.path().filename().string().rfind(".tmp-", 0) == 0;
+        return n;
+    };
+    for (int i = 0; i < 1000 && uploads() == 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    ASSERT_EQ(uploads(), 1);
+    ::chmod(blobs.c_str(), 0500);
+    w->WritesDone();
+    const auto st = w->Finish();
+    EXPECT_EQ(Seen(st, ctx), unknown);
+}
+
+TEST_P(BlobCallsOnDisk, AnOldBlobHasNoVersionToExpect) {
+    if (GetParam() == LogFormat::kV1) GTEST_SKIP() << "has only such blobs";
+    const Outcome          old{kRefused, "old-format", ""};
+    asv1::StatBlobResponse stat;
+    ASSERT_EQ(Stat(&stat, "old"), (Outcome{}));
+    EXPECT_TRUE(stat.exists());
+    EXPECT_EQ(stat.version(), "");
+    EXPECT_TRUE(stat.unchecked());
+    bool existed = false;
+    EXPECT_EQ(Delete(&existed, "a", "old"), old);
+    auto c = Instead("N", "a");
+    c.set_name("old");
+    EXPECT_EQ(Put(c), old);
+    auto absent = Absent("N", 1);
+    absent.set_name("old");
+    EXPECT_EQ(Put(absent, state_->store_id), kLost);
+    std::string data, version = "?";
+    ASSERT_EQ(Get(&data, &version, "old"), (Outcome{}));
+    EXPECT_EQ(data, "O");
+    EXPECT_EQ(version, "");
+    c.clear_expect_version();
+    ASSERT_EQ(Put(c), (Outcome{}));
+    EXPECT_EQ(Delete(&existed, "a", "old"), kLost);
+}
+
+TEST_P(BlobCallsOnDisk, AnOldDirectoryKnowsNoConditions) {
+    if (GetParam() == LogFormat::kV2) GTEST_SKIP() << "is not one";
+    const Outcome old{kRefused, "old-format", ""};
+    EXPECT_EQ(Put(Chunk("A", "a")), old);
+    EXPECT_EQ(Put(Absent("A", 1), ""), old);
+    EXPECT_EQ(Put(Instead("A", "a")), old);
+    bool existed = false;
+    EXPECT_EQ(Delete(&existed, "a"), old);
+    asv1::StatBlobResponse stat;
+    ASSERT_EQ(Stat(&stat), (Outcome{}));
+    EXPECT_FALSE(stat.exists());
+    EXPECT_EQ(stat.absent_since(), 0u);
+    std::string version = "?", data;
+    ASSERT_EQ(Put(Chunk("A"), {}, &version), (Outcome{}));
+    EXPECT_EQ(version, "");
+    ASSERT_EQ(Get(&data, &version), (Outcome{}));
+    EXPECT_EQ(version, "");
+    ASSERT_EQ(Stat(&stat), (Outcome{}));
+    EXPECT_EQ(stat.version(), "");
+    EXPECT_TRUE(stat.unchecked());
+    auto zero = Chunk("Z");
+    zero.set_name(std::string("\0z", 2));
+    EXPECT_EQ(Put(zero), (Outcome{}));  // as ever
+}
+
+TEST_P(BlobCallsOnDisk, AnUnreadableCountIsDataLoss) {
+    if (GetParam() == LogFormat::kV1) GTEST_SKIP() << "has none";
+    std::string err;
+    ASSERT_TRUE(state_->store->Apply({{kvcache::node::session::Mutation::kPut, kvcache::node::session::EncodeKey("t", 'E', ""), "x"}}, &err));
+    asv1::StatBlobResponse stat;
+    EXPECT_EQ(Stat(&stat), (Outcome{::grpc::StatusCode::DATA_LOSS, "", ""}));
+}
 
 class RefusedCalls : public NumberedCalls {
    protected:

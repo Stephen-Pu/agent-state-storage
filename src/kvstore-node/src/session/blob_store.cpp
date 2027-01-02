@@ -12,6 +12,7 @@
 #include <cstring>
 #include <filesystem>
 #include <functional>
+#include <optional>
 #include <span>
 #include <utility>
 #include <vector>
@@ -124,16 +125,6 @@ BlobResult OpenCurrent(const std::string& dir, const std::string& old_dir, bool 
         return *err = b->path + ": this is the file of another blob", BlobResult::kDamaged;
     }
     return r;
-}
-
-// For what was found. "There is a damaged blob" is not "there is none", and its version is unknown.
-bool Holds(const Expect& e, BlobResult found, const std::string& version) {
-    switch (e.kind) {
-        case Expect::kAny: return true;
-        case Expect::kAbsent: return found == BlobResult::kNotFound;
-        case Expect::kVersion: return found == BlobResult::kDone && !version.empty() && version == e.version;
-    }
-    return false;
 }
 
 void RemoveTempFiles(const std::string& dir) {
@@ -264,9 +255,11 @@ class MemWriter final : public BlobWriter {
 
 // ---- The store -------------------------------------------------------------
 
-std::unique_ptr<BlobStore> BlobStore::Open(const std::string& state_dir, LogFormat format, std::string* err) {
+std::unique_ptr<BlobStore> BlobStore::Open(const std::string& state_dir, LogFormat format, std::string* err,
+                                           DeletedNames* deleted) {
     std::unique_ptr<BlobStore> s(new BlobStore());
-    s->format_ = format;
+    s->format_  = format;
+    s->deleted_ = deleted;
     if (state_dir.empty()) return s;
     const bool        v2  = format == LogFormat::kV2;
     const std::string dir = (fs::path(state_dir) / (v2 ? "blobs2" : "blobs")).string();
@@ -349,6 +342,21 @@ BlobResult BlobStore::Current(const std::string& tenant, const std::string& name
     return r;
 }
 
+// For what was found. "There is a damaged blob" is not "there is none", and its version is unknown.
+CommitResult BlobStore::Holds(const Expect& e, const BlobTail& now, BlobResult found, const std::string& tenant,
+                              const std::string& name, std::string* err) const {
+    bool holds = false;
+    switch (e.kind) {
+        case Expect::kAny: holds = true; break;
+        case Expect::kAbsent: holds = found == BlobResult::kNotFound; break;
+        case Expect::kAbsentSince:
+            if (found == BlobResult::kNotFound && deleted_) return deleted_->FreeSince(tenant, name, e.count, err);
+            break;
+        case Expect::kVersion: holds = found == BlobResult::kDone && !now.version.empty() && now.version == e.version; break;
+    }
+    return holds ? CommitResult::kDone : CommitResult::kConflict;
+}
+
 CommitResult BlobStore::MayReplace(const BlobTail& by, const Expect& expect, std::string* err) const {
     BlobTail    now;
     std::string why;
@@ -364,7 +372,9 @@ CommitResult BlobStore::MayReplace(const BlobTail& by, const Expect& expect, std
         if (err) *err = why;
         return CommitResult::kUnknown;
     }
-    return Holds(expect, found, now.version) ? CommitResult::kDone : CommitResult::kConflict;
+    const auto may = Holds(expect, now, found, by.tenant, by.name, &why);
+    if (may == CommitResult::kUnknown && err) *err = why;
+    return may;
 }
 
 BlobResult BlobStore::Stat(const std::string& tenant, const std::string& name, BlobInfo* info, std::string* err) const {
@@ -426,41 +436,43 @@ BlobResult BlobStore::Read(const std::string& tenant, const std::string& name, B
 
 CommitResult BlobStore::Delete(const std::string& tenant, const std::string& name, const Expect& expect, bool* existed,
                                std::string* err) {
+    std::string mine;
+    if (!err) err = &mine;
     *existed              = false;
     const std::string key = Key(tenant, name);
     const std::lock_guard<std::mutex> lk(StripeFor(key));
-    if (expect.kind != Expect::kAny) {
-        BlobTail    now;
-        std::string why;
-        const auto  found = Current(tenant, name, &now, &why);
-        if (found == BlobResult::kError) {
-            if (err) *err = why;
-            return CommitResult::kUnknown;
-        }
-        if (found != BlobResult::kNotFound && !Holds(expect, found, now.version)) return CommitResult::kConflict;
+    BlobTail    now;
+    std::string why;
+    const auto  found = Current(tenant, name, &now, &why);
+    if (expect.kind != Expect::kAny && found != BlobResult::kNotFound) {
+        if (found == BlobResult::kError) return *err = why, CommitResult::kUnknown;
+        if (const auto may = Holds(expect, now, found, tenant, name, err); may != CommitResult::kDone) return may;
     }
+    // Before the blob goes. If it stays after all, a late upload is refused without need.
+    const auto note = [&] {
+        return !deleted_ || found == BlobResult::kNotFound || deleted_->Add(tenant, name, err) == CommitResult::kDone;
+    };
     if (dir_.empty()) {
+        if (!note()) return CommitResult::kUnknown;
         const std::lock_guard<std::mutex> mem(mem_mu_);
         *existed = mem_.erase(key) > 0;
         return CommitResult::kDone;
     }
     // Both directories first: one that cannot be opened stops the delete before it begins.
-    const persist::Directory dir(dir_);
-    if (!dir.IsOpen(err)) return CommitResult::kUnknown;
+    const persist::Directory          dir(dir_);
+    std::optional<persist::Directory> old;
+    if (!old_dir_.empty()) old.emplace(old_dir_);
+    if (!dir.IsOpen(err) || (old && !old->IsOpen(err)) || !note()) return CommitResult::kUnknown;
     const auto remove = [&](const std::string& from, const persist::Directory& d) {
         if (::unlink(Path(from, key).c_str()) == 0) {
             *existed = true;
         } else if (errno != ENOENT) {
-            if (err) *err = Errno("unlink");
-            return false;
+            return *err = Errno("unlink"), false;
         }
         // Also when there was no file: an earlier delete may have failed here.
         return d.Sync(err);
     };
-    if (!old_dir_.empty()) {
-        const persist::Directory old(old_dir_);
-        if (!old.IsOpen(err) || !remove(old_dir_, old)) return CommitResult::kUnknown;
-    }
+    if (old && !remove(old_dir_, *old)) return CommitResult::kUnknown;
     return remove(dir_, dir) ? CommitResult::kDone : CommitResult::kUnknown;
 }
 

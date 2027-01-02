@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "session/blob_store.h"
+#include "session/deleted_names.h"
 #include "session/log_format.h"
 #include "session/sessions.h"
 #include "session/state_store.h"
@@ -41,6 +42,7 @@ struct StateDir {
     LogFormat                   format = LogFormat::kV1;
     std::unique_ptr<StateStore> store;
     std::unique_ptr<Sessions>   sessions;  // in `store`
+    std::unique_ptr<DeletedNames> deleted;  // blobs, in `store`; none in V1
     std::unique_ptr<BlobStore>  blobs;
     std::string                 store_id;  // 32 hex digits; "" in V1
     std::vector<std::string>    notes;     // for the administrator

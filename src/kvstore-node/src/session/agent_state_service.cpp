@@ -7,6 +7,7 @@
 #include "grpc/refusal.h"
 #include "security/identity_check.h"
 #include "security/mtls.h"
+#include "session/random_id.h"
 #include "session/session_keys.h"
 
 namespace kvcache::node::session {
@@ -68,7 +69,8 @@ Status ToStatus(::grpc::ServerContext* ctx, const std::string& what, const Answe
 }  // namespace
 
 AgentStateServiceImpl::AgentStateServiceImpl(const StateDir& state)
-    : store_(state.store.get()), sessions_(state.sessions.get()), blobs_(state.blobs.get()), store_id_(state.store_id) {}
+    : store_(state.store.get()), sessions_(state.sessions.get()), blobs_(state.blobs.get()),
+      deleted_(state.deleted.get()), store_id_(state.store_id) {}
 
 void AgentStateServiceImpl::EnableCertTenant(const security::MtlsRegistry* registry) {
     registry_ = registry;
@@ -319,16 +321,54 @@ Status AgentStateServiceImpl::DeleteRecordPrefix(Ctx* ctx,
 
 // ---- Blobs ----------------------------------------------------------------
 
+namespace {
+
+static_assert(AgentStateServiceImpl::kMaxBlobNameBytes + AgentStateServiceImpl::kMaxBlobVersionBytes <= BlobStore::kMaxNameBytes);
+
+Status BlobStatus(::grpc::ServerContext* ctx, const std::string& what, BlobResult r, const std::string& err) {
+    return r == BlobResult::kDamaged ? ToStatus(ctx, what, {Reason::kDamaged, err}) : Internal(what, err);
+}
+
+}  // namespace
+
+Status AgentStateServiceImpl::EnterBlob(Ctx* ctx, const std::string& requested, const std::string& name,
+                                        bool conditions, std::string* tenant) const {
+    if (auto st = Enter(ctx, requested, tenant); !st.ok()) return st;
+    if (!deleted_) return conditions ? ToStatus(ctx, "blob", OldFormat()) : Status::OK;
+    if (!name.empty() && name[0] == '\0') return Invalid("the names of blobs that begin with a zero byte are for the node itself");
+    if (tenant->size() + name.size() > kMaxBlobNameBytes) return Invalid("the name of the blob is too long");
+    return Status::OK;
+}
+
+Status AgentStateServiceImpl::NotChanged(Ctx* ctx, const std::string& what, CommitResult result,
+                                         const std::string& tenant, const std::string& name, const Expect& expect,
+                                         const std::string& err) const {
+    if (result == CommitResult::kUnknown) return ToStatus(ctx, what, {Reason::kUnknownOutcome, err});
+    BlobInfo info;
+    if (expect.kind == Expect::kVersion && blobs_->Stat(tenant, name, &info, nullptr) == BlobResult::kDone && info.version.empty()) {
+        return ToStatus(ctx, what, {Reason::kOldFormat, "the blob was written by format 1 and has no version. Store it again first"});
+    }
+    return ToStatus(ctx, what, {Reason::kConflict, err.empty() ? "the blob is not as the request expects it" : err});
+}
+
 Status AgentStateServiceImpl::PutBlob(Ctx* ctx, ::grpc::ServerReader<asv1::PutBlobChunk>* reader,
                                       asv1::PutBlobResponse* resp) {
     asv1::PutBlobChunk chunk;
     if (!reader->Read(&chunk)) return Invalid("empty blob stream");
     std::string tenant;
-    const std::string requested = chunk.tenant();
-    if (auto st = Enter(ctx, requested, &tenant); !st.ok()) return st;
-    if (chunk.name().empty()) return Invalid("blob name is required");
-    std::string err;
-    auto w = blobs_->Create(tenant, chunk.name(), /*version=*/"", Expect{}, &err);
+    const std::string requested = chunk.tenant(), name = chunk.name();
+    const bool        absent = chunk.absent_since() != 0, replaces = !chunk.expect_version().empty();
+    if (auto st = EnterBlob(ctx, requested, name, absent || replaces || !chunk.version().empty(), &tenant); !st.ok()) return st;
+    if (name.empty()) return Invalid("blob name is required");
+    if (chunk.version().size() > kMaxBlobVersionBytes) return Invalid("the version is longer than 256 bytes");
+    if (absent && replaces) return Invalid("expect_version and absent_since exclude each other");
+    if (absent && ctx->client_metadata().count(kStore) == 0) return Invalid("absent_since needs the metadata agentstate-store");
+    Expect expect;
+    if (absent) expect = {Expect::kAbsentSince, "", chunk.absent_since()};
+    if (replaces) expect = {Expect::kVersion, chunk.expect_version()};
+    std::string       err;
+    const std::string version = !deleted_ ? "" : chunk.version().empty() ? RandomId() : chunk.version();
+    auto w = blobs_->Create(tenant, name, version, expect, &err);
     if (!w) return Internal("create blob", err);
     uint64_t size = 0;
     do {
@@ -340,57 +380,78 @@ Status AgentStateServiceImpl::PutBlob(Ctx* ctx, ::grpc::ServerReader<asv1::PutBl
     } while (reader->Read(&chunk));
     if (ctx->IsCancelled()) return {StatusCode::CANCELLED, "client cancelled the upload"};
     if (auto st = MayGoOn(ctx, requested, tenant); !st.ok()) return st;
-    if (w->Commit(&err) != CommitResult::kDone) return Internal("commit blob", err);
+    if (const auto done = w->Commit(&err); done != CommitResult::kDone) {
+        return NotChanged(ctx, "commit blob", done, tenant, name, expect, err);
+    }
     resp->set_size(size);
+    resp->set_version(version);
     return Status::OK;
 }
 
 Status AgentStateServiceImpl::GetBlob(Ctx* ctx, const asv1::GetBlobRequest* req,
                                       ::grpc::ServerWriter<asv1::BlobChunk>* writer) {
     std::string tenant;
-    if (auto st = Enter(ctx, req->tenant(), &tenant); !st.ok()) return st;
+    if (auto st = EnterBlob(ctx, req->tenant(), req->name(), false, &tenant); !st.ok()) return st;
     if (req->name().empty()) return Invalid("blob name is required");
     std::string err;
     asv1::BlobChunk chunk;
     BlobInfo        info;
-    Status          may = Status::OK;
+    Status          may   = Status::OK;
+    bool            first = true;
     const auto result = blobs_->Read(
         tenant, req->name(), &info,
         [&](const char* p, std::size_t n) {
             may = MayGoOn(ctx, req->tenant(), tenant);
             if (!may.ok()) return false;
             chunk.set_data(p, n);
+            chunk.set_version(std::exchange(first, false) ? info.version : "");
             return writer->Write(chunk);
         },
         &err);
     if (!may.ok()) return may;
     if (result == BlobResult::kNotFound) return {StatusCode::NOT_FOUND, "no such blob"};
-    if (result != BlobResult::kDone) return Internal("read blob", err);
+    if (result != BlobResult::kDone) return BlobStatus(ctx, "read blob", result, err);
+    if (first && !info.version.empty()) {
+        chunk.set_version(info.version);
+        writer->Write(chunk);
+    }
     return Status::OK;
 }
 
 Status AgentStateServiceImpl::StatBlob(Ctx* ctx, const asv1::StatBlobRequest* req,
                                        asv1::StatBlobResponse* resp) {
     std::string tenant;
-    if (auto st = Enter(ctx, req->tenant(), &tenant); !st.ok()) return st;
+    if (auto st = EnterBlob(ctx, req->tenant(), req->name(), false, &tenant); !st.ok()) return st;
     std::string err;
     BlobInfo    info;
     const auto  result = blobs_->Stat(tenant, req->name(), &info, &err);
-    if (result == BlobResult::kNotFound) return Status::OK;
-    if (result != BlobResult::kDone) return Internal("stat blob", err);
+    if (result == BlobResult::kNotFound) {
+        // After the look at the blob: a delete counts before its blob goes.
+        if (const auto count = deleted_ ? deleted_->Count(tenant, &err) : std::optional<uint64_t>(0)) {
+            resp->set_absent_since(*count);
+        } else {
+            return ToStatus(ctx, "stat blob", {Reason::kDamaged, err});
+        }
+        return Status::OK;
+    }
+    if (result != BlobResult::kDone) return BlobStatus(ctx, "stat blob", result, err);
     resp->set_exists(true);
     resp->set_size(info.size);
+    resp->set_version(info.version);
+    resp->set_unchecked(!info.checked);
     return Status::OK;
 }
 
 Status AgentStateServiceImpl::DeleteBlob(Ctx* ctx, const asv1::DeleteBlobRequest* req,
                                          asv1::DeleteBlobResponse* resp) {
     std::string tenant;
-    if (auto st = Enter(ctx, req->tenant(), &tenant); !st.ok()) return st;
-    std::string err;
-    bool        existed = false;
-    if (blobs_->Delete(tenant, req->name(), Expect{}, &existed, &err) != CommitResult::kDone) {
-        return Internal("delete blob", err);
+    const bool  conditional = !req->expect_version().empty();
+    if (auto st = EnterBlob(ctx, req->tenant(), req->name(), conditional, &tenant); !st.ok()) return st;
+    std::string  err;
+    bool         existed = false;
+    const Expect expect  = conditional ? Expect{Expect::kVersion, req->expect_version()} : Expect{};
+    if (const auto done = blobs_->Delete(tenant, req->name(), expect, &existed, &err); done != CommitResult::kDone) {
+        return NotChanged(ctx, "delete blob", done, tenant, req->name(), expect, err);
     }
     resp->set_existed(existed);
     return Status::OK;

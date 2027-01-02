@@ -11,9 +11,6 @@ namespace kvcache::node::session {
 
 namespace {
 
-Answer OldFormat() {
-    return {Reason::kOldFormat, "the state directory has the old format. --upgrade-state brings it to the new one"};
-}
 Answer Done(bool ok, std::string err) { return ok ? Answer{} : Answer{Reason::kUnknownOutcome, std::move(err)}; }
 
 }  // namespace

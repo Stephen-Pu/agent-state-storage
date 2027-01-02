@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 
+#include "session/clock.h"
 #include "session/session_keys.h"
 #include "session/sessions.h"
 #include "session/state_store.h"
@@ -21,8 +22,6 @@ namespace kvcache::node::session {
 
 class SessionTree final : public Sessions {
    public:
-    using Clock = std::function<int64_t()>;  // milliseconds since 1970
-
     // The store is borrowed.
     explicit SessionTree(StateStore* store, Clock now = SystemTime);
 
@@ -35,8 +34,6 @@ class SessionTree final : public Sessions {
     Answer Clear(const SessionName& s, uint64_t expect_generation, const WriteId& id, Cleared* cleared) override;
     Answer Fork(const SessionName& source, const SessionName& target, uint64_t* copied) override;
     std::size_t DropIdleWriters(std::chrono::milliseconds idle, std::string* err) override;
-
-    static int64_t SystemTime();
 
    private:
     static constexpr std::size_t kStripes = 1024;

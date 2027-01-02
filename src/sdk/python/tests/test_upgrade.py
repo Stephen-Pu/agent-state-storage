@@ -146,21 +146,25 @@ def test_give_up_the_damaged_end_of_the_log(start, tmp_path):
     _check(start())
 
 
-def test_idle_writers_are_forgotten(start):
-    """Over the wire by hand: the SDK does not number its requests yet."""
+def test_what_is_old_is_forgotten(start):
+    """The writer over the wire by hand: the SDK does not number its requests yet."""
     def open_writer(node: Node) -> None:
         with grpc.insecure_channel(node.address) as channel:
             call = channel.unary_unary("/agentstate.v1.AgentState/OpenWriter")
             assert call(b"\x0a\x01t\x12\x01s", timeout=10)  # tenant "t", session "s"
 
-    open_writer(start("--state-format", "2"))
+    node = start("--state-format", "2")
+    open_writer(node)
+    with Client(node.address, tenant="t") as c:
+        c.put_blob("b", b"x")
+        assert c.delete_blob("b")
     time.sleep(0.5)
     node = start()
     time.sleep(0.5)
     assert "are forgotten" not in node.log()  # a day is the default
     node = start("--writer-idle-hours", "0.0001")
     for _ in range(100):
-        if "1 writers of sessions were idle and are forgotten" in node.log():
+        if "1 writers of sessions were idle" in node.log() and "1 names of deleted blobs are" in node.log():
             return
         time.sleep(0.05)
     pytest.fail(node.log())
